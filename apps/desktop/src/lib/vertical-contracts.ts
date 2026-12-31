@@ -369,6 +369,19 @@ export interface VerticalFormResult<T> {
   error?: string;
 }
 
+function setOwnValue<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function ownValue<T>(source: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(source, key) ? source[key] : undefined;
+}
+
 function coerceFieldInput(
   definition: {
     key: string;
@@ -381,6 +394,7 @@ function coerceFieldInput(
     maxLength?: number;
   },
   raw: VerticalFormRawValue,
+  preserveEmptyString = false,
 ): { present: boolean; value?: VerticalScalar } | { error: string } {
   const { key, kind } = definition;
   if (kind === "bool") {
@@ -408,6 +422,15 @@ function coerceFieldInput(
     return { present: true, value: number };
   }
   if (!text) {
+    if (preserveEmptyString && kind === "string" && raw !== undefined) {
+      if (definition.required) {
+        return { error: `missing required field \`${key}\`` };
+      }
+      if (definition.minLength !== undefined && definition.minLength > 0) {
+        return { error: `invalid field \`${key}\`: must be at least ${definition.minLength} characters` };
+      }
+      return { present: true, value: "" };
+    }
     return definition.required
       ? { error: `missing required field \`${key}\`` }
       : { present: false };
@@ -443,10 +466,10 @@ export function buildGuidedFieldsPayload(
 ): VerticalFormResult<Record<string, VerticalScalar>> {
   const values: Record<string, VerticalScalar> = {};
   for (const field of fields) {
-    const coerced = coerceFieldInput(field, rawValues[field.key]);
+    const coerced = coerceFieldInput(field, ownValue(rawValues, field.key), true);
     if ("error" in coerced) return { ok: false, error: coerced.error };
     if (!coerced.present) continue;
-    if (coerced.value !== undefined) values[field.key] = coerced.value;
+    if (coerced.value !== undefined) setOwnValue(values, field.key, coerced.value);
   }
   return { ok: true, values };
 }
@@ -460,11 +483,11 @@ export function buildSettingsValuesPayload(
   for (const setting of settings) {
     const coerced = coerceFieldInput(
       { ...setting, required: false },
-      rawValues[setting.key],
+      ownValue(rawValues, setting.key),
     );
     if ("error" in coerced) return { ok: false, error: coerced.error };
     if (!coerced.present) continue;
-    if (coerced.value !== undefined) values[setting.key] = coerced.value;
+    if (coerced.value !== undefined) setOwnValue(values, setting.key, coerced.value);
   }
   return { ok: true, values };
 }

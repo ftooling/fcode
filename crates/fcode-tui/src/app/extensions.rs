@@ -442,25 +442,90 @@ pub fn parse_setting_arguments(rest: &str) -> Result<Value, String> {
     Ok(Value::Object(values))
 }
 
-/// Parse `/action <id> key=value ...` arguments into the action id and fields.
-pub fn parse_guided_action_arguments(rest: &str) -> Result<(String, Map<String, Value>), String> {
+/// Parsed `/action` invocation: optional owning panel, action id, and fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuidedActionRequest {
+    /// Owning panel id selected with `<panel>/<action>` or `panel=<id>`.
+    pub panel: Option<String>,
+    /// Action id within the owning panel.
+    pub action_id: String,
+    /// Validated action field values.
+    pub fields: Map<String, Value>,
+}
+
+const ACTION_USAGE: &str = "/action [panel=<id> | <panel>/<action>] <action> [key=value ...]";
+
+fn parse_panel_id(raw: &str) -> Result<String, String> {
+    if !valid_key(raw, 48) {
+        return Err(format!("invalid panel id `{raw}` · usage: {ACTION_USAGE}"));
+    }
+    Ok(raw.to_string())
+}
+
+fn split_first_token(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match text.split_once(char::is_whitespace) {
+        Some((head, tail)) => Some((head.trim(), tail.trim())),
+        None => Some((text, "")),
+    }
+}
+
+/// Parse `/action` arguments with an optional panel selector into a request.
+pub fn parse_guided_action_request(rest: &str) -> Result<GuidedActionRequest, String> {
     let rest = rest.trim();
-    if rest.is_empty() {
-        return Err("usage: /action <id> [key=value ...]".to_string());
+    let (head, mut tail) =
+        split_first_token(rest).ok_or_else(|| format!("usage: {ACTION_USAGE}"))?;
+    let mut panel = None;
+    let action_token = if let Some((panel_raw, action_raw)) = head.split_once('/') {
+        if panel_raw.is_empty() || action_raw.is_empty() || action_raw.contains('/') {
+            return Err(format!(
+                "invalid action id `{head}` · usage: {ACTION_USAGE}"
+            ));
+        }
+        panel = Some(parse_panel_id(panel_raw)?);
+        action_raw
+    } else if let Some(panel_raw) = head.strip_prefix("panel=") {
+        panel = Some(parse_panel_id(panel_raw)?);
+        let (action_raw, rest_tail) = split_first_token(tail)
+            .ok_or_else(|| format!("missing action id · usage: {ACTION_USAGE}"))?;
+        tail = rest_tail;
+        action_raw
+    } else {
+        head
+    };
+    if !valid_key(action_token, 48) {
+        return Err(format!(
+            "invalid action id `{action_token}` · usage: {ACTION_USAGE}"
+        ));
     }
-    let (action_id, assignments) = rest
-        .split_once(char::is_whitespace)
-        .map(|(id, tail)| (id.trim(), tail.trim()))
-        .unwrap_or((rest, ""));
-    if !valid_key(action_id, 48) {
-        return Err(format!("invalid action id `{action_id}`"));
-    }
-    let fields = if assignments.is_empty() {
+    let mut fields = if tail.is_empty() {
         Map::new()
     } else {
-        parse_assignments(assignments, "/action <id> [key=value ...]")?
+        parse_assignments(tail, ACTION_USAGE)?
     };
-    Ok((action_id.to_string(), fields))
+    if let Some(value) = fields.remove("panel") {
+        if panel.is_some() {
+            return Err(format!("panel specified twice · usage: {ACTION_USAGE}"));
+        }
+        let raw = value
+            .as_str()
+            .ok_or_else(|| format!("invalid panel id · usage: {ACTION_USAGE}"))?;
+        panel = Some(parse_panel_id(raw)?);
+    }
+    Ok(GuidedActionRequest {
+        panel,
+        action_id: action_token.to_string(),
+        fields,
+    })
+}
+
+/// Parse `/action <id> key=value ...` arguments into the action id and fields.
+pub fn parse_guided_action_arguments(rest: &str) -> Result<(String, Map<String, Value>), String> {
+    let request = parse_guided_action_request(rest)?;
+    Ok((request.action_id, request.fields))
 }
 
 #[cfg(test)]
@@ -486,6 +551,25 @@ mod tests {
         assert_eq!(fields["count"], json!(3));
         assert_eq!(fields["mode"], json!("safe"));
         assert!(parse_guided_action_arguments("").is_err());
+
+        let slash =
+            parse_guided_action_request("ops/run target=abc panel=ignored").expect_err("twice");
+        assert!(slash.contains("panel specified twice"), "{slash}");
+        let panel_first =
+            parse_guided_action_request("panel=ops run target=abc").expect("panel first");
+        assert_eq!(panel_first.panel.as_deref(), Some("ops"));
+        assert_eq!(panel_first.action_id, "run");
+        assert_eq!(panel_first.fields["target"], json!("abc"));
+        let panel_last =
+            parse_guided_action_request("run target=abc panel=ops").expect("panel last");
+        assert_eq!(panel_last.panel.as_deref(), Some("ops"));
+        let slash_form = parse_guided_action_request("ops/run target=abc").expect("slash form");
+        assert_eq!(slash_form.panel.as_deref(), Some("ops"));
+        assert_eq!(slash_form.action_id, "run");
+        assert_eq!(slash_form.fields["target"], json!("abc"));
+        assert!(parse_guided_action_request("ops/").is_err());
+        assert!(parse_guided_action_request("/run").is_err());
+        assert!(parse_guided_action_request("bad panel/run").is_err());
     }
 
     #[test]

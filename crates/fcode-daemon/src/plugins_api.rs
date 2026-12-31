@@ -239,8 +239,10 @@ fn root_path_of(runtime: &fcode_plugin::CordisRuntime, name: &str) -> Option<Pat
 const MAX_STATUS_PILL_OUTPUT_BYTES: usize = 4 * 1024;
 /// Maximum bytes accepted for one rendered status pill value.
 const MAX_STATUS_PILL_TEXT_BYTES: usize = 64;
-/// Maximum characters kept in a fail-closed status pill error detail.
-const MAX_STATUS_PILL_ERROR_CHARS: usize = 160;
+/// Maximum UTF-8 bytes kept in a fail-closed status pill error detail.
+const MAX_STATUS_PILL_ERROR_BYTES: usize = 160;
+/// Maximum serialized bytes accepted for a pack settings response.
+const MAX_PACK_SETTINGS_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Status pill source commands are bounded in time as well as output size.
 const STATUS_PILL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -303,13 +305,30 @@ fn persisted_settings_map(document: &Value, plugin: &str) -> Map<String, Value> 
         .unwrap_or_default()
 }
 
+fn pack_settings_response(
+    plugin: &str,
+    vertical: &str,
+    definitions: &[PluginSettingDef],
+    persisted: &Map<String, Value>,
+) -> Value {
+    let (settings, values) = enriched_settings(definitions, persisted);
+    json!({
+        "ok": true,
+        "plugin": plugin,
+        "vertical": vertical,
+        "settings": settings,
+        "values": values,
+    })
+}
+
 fn update_pack_settings(
     path: &FsPath,
     plugin: &str,
+    vertical: &str,
     definitions: &[PluginSettingDef],
     submitted: &Map<String, Value>,
     merge: bool,
-) -> Result<Map<String, Value>, ApiError> {
+) -> Result<Value, ApiError> {
     use fs2::FileExt;
 
     if let Some(parent) = path.parent() {
@@ -326,7 +345,7 @@ fn update_pack_settings(
         })?;
     lock.lock_exclusive()
         .map_err(|error| ApiError::internal(format!("cannot lock plugin settings: {error}")))?;
-    let result = (|| -> Result<Map<String, Value>, ApiError> {
+    let result = (|| -> Result<Value, ApiError> {
         validate_setting_values(definitions, submitted).map_err(ApiError::bad_request)?;
         let mut document = read_settings_document(path).map_err(ApiError::internal)?;
         let mut final_values = Map::new();
@@ -352,6 +371,14 @@ fn update_pack_settings(
         for (key, value) in submitted {
             final_values.insert(key.clone(), value.clone());
         }
+        let response = pack_settings_response(plugin, vertical, definitions, &final_values);
+        let response_bytes =
+            serde_json::to_vec(&response).map_err(|error| ApiError::internal(error.to_string()))?;
+        if response_bytes.len() > MAX_PACK_SETTINGS_PAYLOAD_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "pack settings response exceeds {MAX_PACK_SETTINGS_PAYLOAD_BYTES} bytes"
+            )));
+        }
         let settings = document
             .get_mut("settings")
             .and_then(Value::as_object_mut)
@@ -364,12 +391,12 @@ fn update_pack_settings(
         if final_values.is_empty() {
             settings.remove(plugin);
         } else {
-            settings.insert(plugin.to_string(), Value::Object(final_values.clone()));
+            settings.insert(plugin.to_string(), Value::Object(final_values));
         }
         let text = serde_json::to_string_pretty(&document)
             .map_err(|error| ApiError::internal(error.to_string()))?;
         crate::config_raw::atomic_write(path, &text).map_err(ApiError::internal)?;
-        Ok(final_values)
+        Ok(response)
     })();
     let _ = FileExt::unlock(&lock);
     result
@@ -526,11 +553,13 @@ fn parse_settings_submission(body: &Value) -> Result<Map<String, Value>, ApiErro
 }
 
 fn sanitize_status_error(message: &str) -> String {
-    let cleaned: String = message
-        .chars()
-        .filter(|ch| !is_control_char(*ch))
-        .take(MAX_STATUS_PILL_ERROR_CHARS)
-        .collect();
+    let mut cleaned = String::new();
+    for ch in message.chars().filter(|ch| !is_control_char(*ch)) {
+        if cleaned.len() + ch.len_utf8() > MAX_STATUS_PILL_ERROR_BYTES {
+            break;
+        }
+        cleaned.push(ch);
+    }
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "status pill evaluation failed".to_string()
@@ -637,7 +666,7 @@ fn collect_pill_jobs(
 async fn evaluate_pill(
     definition: &PluginStatusPillDef,
     command: Option<&Result<fcode_plugin::PluginCommand, String>>,
-    workspace: &FsPath,
+    workspace: &Result<PathBuf, String>,
 ) -> PillEvaluation {
     if let Some(text) = &definition.static_text {
         return match validate_status_pill_text(text) {
@@ -655,9 +684,13 @@ async fn evaluate_pill(
             return PillEvaluation::failed(format!("declared command `{source}` not found"));
         }
     };
+    let workspace = match workspace {
+        Ok(workspace) => workspace.clone(),
+        Err(error) => return PillEvaluation::failed(sanitize_status_error(error)),
+    };
     let output = match run_plugin_command_bounded(
         command,
-        workspace.to_path_buf(),
+        workspace,
         Vec::new(),
         MAX_STATUS_PILL_OUTPUT_BYTES,
         STATUS_PILL_TIMEOUT,
@@ -691,7 +724,7 @@ fn status_pill_json(definition: &PluginStatusPillDef, evaluation: &PillEvaluatio
 
 async fn evaluate_pill_jobs(
     jobs: Vec<PillJob>,
-    workspace: PathBuf,
+    workspace: Result<PathBuf, String>,
 ) -> std::collections::BTreeMap<String, Vec<PillEvaluation>> {
     let futures = jobs.into_iter().map(|job| {
         let workspace = workspace.clone();
@@ -761,15 +794,24 @@ async fn list_plugins(
     Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
     let roots = ConfigRoots::resolve(roots);
-    let settings_path = plugin_settings_path_for(&root);
+    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    list_plugins_response(&state, &roots, &root, raw_cwd).await
+}
+
+async fn list_plugins_response(
+    state: &DaemonState,
+    roots: &ConfigRoots,
+    root: &FsPath,
+    raw_cwd: PathBuf,
+) -> ApiResult {
+    let settings_path = plugin_settings_path_for(root);
     let settings_document = read_settings_document(&settings_path).unwrap_or_else(|error| {
         tracing::warn!(%error, path = %settings_path.display(), "cannot read plugin settings; using defaults");
         json!({ "version": 1, "settings": {} })
     });
-    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let workspace = validate_command_workspace(raw_cwd)?;
+    let workspace = validate_command_workspace(raw_cwd).map_err(|error| error.message);
     let (mut body, packs, jobs, off) = {
-        let runtime = lock_plugins_read(&state);
+        let runtime = lock_plugins_read(state);
         let packs = runtime.vertical_packs();
         let jobs = collect_pill_jobs(&runtime, &packs);
         let mut body = overview(&runtime, &roots.plugins_file);
@@ -843,21 +885,15 @@ fn save_pack_settings(
     let pack = pack_for_target(state, target)?;
     let submitted = parse_settings_submission(body)?;
     let settings_path = plugin_settings_path_for(root);
-    let final_values = update_pack_settings(
+    let response = update_pack_settings(
         &settings_path,
         &pack.plugin,
+        &pack.id,
         &pack.settings,
         &submitted,
         merge,
     )?;
-    let (settings, values) = enriched_settings(&pack.settings, &final_values);
-    Ok(Json(json!({
-        "ok": true,
-        "plugin": pack.plugin,
-        "vertical": pack.id,
-        "settings": settings,
-        "values": values,
-    })))
+    Ok(Json(response))
 }
 
 async fn put_pack_settings(
@@ -902,7 +938,7 @@ async fn get_pack_status_pills(
         let jobs = collect_pill_jobs(&runtime, std::slice::from_ref(&pack));
         (pack, jobs)
     };
-    let evaluations = evaluate_pill_jobs(jobs, workspace).await;
+    let evaluations = evaluate_pill_jobs(jobs, Ok(workspace)).await;
     let pack_evaluations = evaluations.get(&pack.plugin).cloned().unwrap_or_default();
     let pills: Vec<Value> = pack
         .status_pills
@@ -1340,12 +1376,28 @@ fn resolve_declared_command(
     plugin: &str,
     reference: &str,
 ) -> Result<fcode_plugin::PluginCommand, String> {
-    let normalized = normalize_command_name(reference);
-    let declared_name = runtime
-        .declared_command_names_for_plugin(plugin)
-        .into_iter()
-        .find(|name| normalize_command_name(name) == normalized)
-        .ok_or_else(|| format!("declared command `{reference}` not found"))?;
+    let names = runtime.declared_command_names_for_plugin(plugin);
+    let trimmed = reference.trim().trim_start_matches('/');
+    let declared_name = if let Some(exact) = names
+        .iter()
+        .find(|name| name.trim().trim_start_matches('/') == trimmed)
+    {
+        exact.clone()
+    } else {
+        let normalized = normalize_command_name(reference);
+        let mut matches = names
+            .into_iter()
+            .filter(|name| normalize_command_name(name) == normalized);
+        let Some(first) = matches.next() else {
+            return Err(format!("declared command `{reference}` not found"));
+        };
+        if matches.next().is_some() {
+            return Err(format!(
+                "ambiguous declared command `{reference}`; specify the exact declared name"
+            ));
+        }
+        first
+    };
     runtime
         .declared_command(plugin, &declared_name)
         .map_err(|error| error.to_string())
@@ -2753,7 +2805,7 @@ actions = [
         format!("{PACK_MANIFEST_HEADER}{PACK_COMMANDS}{PACK_MANIFEST_FOOTER}")
     }
 
-    fn pack_app(tmp: &FsPath, manifest: &str) -> Router {
+    fn pack_state(tmp: &FsPath, manifest: &str) -> (Router, Arc<DaemonState>, PathBuf) {
         let plugins_root = tmp.join("plugins");
         let plugin_dir = plugins_root.join("demo");
         std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
@@ -2767,7 +2819,12 @@ actions = [
             DaemonState::new(base.engine.as_ref().clone())
                 .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
         );
-        router_with_root(plugins_root).with_state(state)
+        let router = router_with_root(plugins_root.clone()).with_state(Arc::clone(&state));
+        (router, state, plugins_root)
+    }
+
+    fn pack_app(tmp: &FsPath, manifest: &str) -> Router {
+        pack_state(tmp, manifest).0
     }
 
     async fn send_json(
@@ -3113,6 +3170,214 @@ actions = [
         assert_eq!(final_settings["values"]["enabled"], json!(true));
         assert_eq!(final_settings["values"]["mode"], json!("fast"));
         assert_eq!(final_settings["values"]["values"], json!("lock-safe"));
+    }
+
+    #[tokio::test]
+    async fn pack_settings_response_size_is_bounded_before_persisting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let footer = r##"
+[[settings]]
+key = "one"
+label = "One"
+kind = "string"
+default = "safe"
+
+[[settings]]
+key = "two"
+label = "Two"
+kind = "string"
+default = "safe"
+
+[[settings]]
+key = "three"
+label = "Three"
+kind = "string"
+default = "safe"
+
+[[settings]]
+key = "four"
+label = "Four"
+kind = "string"
+default = "safe"
+
+[[settings]]
+key = "five"
+label = "Five"
+kind = "string"
+default = "safe"
+"##;
+        let manifest = format!("{PACK_MANIFEST_HEADER}{PACK_COMMANDS}{footer}");
+        let app = pack_app(tmp.path(), &manifest);
+        let large = "x".repeat(8192);
+        let (status, rejected) = send_json(
+            app.clone(),
+            "PUT",
+            "/api/v1/verticals/demo/settings",
+            Some(json!({
+                "one": large,
+                "two": large,
+                "three": large,
+                "four": large,
+                "five": large,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {rejected}");
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exceeds"),
+            "body: {rejected}"
+        );
+        let persisted_path = tmp.path().join("plugins-settings.json");
+        assert!(
+            !persisted_path.exists(),
+            "oversized settings must not be committed"
+        );
+        let (status, reloaded) =
+            send_json(app, "GET", "/api/v1/verticals/demo/settings", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {reloaded}");
+        for key in ["one", "two", "three", "four", "five"] {
+            assert_eq!(reloaded["values"][key], json!("safe"));
+        }
+    }
+
+    #[test]
+    fn sanitize_status_error_bounds_utf8_bytes() {
+        let multibyte = "é".repeat(115);
+        let sanitized = sanitize_status_error(&multibyte);
+        assert_eq!(sanitized.len(), MAX_STATUS_PILL_ERROR_BYTES);
+        assert_eq!(sanitized.chars().count(), 80);
+        assert_eq!(sanitized, "é".repeat(80));
+        assert!(
+            sanitized.is_char_boundary(sanitized.len()),
+            "truncation must stay on a char boundary"
+        );
+        let ascii = sanitize_status_error(&"a".repeat(200));
+        assert_eq!(ascii.len(), MAX_STATUS_PILL_ERROR_BYTES);
+        let euro = sanitize_status_error(&format!("{}tail", "€".repeat(60)));
+        assert!(euro.len() <= MAX_STATUS_PILL_ERROR_BYTES);
+        assert_eq!(euro.chars().count(), 53);
+    }
+
+    #[tokio::test]
+    async fn list_plugins_keeps_overview_for_invalid_cwd_or_static_pills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (router, state, plugins_root) = pack_state(tmp.path(), &pack_manifest());
+        let roots = ConfigRoots {
+            mcp_file: tmp.path().join("mcp.json"),
+            plugins_file: plugins_root.join("plugins-enabled.json"),
+            providers_file: tmp.path().join("providers.toml"),
+        };
+        let missing = tmp.path().join("missing-workspace");
+        let Json(body) = list_plugins_response(&state, &roots, &plugins_root, missing.clone())
+            .await
+            .expect("metadata must remain available");
+        let pack = &body["vertical_packs"][0];
+        assert_eq!(pack["id"], json!("demo"));
+        let pills = pack["status_pills"].as_array().expect("status pills");
+        assert_eq!(pills[0]["text"], json!("ready"));
+        assert_eq!(pills[0]["ok"], json!(true));
+        assert_eq!(pills[1]["ok"], json!(false));
+        assert!(
+            pills[1]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid workspace cwd"),
+            "body: {body}"
+        );
+        assert_eq!(pills[2]["ok"], json!(false));
+
+        let (status, listed) = send_json(router, "GET", "/api/v1/plugins", None).await;
+        assert_eq!(status, StatusCode::OK, "body: {listed}");
+        assert_eq!(listed["vertical_packs"][0]["id"], json!("demo"));
+
+        let static_manifest = format!(
+            "{PACK_MANIFEST_HEADER}{PACK_COMMANDS}
+[[status_pills]]
+id = \"solo\"
+label = \"Solo\"
+tone = \"neutral\"
+static_text = \"ok\"
+"
+        );
+        let static_tmp = tempfile::tempdir().unwrap();
+        let (_, static_state, static_root) = pack_state(static_tmp.path(), &static_manifest);
+        let static_roots = ConfigRoots {
+            mcp_file: static_tmp.path().join("mcp.json"),
+            plugins_file: static_root.join("plugins-enabled.json"),
+            providers_file: static_tmp.path().join("providers.toml"),
+        };
+        let Json(static_body) = list_plugins_response(
+            &static_state,
+            &static_roots,
+            &static_root,
+            static_tmp.path().join("missing-workspace"),
+        )
+        .await
+        .expect("static-only packs must list without a command workspace");
+        assert_eq!(static_body["vertical_packs"][0]["id"], json!("demo"));
+        assert_eq!(
+            static_body["vertical_packs"][0]["status_pills"][0]["text"],
+            json!("ok")
+        );
+        assert_eq!(
+            static_body["vertical_packs"][0]["status_pills"][0]["ok"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn resolve_declared_command_prefers_exact_and_rejects_ambiguous_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = r##"
+name = "case"
+version = "0.1.0"
+description = "Case-sensitive command fixture"
+capabilities = ["commands.register", "process"]
+
+[[commands]]
+name = "run"
+description = "Lower"
+executable = "echo"
+args = ["lower"]
+
+[[commands]]
+name = "RUN"
+description = "Upper"
+executable = "echo"
+args = ["upper"]
+
+[[commands]]
+name = "solo"
+description = "Solo"
+executable = "echo"
+args = ["solo"]
+"##;
+        let parsed = fcode_plugin::parse_manifest(manifest).expect("manifest");
+        let plugin_dir = tmp.path().join("case");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+        let mut runtime = fcode_plugin::CordisRuntime::new();
+        runtime.register(parsed, plugin_dir, "user", true);
+        runtime.start_all().expect("start plugin");
+        let resolve = |reference: &str| resolve_declared_command(&runtime, "case", reference);
+
+        assert_eq!(resolve("RUN").expect("exact upper").args, vec!["upper"]);
+        assert_eq!(resolve("run").expect("exact lower").args, vec!["lower"]);
+        assert_eq!(
+            resolve("/run").expect("exact slash lower").args,
+            vec!["lower"]
+        );
+        assert_eq!(
+            resolve("SOLO").expect("unambiguous fallback").args,
+            vec!["solo"]
+        );
+        let ambiguous = resolve("Run").expect_err("ambiguous fallback");
+        assert!(
+            ambiguous.contains("ambiguous declared command"),
+            "{ambiguous}"
+        );
     }
 
     #[test]

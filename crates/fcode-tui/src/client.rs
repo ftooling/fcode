@@ -769,6 +769,32 @@ pub struct PollSnapshot {
     pub session_vertical: Option<Value>,
 }
 
+/// Selection context captured when an async vertical request starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionScope {
+    /// Session id selected when the request started.
+    pub session: Option<String>,
+    /// Selection generation when the request started.
+    pub generation: u64,
+}
+
+impl SelectionScope {
+    /// Build a scope for the selected session and generation.
+    #[must_use]
+    pub fn new(session: Option<String>, generation: u64) -> Self {
+        Self {
+            session,
+            generation,
+        }
+    }
+
+    /// Whether the current selection still matches this scope.
+    #[must_use]
+    pub fn matches(&self, session: Option<&str>, generation: u64) -> bool {
+        self.generation == generation && self.session.as_deref() == session
+    }
+}
+
 /// Messages from background tasks to the UI.
 #[derive(Debug)]
 pub enum UiEvent {
@@ -821,14 +847,33 @@ pub enum UiEvent {
     Panels(Vec<String>),
     /// Per-session notes object.
     Notes(Value),
-    /// Session vertical activation object.
-    SessionVertical(Value),
+    /// Session vertical activation object bound to its originating selection.
+    SessionVertical {
+        /// Selection that requested this response.
+        scope: SelectionScope,
+        /// Session vertical payload.
+        value: Value,
+    },
     /// Discovered vertical packs object.
     Verticals(Value),
-    /// Evaluated status pills payload for the active vertical pack.
-    StatusPills(Value),
-    /// Pack-scoped settings payload for the active vertical pack.
-    PackSettings(Value),
+    /// Evaluated status pills payload bound to its originating vertical.
+    StatusPills {
+        /// Selection that requested this response.
+        scope: SelectionScope,
+        /// Vertical id whose pills were evaluated.
+        vertical: String,
+        /// Status pill payload.
+        value: Value,
+    },
+    /// Pack-scoped settings payload bound to its originating vertical.
+    PackSettings {
+        /// Selection that requested this response.
+        scope: SelectionScope,
+        /// Vertical id whose settings were loaded.
+        vertical: String,
+        /// Pack settings payload.
+        value: Value,
+    },
     /// Skills overlay rows.
     Skills(Vec<String>),
     /// Telemetry usage overlay rows.

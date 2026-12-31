@@ -652,3 +652,112 @@ test("apiPut uses the native PUT bridge under Tauri", async () => {
     globalThis.window = previousWindow;
   }
 });
+
+test("guided vertical form submit ignores re-entrant submits while pending", async () => {
+  let release;
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  const runs = [];
+  const events = loadTsModule("src/components/shell-events.ts", {
+    "./shell-chrome": { toast: () => {} },
+    "../state/store": { state: { verticalSettings: [], verticalPanels: [] } },
+    "../i18n": { t: (key) => key },
+    "./vertical-panels": {
+      parsePackSettingsPayload: contracts.parsePackSettingsPayload,
+      buildSettingsValuesPayload: contracts.buildSettingsValuesPayload,
+      buildGuidedFieldsPayload: contracts.buildGuidedFieldsPayload,
+      collectVerticalFormValues: () => ({}),
+      inferVerticalActionFields: () => [],
+    },
+    "../state/actions": {
+      runVerticalGuidedAction: async (payload) => {
+        runs.push(payload);
+        await pending;
+        return true;
+      },
+    },
+  });
+  const listeners = {};
+  events.bindVerticalContainer({
+    addEventListener: (type, listener) => {
+      listeners[type] = listener;
+    },
+  });
+  const submit = { disabled: false };
+  const form = {
+    dataset: { verticalAction: "run", verticalCommand: "run", verticalPanel: "actions" },
+    matches: (selector) => selector.includes("data-vertical-action-form"),
+    closest: (selector) => (selector === "[data-vertical-action-form]" ? form : null),
+    querySelector: (selector) => (selector === 'button[type="submit"]' ? submit : null),
+  };
+  const event = { preventDefault() {}, target: form };
+  const first = listeners.submit(event);
+  assert.equal(runs.length, 1);
+  assert.equal(submit.disabled, true);
+  const second = listeners.submit(event);
+  assert.equal(runs.length, 1, "pending submit must be ignored");
+  assert.equal(submit.disabled, true);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(submit.disabled, false, "submit button must be re-enabled");
+  await listeners.submit(event);
+  assert.equal(runs.length, 2, "guard must release after completion");
+  assert.equal(submit.disabled, false);
+});
+
+test("guided string fields preserve explicit empty strings when constraints allow", () => {
+  const fields = contracts.parseGuidedActionFields([
+    { key: "note", label: "Note", kind: "string" },
+    { key: "tag", label: "Tag", kind: "string", min_length: 0, max_length: 16 },
+    { key: "strict", label: "Strict", kind: "string", min_length: 1 },
+  ]);
+  const built = contracts.buildGuidedFieldsPayload(fields, { note: "", tag: "" });
+  assert.equal(built.ok, true);
+  assert.deepEqual(built.values, { note: "", tag: "" });
+  assert.equal(Object.prototype.hasOwnProperty.call(built.values, "strict"), false);
+
+  const missing = contracts.buildGuidedFieldsPayload(fields, { strict: "" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /at least 1 characters/);
+
+  const required = contracts.parseGuidedActionFields([
+    { key: "req", label: "Req", kind: "string", required: true },
+  ]);
+  const emptyRequired = contracts.buildGuidedFieldsPayload(required, { req: "" });
+  assert.equal(emptyRequired.ok, false);
+  assert.match(emptyRequired.error, /missing required field/);
+});
+
+test("vertical form dictionaries preserve __proto__ keys safely", () => {
+  const panels = loadVerticalPanelsModule(null);
+  const control = {
+    tagName: "INPUT",
+    value: "payload",
+    getAttribute: (name) =>
+      name === "data-vertical-field" ? "__proto__" : name === "type" ? "text" : null,
+  };
+  const form = { querySelectorAll: () => [control] };
+  const raw = panels.collectVerticalFormValues(form, "data-vertical-field");
+  assert.equal(Object.prototype.hasOwnProperty.call(raw, "__proto__"), true);
+  assert.equal(raw["__proto__"], "payload");
+  assert.equal(Object.getPrototypeOf(raw), Object.prototype);
+
+  const fields = contracts.parseGuidedActionFields([
+    { key: "__proto__", label: "Proto", kind: "string" },
+  ]);
+  const guided = contracts.buildGuidedFieldsPayload(fields, raw);
+  assert.equal(guided.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(guided.values, "__proto__"), true);
+  assert.equal(guided.values["__proto__"], "payload");
+  assert.match(JSON.stringify(guided.values), /"__proto__":"payload"/);
+
+  const settings = contracts.parsePackSettingsPayload({
+    settings: [{ key: "__proto__", label: "Proto", kind: "string", value: "x", options: [] }],
+  });
+  const settingsBuilt = contracts.buildSettingsValuesPayload(settings, raw);
+  assert.equal(settingsBuilt.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(settingsBuilt.values, "__proto__"), true);
+  assert.equal(settingsBuilt.values["__proto__"], "payload");
+  assert.match(JSON.stringify(settingsBuilt.values), /"__proto__":"payload"/);
+});

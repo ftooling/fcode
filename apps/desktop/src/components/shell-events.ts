@@ -619,49 +619,63 @@ function bindChatChrome(showShellView: (view: ShellView) => void): void {
   });
   $("#artifacts-pill").addEventListener("click", () => { state.artifactsOpen = true; renderArtifactsDrawer(); });
 }
+const verticalFormsInFlight = new WeakSet<HTMLFormElement>();
+
 async function submitVerticalForm(form: HTMLFormElement): Promise<boolean> {
-  const settingsForm = form.closest<HTMLFormElement>("[data-vertical-settings-form]");
-  if (settingsForm) {
-    try {
-      const settings = parsePackSettingsPayload({ settings: state.verticalSettings });
-      const raw = collectVerticalFormValues(settingsForm, "data-vertical-setting");
-      const built = buildSettingsValuesPayload(settings, raw);
-      if (!built.ok) {
-        toast(t("vertical.settingsInvalid", { error: built.error ?? "invalid settings" }));
-        return true;
+  if (verticalFormsInFlight.has(form)) return true;
+  verticalFormsInFlight.add(form);
+  const submit = typeof form.querySelector === "function"
+    ? form.querySelector<HTMLButtonElement>('button[type="submit"]')
+    : null;
+  const wasDisabled = submit?.disabled ?? false;
+  if (submit) submit.disabled = true;
+  try {
+    const settingsForm = form.closest<HTMLFormElement>("[data-vertical-settings-form]");
+    if (settingsForm) {
+      try {
+        const settings = parsePackSettingsPayload({ settings: state.verticalSettings });
+        const raw = collectVerticalFormValues(settingsForm, "data-vertical-setting");
+        const built = buildSettingsValuesPayload(settings, raw);
+        if (!built.ok) {
+          toast(t("vertical.settingsInvalid", { error: built.error ?? "invalid settings" }));
+          return true;
+        }
+        await saveVerticalSettings(built.values ?? {});
+      } catch (error) {
+        toast(t("vertical.settingsInvalid", { error: String((error as Error)?.message ?? error) }));
       }
-      await saveVerticalSettings(built.values ?? {});
-    } catch (error) {
-      toast(t("vertical.settingsInvalid", { error: String((error as Error)?.message ?? error) }));
+      return true;
     }
-    return true;
-  }
-  const actionForm = form.closest<HTMLFormElement>("[data-vertical-action-form]");
-  if (actionForm) {
-    try {
-      const actionId = actionForm.dataset.verticalAction ?? "";
-      const command = actionForm.dataset.verticalCommand ?? "";
-      const panelId = actionForm.dataset.verticalPanel ?? "";
-      if (!actionId || !command) return true;
-      const fields = inferVerticalActionFields(actionForm);
-      const raw = collectVerticalFormValues(actionForm, "data-vertical-field");
-      const built = buildGuidedFieldsPayload(fields, raw);
-      if (!built.ok) {
-        toast(t("vertical.invalidActionFields", { error: built.error ?? "invalid fields" }));
-        return true;
+    const actionForm = form.closest<HTMLFormElement>("[data-vertical-action-form]");
+    if (actionForm) {
+      try {
+        const actionId = actionForm.dataset.verticalAction ?? "";
+        const command = actionForm.dataset.verticalCommand ?? "";
+        const panelId = actionForm.dataset.verticalPanel ?? "";
+        if (!actionId || !command) return true;
+        const fields = inferVerticalActionFields(actionForm);
+        const raw = collectVerticalFormValues(actionForm, "data-vertical-field");
+        const built = buildGuidedFieldsPayload(fields, raw);
+        if (!built.ok) {
+          toast(t("vertical.invalidActionFields", { error: built.error ?? "invalid fields" }));
+          return true;
+        }
+        await runVerticalGuidedAction({
+          panelId,
+          actionId,
+          command,
+          fields: built.values ?? {},
+        });
+      } catch (error) {
+        toast(t("vertical.panelActionFailed", { error: String((error as Error)?.message ?? error) }));
       }
-      await runVerticalGuidedAction({
-        panelId,
-        actionId,
-        command,
-        fields: built.values ?? {},
-      });
-    } catch (error) {
-      toast(t("vertical.panelActionFailed", { error: String((error as Error)?.message ?? error) }));
+      return true;
     }
-    return true;
+    return false;
+  } finally {
+    if (submit) submit.disabled = wasDisabled;
+    verticalFormsInFlight.delete(form);
   }
-  return false;
 }
 
 function verticalActionButton(target: HTMLElement | null): HTMLElement | null {

@@ -346,6 +346,14 @@ export function collectVerticalFormValues(
   attribute: "data-vertical-setting" | "data-vertical-field",
 ): Record<string, string | boolean> {
   const values: Record<string, string | boolean> = {};
+  const write = (key: string, value: string | boolean) => {
+    Object.defineProperty(values, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  };
   const controls = Array.from(form.querySelectorAll(`[${attribute}]`)) as HTMLElement[];
   for (const control of controls) {
     const key = control.getAttribute(attribute) ?? "";
@@ -354,7 +362,7 @@ export function collectVerticalFormValues(
       control.tagName === "INPUT" &&
       control.getAttribute("type") === "checkbox"
     ) {
-      values[key] = Boolean((control as HTMLInputElement).checked);
+      write(key, Boolean((control as HTMLInputElement).checked));
       continue;
     }
     if (
@@ -362,8 +370,11 @@ export function collectVerticalFormValues(
       control.tagName === "SELECT" ||
       control.tagName === "TEXTAREA"
     ) {
-      values[key] = String(
-        (control as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value ?? "",
+      write(
+        key,
+        String(
+          (control as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value ?? "",
+        ),
       );
     }
   }
