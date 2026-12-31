@@ -35,6 +35,8 @@ exists (or the server is loopback). The CLI walks the same catalog with
   <figcaption>The Desktop provider wizard, the same /connect catalog from the TUI, split into local servers and popular providers.</figcaption>
 </figure>
 
+<ProviderCatalog locale="en" />
+
 ## Common routes
 
 | Provider | Route example | Credential |
