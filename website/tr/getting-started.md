@@ -3,27 +3,26 @@ description: "fcode'u kurun, yerel servisi başlatın, bir model sağlayıcısı
 tagline: "fcode'u kurun ve ilk doğrulanmış kodlama görevinizi komut satırından çalıştırın."
 ---
 
-# Başlangıç (v1.0.10)
+# Başlangıç
 
-fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.0.10 sürümünü kapsar ve sizi bir klondan başlayıp doğrulanmış bir değişikliğe kadar götürür.
+fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.1.0 sürümünü kapsar ve kurulumdan doğrulanmış bir değişikliğe
+kadar yol gösterir.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/architecture-dark-tr.svg" alt="Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
-  <img class="light-only" src="/diagrams/architecture-light-tr.svg" alt="Açık temada Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-dark-tr-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-dark-tr.svg" alt="Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/architecture-light-tr-phone.svg" width="360" height="562" />
+    <img src="/diagrams/architecture-light-tr.svg" alt="Açık temada Tek daemon, beş kullanım yolu başlıklı fcode mimarisi diyagramı: CLI, TUI ve Masaüstü loopback HTTP ve SSE üzerinden fcode-daemon'a bağlanır; daemon fcode.sqlite3 SQLite WAL günlüğünün tek yazarıdır. MCP ve ACP stdio üzerinden ayrı süreçler olarak çalışır: MCP fcode-tools politika motorunu ve şema kilidini paylaşır, ACP kendi SessionEngine'i ve fcode-acp.sqlite3 günlüğüyle çalışır." width="1120" height="780" loading="eager" decoding="async" />
+  </picture>
   <figcaption>CLI, TUI ve Masaüstü için tek daemon ve günlük; MCP ve ACP ayrı süreçler olarak çalışır.</figcaption>
 </figure>
 
-## Gereksinimler
-
-| Bileşen | Sürüm |
-|---|---|
-| Rust | 1.90+ (edition 2024) |
-| Node | 22+ ve `pnpm` (yalnızca masaüstü webview) |
-| Windows masaüstü | WebView2 çalışma zamanı |
-| Linux masaüstü derlemesi | WebKitGTK 4.1 ve GTK 3 geliştirme paketleri |
-| İsteğe bağlı araçlar | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
-
 ## Kurulum
+
+**Önerilen:** tek satırlık kurulum betiği. Linux ve macOS'ta `install.sh` betiği `curl`, `tar`, `awk` ile `sha256sum` ya da `shasum` gerektirir ve kurmadan önce SHA-256 özetlerini denetler. Windows'ta `install.ps1` betiği yerleşik `Get-FileHash` ve `Expand-Archive` komutlarını kullanır ve ek araç gerektirmez.
 
 **Linux ve macOS**
 
@@ -37,17 +36,56 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**Ya da paket yöneticisi**
+<details>
+<summary>Diğer kurulum yolları</summary>
+
+**npm**
 
 ```bash
-npm install -g @ftooling/fcode      # Linux x64/arm64 (glibc), macOS x64/arm64, Windows x64
-brew install ftooling/tap/fcode     # macOS, Linux
-scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
+npm install -g @ftooling/fcode
 ```
 
-Kurulum yapmadan deneyin: `npx @ftooling/fcode`.
+Linux x64/arm64 (glibc), macOS x64/arm64 ve Windows x64 üzerinde çalışır.
+
+**Homebrew (macOS, Linux)**
+
+```bash
+brew install ftooling/tap/fcode
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket
+scoop install fcode
+```
+
+**Bir kez denemek için npx**
+
+```bash
+npx @ftooling/fcode
+```
+
+**Windows masaüstü uygulaması**
+
+Yükleyiciyi [son sürümden](https://github.com/ftooling/fcode/releases/latest) indirin. Henüz imzalı değildir; indirmeyi aynı sürümdeki `SHA256SUMS.txt` ile doğrulayın.
+
+**Kaynaktan**
+
+Aşağıdaki [Kaynaktan kurulum](#kaynaktan-kurulum) bölümüne bakın.
+
+</details>
 
 ## Kaynaktan kurulum
+
+| Bileşen | Sürüm |
+|---|---|
+| Rust | 1.90+ (edition 2024) |
+| Node | 22+ ve `pnpm` (yalnızca masaüstü webview) |
+| Windows masaüstü | WebView2 çalışma zamanı |
+| Linux masaüstü derlemesi | WebKitGTK 4.1 ve GTK 3 geliştirme paketleri |
+| İsteğe bağlı araçlar | `cargo-nextest`, `cargo-deny`, `cargo-xwin`, `just`, `lefthook` |
+
 
 ```bash
 git clone https://github.com/ftooling/fcode.git
@@ -64,11 +102,11 @@ pnpm --dir apps/desktop tauri build
 
 | İkili dosya | Amaç |
 |---|---|
-| `target/release/fcode` | birleşik CLI (v1.0.10) |
-| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm çalışma zamanı (v1.0.10) |
-| `target/release/fcode-tui` | Ratatui istemcisi (v1.0.10) |
-| `target/release/fcode-mcp` | stdio üzerinden MCP sunucusu (v1.0.10) |
-| `apps/desktop/src-tauri/target/release/fcode-desktop` | masaüstü uygulaması (v1.0.10) |
+| `target/release/fcode` | birleşik CLI |
+| `target/release/fcode-daemon` | journal + HTTP/IPC + swarm çalışma zamanı |
+| `target/release/fcode-tui` | Ratatui istemcisi |
+| `target/release/fcode-mcp` | stdio üzerinden MCP sunucusu |
+| `apps/desktop/src-tauri/target/release/fcode-desktop` | masaüstü uygulaması |
 
 Bunun yerine CLI'ı ve daemon'u `PATH`'inize kurmak için:
 

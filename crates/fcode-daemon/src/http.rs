@@ -265,7 +265,8 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         CoreError::Store(fcode_memory::MemoryError::InvalidNote(_)) => StatusCode::BAD_REQUEST,
         CoreError::Store(fcode_memory::MemoryError::EventConflict(_))
         | CoreError::SessionClosed(_)
-        | CoreError::DuplicateTurn(_) => StatusCode::CONFLICT,
+        | CoreError::DuplicateTurn(_)
+        | CoreError::EnvironmentRebindRequired(_) => StatusCode::CONFLICT,
         CoreError::SessionBusy(_) => StatusCode::CONFLICT,
         CoreError::ToolPolicyDenied(_) => StatusCode::FORBIDDEN,
         CoreError::InvalidRequest(_) | CoreError::Workspace(_) => StatusCode::BAD_REQUEST,
@@ -280,17 +281,25 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         CoreError::SessionBusy(session) => {
             Some(Box::new(json!({ "sessionId": session.to_string() })))
         }
+        CoreError::EnvironmentRebindRequired(session) => Some(Box::new(json!({
+            "session_id": session.to_string(),
+            "code": "environment_rebind_required",
+        }))),
         CoreError::ToolPolicyDenied(denial) => Some(Box::new(denial.details())),
         _ => None,
+    };
+    let code = match error {
+        CoreError::EnvironmentRebindRequired(_) => "environment_rebind_required".to_string(),
+        _ => format!("{error:?}")
+            .split('(')
+            .next()
+            .unwrap_or("error")
+            .to_string(),
     };
     (
         status,
         Json(ApiError {
-            code: format!("{error:?}")
-                .split('(')
-                .next()
-                .unwrap_or("error")
-                .to_string(),
+            code,
             message: error.to_string(),
             retryable,
             details,
@@ -334,6 +343,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions/{id}/handoff", post(handoff_session))
         .route("/api/v1/sessions/{id}/undo", post(undo))
         .route("/api/v1/sessions/{id}/checkpoints", get(checkpoints))
+        .route(
+            "/api/v1/sessions/{id}/workspace-baseline",
+            get(workspace_baseline),
+        )
         .route("/api/v1/sessions/{id}/mcp", get(session_mcp))
         .route(
             "/api/v1/sessions/{id}/permission",
@@ -476,6 +489,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         branch_session,
         undo,
         checkpoints,
+        workspace_baseline,
         session_mcp,
         permission,
         set_permission
@@ -991,7 +1005,27 @@ async fn snapshot_session(
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
     let snapshot = state.engine.snapshot(id).map_err(|e| api_error(&e))?;
-    Ok(Json(json!(snapshot)))
+    let baseline = state.engine.session_baseline(id);
+    Ok(Json(json!({
+        "summary": snapshot.summary,
+        "events": snapshot.events,
+        "workspace_baseline": baseline,
+    })))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/workspace-baseline", responses((status = 200, description = "Session workspace baseline")))]
+async fn workspace_baseline(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?;
+    Ok(Json(
+        json!({ "baseline": state.engine.session_baseline(id) }),
+    ))
 }
 
 #[utoipa::path(delete, path = "/api/v1/sessions/{id}", responses((status = 200, description = "Deleted")))]
@@ -1003,6 +1037,7 @@ async fn delete_session(
     state.engine.delete_session(id).map_err(|e| api_error(&e))?;
     state.permissions.clear(id);
     state.read_only.clear(id);
+    state.read_file_hashes.clear_session(id);
     state.approvals.clear_session(id);
     state.policies.clear(id);
     state.active_repos.clear(id);
@@ -1099,10 +1134,15 @@ async fn session_turn_status(
             "status": "completed",
             "outcome": crate::turns::outcome_json(&outcome),
         }),
-        Err(message) => json!({
-            "status": "failed",
-            "error": message,
-        }),
+        Err(error) => {
+            let (status, Json(body)) = api_error(error.as_ref());
+            json!({
+                "status": "failed",
+                "code": body.code,
+                "error": body.message,
+                "httpStatus": status.as_u16(),
+            })
+        }
     });
     Ok(Json(json!({
         "sessionId": id,
@@ -1232,16 +1272,55 @@ async fn branch_session(
     Json(body): Json<BranchBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
-    let parent_local_only = state.session_is_local_only(id);
+    let (parent_env_id, is_remote, parent_local_only) = {
+        let _bind_guard = state.environments.lock_bind_sync();
+        let parent_local_only = state.session_is_local_only(id);
+        let parent_env_id = if parent_local_only {
+            crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
+        } else {
+            state.environments.for_session(id)
+        };
+        if !parent_local_only
+            && state.engine.session_is_remote(id)
+            && state.environments.explicit_for_session(id).is_none()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiError {
+                    code: "environment_rebind_required".into(),
+                    message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before branching".into(),
+                    retryable: false,
+                    details: None,
+                }),
+            ));
+        }
+        let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        (parent_env_id, is_remote, parent_local_only)
+    };
     let summary = state
         .engine
-        .branch_session(id, body.title)
+        .branch_session(id, body.title, is_remote)
         .map_err(|e| api_error(&e))?;
-    if parent_local_only {
-        state.environments.restrict_local(summary.id);
-    } else {
-        let env_id = state.environments.for_session(id);
-        state.environments.bind_session(summary.id, &env_id);
+    {
+        let _bind_guard = state.environments.lock_bind_sync();
+        // A concurrent rebind may have happened after creation; preserve it.
+        if state
+            .environments
+            .explicit_for_session(summary.id)
+            .is_none()
+        {
+            if parent_local_only {
+                state.environments.restrict_local(summary.id);
+            } else {
+                state.environments.bind_session(summary.id, &parent_env_id);
+            }
+        }
+        let effective_env = state.environments.for_session(summary.id);
+        let want_remote = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        state
+            .engine
+            .set_remote_workspace(summary.id, want_remote)
+            .map_err(|e| api_error(&e))?;
     }
     Ok(Json(json!({ "session": summary })))
 }
@@ -1261,6 +1340,29 @@ pub struct HandoffBody {
     #[serde(default)]
     #[schema(nullable)]
     pub model: Option<String>,
+}
+
+fn normalize_handoff_cwd_for_environment(env_id: &str, cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve already-normal remote POSIX paths; only translate Windows/URI forms.
+    let looks_windows_drive = {
+        let bytes = trimmed.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let looks_windows_unc = trimmed.starts_with("\\");
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_wsl_uri = lower.starts_with("wsl://") || lower.starts_with("wsl:");
+    let looks_ssh_uri = lower.starts_with("ssh://") || lower.starts_with("ssh:");
+    if looks_windows_drive || looks_windows_unc || looks_wsl_uri || looks_ssh_uri {
+        return crate::environments::normalize_remote_posix_path(env_id, trimmed);
+    }
+    if trimmed.starts_with('/') {
+        return crate::environments::normalize_remote_posix_path(env_id, trimmed);
+    }
+    crate::environments::normalize_remote_posix_path(env_id, trimmed)
 }
 
 fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
@@ -1344,35 +1446,81 @@ async fn handoff_session(
         Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
         _ => summary.clone(),
     };
-    let started = state
-        .engine
-        .start_session(StartSessionRequest {
-            cwd: snapshot.summary.cwd.clone(),
-            model,
-            title: Some(child_title),
-            prompt: None,
-            options: SessionOptions {
-                system_prompt_append: Some(append),
-                ..base_options
-            },
-        })
-        .await
-        .map_err(|error| api_error(&error))?;
+    let (parent_env_id, is_remote, parent_local_only) = {
+        let _bind_guard = state.environments.lock_bind_sync();
+        let parent_local_only = state.session_is_local_only(parent_id);
+        let parent_env_id = if parent_local_only {
+            crate::environments::DEFAULT_ENVIRONMENT_ID.to_string()
+        } else {
+            state.environments.for_session(parent_id)
+        };
+        if !parent_local_only
+            && state.engine.session_is_remote(parent_id)
+            && state.environments.explicit_for_session(parent_id).is_none()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiError {
+                    code: "environment_rebind_required".into(),
+                    message: "parent session has a remote workspace marker but no environment binding after restart; rebind the session environment before handoff".into(),
+                    retryable: false,
+                    details: None,
+                }),
+            ));
+        }
+        let is_remote = parent_env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        (parent_env_id, is_remote, parent_local_only)
+    };
+    let inherited_cwd = if is_remote {
+        normalize_handoff_cwd_for_environment(&parent_env_id, &snapshot.summary.cwd)
+    } else {
+        snapshot.summary.cwd.clone()
+    };
+    let request = StartSessionRequest {
+        cwd: inherited_cwd,
+        model,
+        title: Some(child_title),
+        prompt: None,
+        options: SessionOptions {
+            system_prompt_append: Some(append),
+            ..base_options
+        },
+    };
+    let started = if is_remote {
+        state.engine.start_session_remote(request).await
+    } else {
+        state.engine.start_session(request).await
+    }
+    .map_err(|error| api_error(&error))?;
     let child_id = started.summary.id;
     let mode = state.permissions.mode(parent_id);
     state.permissions.set(child_id, mode);
     let policy = state.policies.get(parent_id);
     state.policies.set(child_id, policy);
-    if state.session_is_local_only(parent_id) {
-        state.environments.restrict_local(child_id);
-    } else {
-        let env_id = state.environments.for_session(parent_id);
-        state.environments.bind_session(child_id, &env_id);
+    {
+        let _bind_guard = state.environments.lock_bind_sync();
+        // A concurrent rebind may have happened after creation; preserve it.
+        if state.environments.explicit_for_session(child_id).is_none() {
+            if parent_local_only {
+                state.environments.restrict_local(child_id);
+            } else {
+                state.environments.bind_session(child_id, &parent_env_id);
+            }
+        }
+        let effective_env = state.environments.for_session(child_id);
+        let want_remote = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+        state
+            .engine
+            .set_remote_workspace(child_id, want_remote)
+            .map_err(|error| api_error(&error))?;
     }
+    let effective_env = state.environments.for_session(child_id);
+    let remote_workspace = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
+        "remote_workspace": remote_workspace,
     })))
 }
 
@@ -1471,6 +1619,10 @@ async fn undo(
     let reverted = store
         .revert(id, turn, call, &validated_cwd)
         .map_err(|error| {
+            // `revert` can restore earlier files before failing on a later
+            // one; drop the whole session's hashes so partially reverted files
+            // never keep a stale write baseline.
+            state.read_file_hashes.clear_session(id);
             (
                 StatusCode::BAD_REQUEST,
                 Json(ApiError {
@@ -1481,6 +1633,11 @@ async fn undo(
                 }),
             )
         })?;
+    let reverted_paths = reverted
+        .iter()
+        .map(|relative| validated_cwd.join(relative))
+        .collect::<Vec<_>>();
+    state.read_file_hashes.invalidate_paths(id, reverted_paths);
     Ok(Json(json!({
         "reverted": reverted,
         "turn_id": turn.map(|turn| turn.to_string()),
@@ -1520,7 +1677,10 @@ async fn checkpoints(
             }),
         )
     })?;
-    Ok(Json(json!({ "turns": store.turns(id) })))
+    Ok(Json(json!({
+        "turns": store.turns(id),
+        "workspace_baseline": state.engine.session_baseline(id),
+    })))
 }
 
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/permission", responses((status = 200, description = "Permission mode")))]
@@ -1687,6 +1847,166 @@ mod tests {
         }))
         .expect("environment id accepted");
         assert_eq!(with.environment_id.as_deref(), Some("wsl-ubuntu"));
+    }
+
+    #[test]
+    fn normalize_handoff_cwd_translates_windows_and_wsl_forms_for_remote_envs() {
+        assert_eq!(
+            normalize_handoff_cwd_for_environment("wsl:Ubuntu-24.04", r"C:\Users\user\work\repo"),
+            "/mnt/c/Users/user/work/repo"
+        );
+        assert_eq!(
+            normalize_handoff_cwd_for_environment(
+                "wsl:Ubuntu-24.04",
+                r"\\wsl.localhost\Ubuntu-24.04\home\user\work\repo"
+            ),
+            "/home/user/work/repo"
+        );
+        assert_eq!(
+            normalize_handoff_cwd_for_environment(
+                "wsl:Ubuntu-24.04",
+                "wsl://Ubuntu-24.04/home/user/work/repo"
+            ),
+            "/home/user/work/repo"
+        );
+        // Already-normal POSIX paths stay stable (no accidental mangling).
+        assert_eq!(
+            normalize_handoff_cwd_for_environment("ssh:devbox", "/srv/app"),
+            "/srv/app"
+        );
+        assert_eq!(
+            normalize_handoff_cwd_for_environment("wsl:Ubuntu-24.04", "  /home/user  "),
+            "/home/user"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_and_handoff_preserve_local_only_parent_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+                "environment_id": "local",
+            })),
+        )
+        .await;
+        let parent = created["session"]["id"]
+            .as_str()
+            .expect("parent id")
+            .to_string();
+        let parent_id: fcode_protocol::SessionId = parent.parse().expect("uuid");
+        state.environments.restrict_local(parent_id);
+
+        let branched = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Some(json!({ "title": "child-branch" })),
+        )
+        .await;
+        let branch_id: fcode_protocol::SessionId = branched["session"]["id"]
+            .as_str()
+            .expect("branch id")
+            .parse()
+            .expect("uuid");
+        assert!(state.environments.is_local_only(branch_id));
+        assert_eq!(
+            state.environments.for_session(branch_id),
+            crate::environments::DEFAULT_ENVIRONMENT_ID
+        );
+        assert!(!state.engine.session_is_remote(branch_id));
+
+        let handoff = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{parent}/handoff"),
+            Some(json!({ "title": "child-handoff" })),
+        )
+        .await;
+        let handoff_id: fcode_protocol::SessionId = handoff["session"]["id"]
+            .as_str()
+            .expect("handoff id")
+            .parse()
+            .expect("uuid");
+        assert!(state.environments.is_local_only(handoff_id));
+        assert_eq!(
+            state.environments.for_session(handoff_id),
+            crate::environments::DEFAULT_ENVIRONMENT_ID
+        );
+        assert_eq!(handoff["remote_workspace"], json!(false));
+        assert!(!state.engine.session_is_remote(handoff_id));
+    }
+
+    #[tokio::test]
+    async fn branch_preserves_post_creation_child_rebind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+
+        let created = call_json(
+            router(state.clone()),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+            })),
+        )
+        .await;
+        let parent_id: fcode_protocol::SessionId = created["session"]["id"]
+            .as_str()
+            .expect("parent id")
+            .parse()
+            .expect("uuid");
+
+        // Create child directly, then simulate a concurrent rebind + stale marker.
+        let child = state
+            .engine
+            .branch_session(parent_id, Some("child".into()), false)
+            .expect("branch");
+        state.environments.bind_session(child.id, "ssh:devbox");
+        state
+            .engine
+            .set_remote_workspace(child.id, false)
+            .expect("marker");
+
+        // Apply the same post-create reconciliation the handlers use.
+        {
+            let _bind_guard = state.environments.lock_bind_sync();
+            if state.environments.explicit_for_session(child.id).is_none() {
+                state.environments.bind_session(child.id, "local");
+            }
+            let effective_env = state.environments.for_session(child.id);
+            let want_remote = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+            state
+                .engine
+                .set_remote_workspace(child.id, want_remote)
+                .expect("reconcile");
+        }
+
+        assert_eq!(
+            state.environments.explicit_for_session(child.id).as_deref(),
+            Some("ssh:devbox")
+        );
+        assert_eq!(state.environments.for_session(child.id), "ssh:devbox");
+        assert!(
+            state.engine.session_is_remote(child.id),
+            "marker must follow the preserved binding"
+        );
     }
 
     #[async_trait]
@@ -1864,6 +2184,70 @@ mod tests {
         assert_eq!(spend["input_tokens"], json!(60_000));
         assert_eq!(spend["output_tokens"], json!(8_000));
         assert_eq!(spend["estimated_cost_usd"], json!(0.3));
+    }
+
+    /// A workspace preflight failure must reach `/prompt` as a structured 400
+    /// (bad local workspace), never as a 502 backend/provider failure.
+    #[tokio::test]
+    async fn prompt_workspace_preflight_failure_returns_400_not_502() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_workspace = tempfile::tempdir().expect("git workspace");
+        let status = std::process::Command::new("git")
+            .current_dir(git_workspace.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": git_workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "git preflight",
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let first = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "hello" })),
+        )
+        .await;
+        assert_eq!(first["stop"], json!("completed"));
+        std::fs::remove_dir_all(git_workspace.path().join(".git")).expect("remove .git");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/sessions/{id}/prompt"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "text": "second" })).expect("body"),
+            ))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["code"], json!("Workspace"));
+        let msg = body["message"].as_str().unwrap_or("<null>").to_string();
+        assert!(
+            msg.contains("git directory"),
+            "unexpected message: {msg:?} full body: {body}"
+        );
     }
 
     #[test]

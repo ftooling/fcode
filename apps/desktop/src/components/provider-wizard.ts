@@ -10,7 +10,7 @@ type WizardPreset = { name?: string; baseUrl: string; wire: string; authMode?: s
 const PRESETS: Record<string, WizardPreset> = {
   openai: { name: "OpenAI", baseUrl: "https://api.openai.com/v1", wire: "openai_responses", authMode: "api_key", category: "popular" },
   anthropic: { name: "Anthropic", baseUrl: "https://api.anthropic.com/v1", wire: "anthropic_messages", authMode: "api_key", category: "popular" },
-  gemini: { name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", wire: "gemini_native", authMode: "api_key", category: "popular" },
+  gemini: { name: "Google AI Studio", baseUrl: "https://generativelanguage.googleapis.com/v1beta", wire: "gemini_native", authMode: "api_key", category: "popular" },
   "google-vertex": { name: "Google Vertex AI", baseUrl: "https://aiplatform.googleapis.com", wire: "vertex", authMode: "adc", category: "popular" },
   openrouter: { name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", wire: "openai_chat", authMode: "api_key", category: "popular" },
   deepseek: { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", wire: "openai_chat", authMode: "api_key", category: "popular" },
@@ -27,6 +27,14 @@ const PRESETS: Record<string, WizardPreset> = {
 const WIRES = ["openai_chat", "openai_responses", "anthropic_messages", "gemini_native", "vertex", "ollama"];
 const ROTATIONS = ["round_robin", "priority_failover", "least_used"];
 const MIN = "";
+
+// Same-company entries get distinct user-facing names; the wire and API
+// details stay in the edit view.
+const DISPLAY_NAMES: Record<string, string> = {
+  gemini: "Google AI Studio",
+  "google-vertex": "Google Vertex AI",
+  "google-vertex-anthropic": "Vertex AI (Anthropic)",
+};
 
 type CatalogEntry = {
   id: string;
@@ -62,6 +70,22 @@ function normalizeAuthMode(value: unknown, wire: string): string {
   return "API Key";
 }
 
+export function providerHint(mode: string, local: boolean): string {
+  const normalized = normalizeAuthMode(mode, local ? "ollama" : "");
+  if (local || normalized === "Local") return t("wizard.hintLocal");
+  if (normalized === "OAuth" || normalized === "ADC / Cloud IAM") return t("wizard.hintSignIn");
+  return t("wizard.hintApiKey");
+}
+
+function localizedUnsupportedReason(entry: CatalogEntry): string {
+  const raw = String(entry.unsupportedReason ?? "").toLowerCase();
+  if (raw.includes("bedrock")) return t("wizard.reasonBedrock");
+  if (raw.includes("azure")) return t("wizard.reasonAzure");
+  if (entry.id === "google-vertex-anthropic" || raw.includes("rawpredict")) return t("wizard.reasonVertexAnthropic");
+  if (raw.includes("endpoint url")) return t("wizard.reasonNoEndpoint");
+  return t("wizard.reasonGeneric");
+}
+
 function categoryRank(cat: CatalogEntry["category"]): number {
   if (cat === "popular") return 0;
   if (cat === "local") return 1;
@@ -85,9 +109,12 @@ function toCatalogEntry(raw: any, detectedLocal = false): CatalogEntry | null {
   if (catRaw.includes("popular")) category = "popular";
   else if (catRaw.includes("local") || local) category = "local";
   else if (catRaw.includes("custom")) category = "custom";
+  const baseName = String(raw.name ?? raw.display_name ?? id);
   return {
     id,
-    name: String(raw.name ?? raw.display_name ?? id),
+    // Own properties only: a provider id like `constructor` must not resolve
+    // to the inherited Object prototype members.
+    name: Object.prototype.hasOwnProperty.call(DISPLAY_NAMES, id) ? DISPLAY_NAMES[id] : baseName,
     baseUrl: String(raw.base_url ?? raw.baseUrl ?? raw.url ?? ""),
     wire,
     authMode,
@@ -120,7 +147,11 @@ function catalogFromState(state: UiState): CatalogEntry[] {
     entries.push(entry);
   }
   const rawEntries: CatalogEntry[] = raw
-    .map((item: any) => toCatalogEntry(item))
+    .map((item: any) => {
+      const legacyGeminiAlias = item && typeof item === "object" && item.id === "google"
+        && normalizeWire(item.wire ?? item.protocol ?? item.api) === "gemini_native";
+      return toCatalogEntry(legacyGeminiAlias ? { ...item, id: "gemini" } : item);
+    })
     .filter((entry: CatalogEntry | null): entry is CatalogEntry => Boolean(entry));
   const rawById = new Map<string, CatalogEntry>(
     rawEntries.map((entry: CatalogEntry) => [entry.id, entry] as const),
@@ -153,7 +184,9 @@ function catalogFromState(state: UiState): CatalogEntry[] {
   for (const item of Array.isArray(s.providers) ? s.providers : []) {
     const entry = toCatalogEntry(item);
     if (!entry || seen.has(entry.id)) continue;
-    if (!item.tier && entry.category !== "local" && entry.id !== "vultr" && entry.id !== "mock-provider") {
+    // Managed entries without catalog tier are custom unless they are local
+    // servers; vultr is a builtin that must not land in the Custom group.
+    if (!item.tier && entry.category !== "local" && entry.id !== "vultr") {
       entry.category = "custom";
     }
     seen.add(entry.id);
@@ -170,6 +203,29 @@ function catalogFromState(state: UiState): CatalogEntry[] {
     return a.name.localeCompare(b.name);
   });
   return entries;
+}
+
+export type ProviderDisplayMeta = { name: string; local: boolean; authMode: string };
+
+/**
+ * Display metadata for managed provider rows, keyed by provider id. The
+ * daemon's `/api/v1/providers/manage` entries carry only ids, wires and
+ * readiness, so views resolve human names, the local flag and the auth mode
+ * from the same catalog and preset metadata the wizard uses. Custom providers
+ * that match neither keep their id and wire-based defaults.
+ */
+export function providerDisplayMetaById(state: UiState): Map<string, ProviderDisplayMeta> {
+  const byId = new Map<string, CatalogEntry>();
+  for (const entry of catalogFromState(state)) {
+    const existing = byId.get(entry.id);
+    // Preset and catalog names win over detected-local placeholder names.
+    if (!existing || (existing.detected && !entry.detected)) byId.set(entry.id, entry);
+  }
+  const out = new Map<string, ProviderDisplayMeta>();
+  for (const [id, entry] of byId) {
+    out.set(id, { name: entry.name, local: entry.local, authMode: entry.authMode });
+  }
+  return out;
 }
 
 function authBadge(mode: string): string {
@@ -205,17 +261,30 @@ function presetButtons(active: string, catalog: CatalogEntry[], filter: string):
   return groups
     .filter((g) => g.items.length > 0)
     .map((g) => {
-      const items = g.items
+      const sorted = [...g.items].sort((a, b) => {
+        const ua = a.supported ? 0 : 1;
+        const ub = b.supported ? 0 : 1;
+        if (ua !== ub) return ua - ub;
+        return 0;
+      });
+      const items = sorted
         .map((entry) => {
           const isActive = entry.id === active;
           const unavailable = !entry.supported;
-          const title = unavailable ? `${entry.name} · ${entry.unsupportedReason ?? t("wizard.unsupported")}` : entry.name;
+          const hint = providerHint(entry.authMode, entry.local);
+          const title = unavailable
+            ? `${entry.name} · ${localizedUnsupportedReason(entry)}`
+            : `${entry.name} · ${hint}`;
+          const status = unavailable
+            ? `<span class="badge auth-badge auth-unsupported provider-catalog-state">${escapeHtml(t("wizard.unsupportedShort"))}</span>`
+            : entry.detected
+              ? `<span class="badge auth-badge auth-local provider-catalog-state">${escapeHtml(t("wizard.detected"))}</span>`
+              : `<span class="provider-catalog-state provider-catalog-state-muted">${escapeHtml(t("wizard.available"))}</span>`;
           return `<button type="button" class="ghost-button small wizard-preset provider-catalog-item ${isActive ? "active" : ""} ${unavailable ? "unsupported" : ""}" data-wizard-preset="${escapeHtml(entry.id)}" data-provider-catalog-id="${escapeHtml(entry.id)}" data-provider-wire="${escapeHtml(entry.wire)}" data-provider-base-url="${escapeHtml(entry.baseUrl)}" data-provider-auth="${escapeHtml(entry.authMode)}" data-provider-supported="${unavailable ? "0" : "1"}" title="${escapeHtml(title)}" ${unavailable ? "disabled" : ""} ${MIN}>
             <span class="provider-catalog-name">${escapeHtml(entry.name)}</span>
-            ${entry.detected ? `<span class="badge auth-badge auth-local">${escapeHtml(t("wizard.detected"))}</span>` : ""}
-            ${wireBadge(entry.wire)}
-            ${unavailable ? `<span class="badge auth-badge auth-unsupported">${escapeHtml(t("wizard.unsupportedShort"))}</span>` : authBadge(entry.authMode)}
-            ${unavailable ? `<small class="provider-catalog-reason">${escapeHtml(entry.unsupportedReason ?? "")}</small>` : ""}
+            <span class="provider-catalog-hint">${escapeHtml(hint)}</span>
+            ${status}
+            ${unavailable ? `<small class="provider-catalog-reason">${escapeHtml(localizedUnsupportedReason(entry))}</small>` : ""}
           </button>`;
         })
         .join("");
@@ -347,7 +416,9 @@ export function renderProviderWizardModal(state: UiState, selectedProviderId?: s
   const keys: any[] = Array.isArray(provider.keys) ? provider.keys : [];
   const scope = provider.workspace_cwd ? "workspace" : "global";
   const pidHtml = escapeHtml(pid);
-  const displayName = escapeHtml(String(provider.name ?? provider.id ?? catalogEntry?.name ?? preset?.name ?? pid));
+  // The managed entry carries only the id; prefer the catalog or preset
+  // display name so "google-vertex" renders as "Google Vertex AI".
+  const displayName = escapeHtml(String(provider.name ?? catalogEntry?.name ?? preset?.name ?? provider.id ?? pid));
   const modelsValue = escapeHtml((Array.isArray(provider.chat_models) ? provider.chat_models : catalogEntry?.models ?? []).join(", "));
   const isLocal = Boolean(catalogEntry?.local) || preset?.local || authMode === "Local";
   const isVertexOrAdc = wire === "vertex" || authMode === "ADC / Cloud IAM";
@@ -355,10 +426,10 @@ export function renderProviderWizardModal(state: UiState, selectedProviderId?: s
   const expanded = Boolean(s.providerWizardAdvanced);
   const connectResult = connectResultMarkup(s.providerConnectTest);
 
-  const connectSection = unsupported
+  const connectSection = unsupported && catalogEntry
     ? `<div class="wizard-result error" data-wizard-result role="alert">
         <strong>${escapeHtml(t("wizard.unsupported"))}</strong>
-        <span>${escapeHtml(catalogEntry?.unsupportedReason ?? "")}</span>
+        <span>${escapeHtml(localizedUnsupportedReason(catalogEntry))}</span>
       </div>`
     : `<section class="wizard-section wizard-connect-simple">
         ${isLocal

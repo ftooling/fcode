@@ -516,6 +516,26 @@ impl MemoryStore {
         summary: &SessionSummary,
         event: &SessionEvent,
     ) -> Result<(), MemoryError> {
+        self.insert_session_event_and_options(summary, event, None)
+    }
+
+    /// Insert a new session, its first event, and optional initial
+    /// `session_options` JSON in one transaction.
+    ///
+    /// This keeps session-creation markers (such as remote workspace metadata)
+    /// atomic with the session row so a crash cannot leave a session without
+    /// its required options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::EventConflict`] for duplicate ids/sequences and a
+    /// SQLite/JSON error otherwise. Nothing is committed on failure.
+    pub fn insert_session_event_and_options(
+        &self,
+        summary: &SessionSummary,
+        event: &SessionEvent,
+        options_json: Option<&str>,
+    ) -> Result<(), MemoryError> {
         if event.session_id != summary.id || event.seq != 1 {
             return Err(MemoryError::InvalidData(
                 "first event must match the new session and start at seq 1".to_string(),
@@ -561,6 +581,13 @@ impl MemoryStore {
                 searchable_text(event),
             ],
         )?;
+        if let Some(options_json) = options_json {
+            transaction.execute(
+                "INSERT INTO session_options (session_id, options_json)
+                 VALUES (?1, ?2)",
+                params![summary.id.to_string(), options_json],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -1603,6 +1630,42 @@ mod tests {
         let mut embedding = vec![0.0; EMBEDDING_DIM];
         embedding[index] = 1.0;
         embedding
+    }
+
+    #[test]
+    fn insert_session_event_and_options_is_atomic() {
+        let (_dir, store) = temp_store();
+        let summary = new_summary("atomic", "/repo", "mock-provider/model");
+        let event = user_event(summary.id, 1, "hello");
+        store
+            .insert_session_event_and_options(
+                &summary,
+                &event,
+                Some(r#"{"remote_workspace":true}"#),
+            )
+            .expect("insert");
+        let loaded = store.session(summary.id).expect("session");
+        assert_eq!(loaded.id, summary.id);
+        let events = store.load_events(summary.id, 0, 10).expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, event.id);
+        assert_eq!(
+            store.session_options_json(summary.id).expect("options"),
+            Some(r#"{"remote_workspace":true}"#.to_string())
+        );
+
+        // A failed insert (mismatched event) must not leave a partial session/options row behind.
+        let dup = new_summary("dup", "/repo", "mock-provider/model");
+        let bad_event = user_event(SessionId::new(), 1, "mismatch");
+        let err = store
+            .insert_session_event_and_options(&dup, &bad_event, Some(r#"{"x":1}"#))
+            .expect_err("mismatch must fail");
+        assert!(matches!(err, MemoryError::InvalidData(_)));
+        assert!(matches!(
+            store.session(dup.id),
+            Err(MemoryError::SessionNotFound(_))
+        ));
+        assert_eq!(store.session_options_json(dup.id).expect("options"), None);
     }
 
     #[test]

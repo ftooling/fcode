@@ -16,6 +16,11 @@ import {
 } from "../components/session-info";
 import { t } from "../i18n";
 import { displayWorkspacePath, modelWithEffort, workspaceName, type Json } from "../lib/format";
+import {
+  selectionQueue,
+  type SelectionContext,
+  type SelectionTaskOptions,
+} from "../lib/selection-queue";
 import { openRemoteBrowserModal } from "../ui/remote-browser";
 import { dismissWorkspace, rememberWorkspace, state } from "./store";
 import { el, hooks, syncWindowTitle } from "./actions-context";
@@ -43,8 +48,100 @@ type UiStateAlias = {
   enabled: boolean;
 };
 
+let workspaceSelectionTail: Promise<unknown> = Promise.resolve();
+let workspaceWriteSerial = 0;
+let lastNativeWorkspaceWrite: { token: number } | null = null;
+
+interface ResolvedWorkspaceSelection {
+  info: Json | null;
+  token: number | null;
+}
+
+function selectWorkspaceWhenCurrent(
+  resolvedPath: string,
+  context: SelectionContext,
+): Promise<ResolvedWorkspaceSelection> {
+  const previous = workspaceSelectionTail;
+  const pending = previous.catch(() => undefined).then(async () => {
+    if (context.cancelled()) return { info: null, token: null };
+    const token = ++workspaceWriteSerial;
+    const info = await selectWorkspace(resolvedPath);
+    lastNativeWorkspaceWrite = { token };
+    return { info, token };
+  });
+  workspaceSelectionTail = pending.catch(() => undefined);
+  return pending;
+}
+
+/**
+ * Restore the native workspace after a cancelled task already committed a
+ * resolution. Skip the restore when a newer workspace write now owns it.
+ */
+async function reconcileUncommittedWorkspace(
+  token: number | null,
+  previousWorkspace: string,
+): Promise<void> {
+  if (token === null) return;
+  const previous = workspaceSelectionTail;
+  const pending = previous.catch(() => undefined).then(async () => {
+    if (lastNativeWorkspaceWrite?.token !== token) return;
+    const target = previousWorkspace || state.cwd;
+    if (!target) return;
+    await selectWorkspace(target);
+    lastNativeWorkspaceWrite = { token: ++workspaceWriteSerial };
+  });
+  workspaceSelectionTail = pending.catch(() => undefined);
+  await pending.catch(() => undefined);
+}
+
+interface WorkspaceRefreshTarget {
+  cwd: string;
+  envId: string;
+  isSsh: boolean;
+}
+
 export async function openWorkspace(path: string, options: NewDraftOptions = {}): Promise<void> {
+  const source = options.selectionSource ?? (options.preserveSelectionEpoch ? "startup" : "user");
+  const taskOptions: SelectionTaskOptions = {
+    scope: ["workspace", "environment", "session"],
+    guard: options.guard,
+  };
+  const task = (context: SelectionContext) => openWorkspaceTask(path, options, context);
+  const target = source === "startup"
+    ? await selectionQueue.runStartup(taskOptions, task)
+    : await selectionQueue.runUser(taskOptions, task);
+  if (target) void refreshWorkspaceAfterCommit(target);
+}
+
+async function refreshWorkspaceAfterCommit(target: WorkspaceRefreshTarget): Promise<void> {
   try {
+    await refreshCatalog();
+    await loadWorkspaceFiles({ cwd: target.cwd, envId: target.envId });
+    if (!target.isSsh) {
+      await fetchWorkspaceRepos(target.cwd, { onlyIfCurrent: true, envId: target.envId });
+    }
+  } catch {
+    // Refreshes are best effort and never block selection changes.
+  }
+}
+
+async function openWorkspaceTask(
+  path: string,
+  options: NewDraftOptions,
+  context: SelectionContext,
+): Promise<WorkspaceRefreshTarget | null> {
+  const epochAtStart = state.selectionEpoch;
+  const workspaceBefore = state.cwd;
+  let committed = false;
+  let nativeWriteToken: number | null = null;
+  const scoped: SelectionContext = {
+    source: context.source,
+    scopes: context.scopes,
+    cancelled: () =>
+      context.cancelled() || (!committed && state.selectionEpoch !== epochAtStart),
+  };
+  try {
+    if (scoped.cancelled()) return null;
     let parsed = parseWorkspaceEnvironment(path);
     const activeRemote = activeRemoteEnvironment();
     if (!parsed.isRemote && path.startsWith("/") && activeRemote) {
@@ -53,9 +150,6 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
       );
     }
     const envId = parsed.isRemote ? parsed.envId : "local";
-    // Opening a project always syncs the active environment to the project's
-    // own environment (local, WSL distro, or SSH host).
-    await syncActiveEnvironmentId(envId, { toastError: false });
 
     let resolvedPath = parsed.rawPath;
     let branchHint = "main";
@@ -70,9 +164,32 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
       branchHint = `ssh:${parsed.name}`;
       resolvedPath = `ssh://${parsed.name}${parsed.posixPath === "/" ? "" : parsed.posixPath}`;
     }
-    const info = isSsh
-      ? { cwd: resolvedPath, branch: branchHint }
-      : await selectWorkspace(resolvedPath);
+
+    // Resolve the workspace first; environment and session changes are only
+    // applied after every await has passed a cancellation checkpoint.
+    let info: Json | null = { cwd: resolvedPath, branch: branchHint };
+    if (!isSsh) {
+      const selection = await selectWorkspaceWhenCurrent(resolvedPath, scoped);
+      nativeWriteToken = selection.token;
+      if (scoped.cancelled() || !selection.info) {
+        await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
+        return null;
+      }
+      info = selection.info;
+    }
+
+    // Opening a project always syncs the active environment to the project's
+    // own environment (local, WSL distro, or SSH host).
+    await syncActiveEnvironmentId(envId, {
+      toastError: false,
+      context: scoped,
+      deferApply: true,
+    });
+    if (scoped.cancelled()) {
+      await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
+      return null;
+    }
+
     state.cwd = String(info.cwd ?? resolvedPath);
     state.branch = String(info.branch ?? branchHint);
     el("#branch")!.textContent = state.branch;
@@ -85,14 +202,18 @@ export async function openWorkspace(path: string, options: NewDraftOptions = {})
     const menu = el("#workspace-menu");
     if (menu) menu.hidden = true;
     syncWindowTitle();
-    newDraft(options);
-    await refreshCatalog();
-    await loadWorkspaceFiles();
-    if (!isSsh) {
-      await fetchWorkspaceRepos(state.cwd);
-    }
+    committed = true;
+    nativeWriteToken = null;
+    newDraft({ ...options, fromSelectionTask: true });
+    return {
+      cwd: state.cwd,
+      envId: state.activeEnvironmentId || "local",
+      isSsh,
+    };
   } catch (error) {
-    hooks.toast(`workspace failed: ${String(error)}`);
+    await reconcileUncommittedWorkspace(nativeWriteToken, workspaceBefore);
+    if (!scoped.cancelled()) hooks.toast(`workspace failed: ${String(error)}`);
+    return null;
   }
 }
 
@@ -129,32 +250,131 @@ function synthesizeEnvironment(id: string): DiscoveredEnvironment | null {
   };
 }
 
+interface SyncEnvironmentOptions {
+  toastError?: boolean;
+  context?: SelectionContext;
+  /** Apply the UI labels before awaiting the daemon (explicit user pick). */
+  applyBeforeSync?: boolean;
+  /** Force UI mutation to wait for the daemon synchronizations. */
+  deferApply?: boolean;
+}
+
+function scopeContextToEpoch(context: SelectionContext, epoch: number): SelectionContext {
+  return {
+    source: context.source,
+    scopes: context.scopes,
+    cancelled: () => context.cancelled() || state.selectionEpoch !== epoch,
+  };
+}
+
+interface EnvironmentIntent {
+  serial: number;
+  id: string;
+  isCancelled: () => boolean;
+  /** True once this intent applied its selection to UI/state. */
+  committed: boolean;
+}
+
+const MAX_ENVIRONMENT_INTENTS = 32;
+const environmentIntents: EnvironmentIntent[] = [];
+let environmentIntentSerial = 0;
+
+/**
+ * Return the newest environment intent whose selection was not cancelled
+ * before commit. A committed intent stays authoritative after a later epoch
+ * change invalidates its predicate.
+ */
+function latestActiveEnvironmentIntent(): EnvironmentIntent | null {
+  for (let index = environmentIntents.length - 1; index >= 0; index -= 1) {
+    const candidate = environmentIntents[index];
+    if (candidate && (candidate.committed || !candidate.isCancelled())) return candidate;
+  }
+  return null;
+}
+
+/**
+ * After a cancelled sync already wrote the daemon, restore the daemon to the
+ * winning selection. Re-check after each write so a newer choice is never
+ * overwritten by a stale reconciliation.
+ */
+async function reconcileCancelledEnvironmentWrite(
+  intent: EnvironmentIntent,
+): Promise<void> {
+  let lastPostedId = intent.id;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const latest = latestActiveEnvironmentIntent();
+    const winningId = latest && latest.serial > intent.serial
+      ? latest.id
+      : ((state.activeEnvironmentId || "local").trim() || "local");
+    if (winningId === lastPostedId) return;
+    try {
+      await apiPost("/api/v1/environments/active", { id: winningId });
+    } catch {
+      return;
+    }
+    lastPostedId = winningId;
+  }
+}
+
 /** Sync the daemon + UI labels to one environment id (without opening a browser). */
 async function syncActiveEnvironmentId(
   id: string,
-  options: { toastError?: boolean } = {},
+  options: SyncEnvironmentOptions = {},
 ): Promise<DiscoveredEnvironment | null> {
   const normalized = id.trim() || "local";
   const env =
     state.discoveredEnvironments.find((item) => item.id === normalized) ??
     synthesizeEnvironment(normalized);
-  state.activeEnvironmentId = env?.id ?? normalized;
-  localStorage.setItem("fcode-environment", state.activeEnvironmentId);
-  if (env && !state.discoveredEnvironments.some((item) => item.id === env.id)) {
-    state.discoveredEnvironments = [...state.discoveredEnvironments, env];
+  const targetId = env?.id ?? normalized;
+  const context = options.context;
+  const cancelled = () => Boolean(context?.cancelled());
+  if (cancelled()) return null;
+  const sessionAtStart = state.session;
+  const intent: EnvironmentIntent = {
+    serial: ++environmentIntentSerial,
+    id: targetId,
+    isCancelled: () => cancelled(),
+    committed: false,
+  };
+  environmentIntents.push(intent);
+  if (environmentIntents.length > MAX_ENVIRONMENT_INTENTS) {
+    environmentIntents.splice(0, environmentIntents.length - MAX_ENVIRONMENT_INTENTS);
   }
-  hooks.renderChat();
-  hooks.renderSidePanel();
+  const applyState = () => {
+    state.activeEnvironmentId = targetId;
+    try {
+      localStorage.setItem("fcode-environment", targetId);
+    } catch {
+      // Storage can be unavailable in hardened webviews.
+    }
+    if (env && !state.discoveredEnvironments.some((item) => item.id === env.id)) {
+      state.discoveredEnvironments = [...state.discoveredEnvironments, env];
+    }
+    intent.committed = true;
+    hooks.renderChat();
+    hooks.renderSidePanel();
+  };
+  const applyEarly = Boolean(options.applyBeforeSync) && !options.deferApply;
+  if (applyEarly) applyState();
+  let activeWriteCompleted = false;
   try {
-    await apiPost("/api/v1/environments/active", { id: state.activeEnvironmentId });
-    if (state.session) {
-      await apiPost(`/api/v1/sessions/${state.session}/environment`, {
-        environment_id: state.activeEnvironmentId,
+    await apiPost("/api/v1/environments/active", { id: targetId });
+    activeWriteCompleted = true;
+    if (!cancelled() && sessionAtStart && state.session === sessionAtStart) {
+      await apiPost(`/api/v1/sessions/${sessionAtStart}/environment`, {
+        environment_id: targetId,
       });
     }
   } catch (error) {
-    if (options.toastError !== false) hooks.toast(`environment sync failed: ${String(error)}`);
+    if (options.toastError !== false && !cancelled()) {
+      hooks.toast(`environment sync failed: ${String(error)}`);
+    }
   }
+  if (cancelled()) {
+    if (activeWriteCompleted) await reconcileCancelledEnvironmentWrite(intent);
+    return null;
+  }
+  if (!applyEarly) applyState();
   hooks.renderChat();
   hooks.renderSidePanel();
   return env;
@@ -162,8 +382,16 @@ async function syncActiveEnvironmentId(
 
 /** Sync the active environment to the workspace path (used on boot). */
 export async function syncEnvironmentForWorkspace(path: string): Promise<void> {
-  const parsed = parseWorkspaceEnvironment(path);
-  await syncActiveEnvironmentId(parsed.isRemote ? parsed.envId : "local", { toastError: false });
+  await selectionQueue.runStartup({ scope: "environment" }, async (context) => {
+    const scoped = scopeContextToEpoch(context, state.selectionEpoch);
+    if (scoped.cancelled()) return;
+    const parsed = parseWorkspaceEnvironment(path);
+    await syncActiveEnvironmentId(parsed.isRemote ? parsed.envId : "local", {
+      toastError: false,
+      context: scoped,
+      deferApply: true,
+    });
+  });
 }
 
 export async function pickWorkspace(): Promise<void> {
@@ -180,7 +408,7 @@ export async function pickWorkspace(): Promise<void> {
     return;
   }
   try {
-    const selected = await open({ directory: true, multiple: false, title: "Open a workspace" });
+    const selected = await open({ directory: true, multiple: false, title: t("workspace.switcher.open") });
     if (typeof selected === "string" && selected) await openWorkspace(selected);
   } catch (error) {
     hooks.toast(`folder picker failed: ${String(error)}`);
@@ -191,14 +419,24 @@ export async function pickWorkspace(): Promise<void> {
  * Scan the workspace for child git repositories. Multi-repo parent folders
  * show the selected/first child repo's branch instead of "not a git repo".
  */
-export async function fetchWorkspaceRepos(cwd = state.cwd): Promise<void> {
+export async function fetchWorkspaceRepos(
+  cwd = state.cwd,
+  options: { onlyIfCurrent?: boolean; envId?: string } = {},
+): Promise<void> {
   if (!cwd) {
-    state.discoveredRepos = [];
-    state.selectedRepoPath = null;
+    if (!options.onlyIfCurrent) {
+      state.discoveredRepos = [];
+      state.selectedRepoPath = null;
+    }
     return;
   }
+  const stillCurrent = () =>
+    !options.onlyIfCurrent ||
+    (state.cwd === cwd &&
+      (!options.envId || (state.activeEnvironmentId || "local") === options.envId));
   try {
     const res = await apiGet<WorkspaceGitSummaryLike>(`/api/v1/git/repos?cwd=${encodeURIComponent(cwd)}`);
+    if (!stillCurrent()) return;
     const repos = Array.isArray(res.repos) ? res.repos : [];
     state.discoveredRepos = repos;
     if (repos.length > 0) {
@@ -334,42 +572,58 @@ export async function fetchEnvironments(): Promise<void> {
 }
 
 export async function selectEnvironment(idOrName: string): Promise<void> {
-  const query = String(idOrName ?? "").trim();
-  const env =
-    state.discoveredEnvironments.find((item) => item.id === query || item.name === query) ??
-    synthesizeEnvironment(query);
-  if (!env) {
-    hooks.toast(`environment not found · ${idOrName}`);
-    return;
-  }
-  await syncActiveEnvironmentId(env.id);
-  hooks.toast(`environment · ${env.name}`);
-
-  if (env.kind === "wsl" || env.kind === "ssh") {
-    openRemoteBrowserModal(env, {
-      onSelect: (path) => openWorkspace(path),
-      onError: (error) => hooks.toast(`remote browse failed: ${String(error)}`),
+  await selectionQueue.runUser({ scope: "environment" }, async (context) => {
+    if (context.cancelled()) return;
+    const query = String(idOrName ?? "").trim();
+    const env =
+      state.discoveredEnvironments.find((item) => item.id === query || item.name === query) ??
+      synthesizeEnvironment(query);
+    if (!env) {
+      hooks.toast(`environment not found · ${idOrName}`);
+      return;
+    }
+    const synced = await syncActiveEnvironmentId(env.id, {
+      context,
+      applyBeforeSync: true,
     });
-  }
+    if (!synced || context.cancelled()) return;
+    hooks.toast(`environment · ${env.name}`);
+
+    if (env.kind === "wsl" || env.kind === "ssh") {
+      openRemoteBrowserModal(env, {
+        onSelect: (path) => openWorkspace(path),
+        onError: (error) => hooks.toast(`remote browse failed: ${String(error)}`),
+      });
+    }
+  });
 }
 
 /** Refresh the git-tracked file list used by the composer `@` mention picker. */
-export async function loadWorkspaceFiles(): Promise<void> {
-  if (!state.cwd) {
-    state.workspaceFiles = [];
+export async function loadWorkspaceFiles(
+  target?: { cwd?: string; envId?: string },
+): Promise<void> {
+  const cwd = target?.cwd ?? state.cwd;
+  const envId = target?.envId ?? (state.activeEnvironmentId || "local");
+  const scoped = Boolean(target);
+  if (!cwd) {
+    if (!scoped) state.workspaceFiles = [];
     return;
   }
-  const envId = state.activeEnvironmentId || "local";
+  const stillCurrent = () =>
+    !scoped ||
+    (state.cwd === cwd && (state.activeEnvironmentId || "local") === envId);
+  if (!stillCurrent()) return;
   try {
-    await apiPost("/api/v1/workspaces/authorize", { cwd: state.cwd, environment_id: envId });
+    await apiPost("/api/v1/workspaces/authorize", { cwd, environment_id: envId });
   } catch {
     // Older daemons do not require explicit workspace authorization.
   }
+  if (!stillCurrent()) return;
   try {
     const res = await apiGet<{ files?: string[] }>(
-      `/api/v1/files?cwd=${encodeURIComponent(state.cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
+      `/api/v1/files?cwd=${encodeURIComponent(cwd)}&environment_id=${encodeURIComponent(envId)}&limit=5000`,
     );
-    if (Array.isArray(res.files)) {
+    if (stillCurrent() && Array.isArray(res.files)) {
       state.workspaceFiles = res.files.map(String);
     }
   } catch {

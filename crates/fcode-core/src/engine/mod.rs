@@ -38,6 +38,7 @@ use crate::backend::{
 use crate::error::CoreError;
 use crate::telemetry;
 use crate::tool::{ApprovalGate, ToolClaim, ToolDispatcher, ToolInvocation};
+use crate::workspace::WorkspaceBaseline;
 
 /// Broadcast capacity for journal updates.
 pub const EVENT_BUS_CAPACITY: usize = 512;
@@ -131,6 +132,23 @@ pub struct SessionOptions {
     pub max_turn_cost_usd: Option<f64>,
     /// Optional per-session cumulative estimated USD spend cap.
     pub max_session_cost_usd: Option<f64>,
+}
+
+/// Durable session metadata alongside runtime options in the SQLite store.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionOptionsRecord {
+    #[serde(flatten)]
+    options: SessionOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_baseline: Option<WorkspaceBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_workspace: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkspaceMarker {
+    remote: bool,
+    baseline: Option<WorkspaceBaseline>,
 }
 
 /// Per-prompt overrides layered on top of [`SessionOptions`].
@@ -331,6 +349,10 @@ struct Inner {
     approvals: Option<Arc<dyn ApprovalGate>>,
     active: Mutex<HashMap<SessionId, ActiveTurn>>,
     session_options: Mutex<HashMap<SessionId, SessionOptions>>,
+    /// Workspace baseline captured on the first local turn of each session.
+    baselines: Mutex<HashMap<SessionId, WorkspaceBaseline>>,
+    /// Sessions whose cwd lives on a remote host and has no local directory.
+    remote_sessions: Mutex<std::collections::BTreeSet<SessionId>>,
     max_steps: AtomicUsize,
     bus: broadcast::Sender<EngineNotification>,
     /// Serializes terminal session transitions so `SessionEnded` stays last.
@@ -542,6 +564,8 @@ impl SessionEngine {
                 approvals,
                 active: Mutex::new(HashMap::new()),
                 session_options: Mutex::new(HashMap::new()),
+                baselines: Mutex::new(HashMap::new()),
+                remote_sessions: Mutex::new(std::collections::BTreeSet::new()),
                 max_steps: AtomicUsize::new(initial_max_agent_steps()),
                 bus,
                 transition: Mutex::new(()),
@@ -602,8 +626,15 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.session(session_id)?;
+            let mut record = match store.session_options_json(session_id)? {
+                Some(encoded) => {
+                    serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+                }
+                None => SessionOptionsRecord::default(),
+            };
+            record.options = options.clone();
             let encoded =
-                serde_json::to_string(&options).map_err(fcode_memory::MemoryError::Json)?;
+                serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
             store.set_session_options(session_id, &encoded)?;
         }
         self.inner
@@ -635,8 +666,8 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match store.session_options_json(session_id) {
-                Ok(Some(encoded)) => match serde_json::from_str::<SessionOptions>(&encoded) {
-                    Ok(options) => Some(options),
+                Ok(Some(encoded)) => match serde_json::from_str::<SessionOptionsRecord>(&encoded) {
+                    Ok(record) => Some(record.options),
                     Err(error) => {
                         tracing::warn!(
                             %error,
@@ -666,6 +697,245 @@ impl SessionEngine {
         options
     }
 
+    /// Workspace baseline recorded on this session's first local turn, if any.
+    #[must_use]
+    pub fn session_baseline(&self, session_id: SessionId) -> Option<WorkspaceBaseline> {
+        self.cached_baseline(session_id)
+    }
+
+    /// Record the session baseline once and run the cheap pre-turn workspace
+    /// check on `cwd`.
+    ///
+    /// Remote sessions have no directory on the daemon host and return `Ok(None)`.
+    /// Plain non-git workspaces record `git: false` and only verify that the
+    /// directory still exists and is readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Workspace`] when the workspace directory is missing
+    /// or unreadable, or when a `.git` directory recorded in the baseline has
+    /// vanished or broken since then.
+    pub async fn preflight_workspace(
+        &self,
+        session_id: SessionId,
+        cwd: &str,
+    ) -> Result<Option<WorkspaceBaseline>, CoreError> {
+        if self.is_remote_session(session_id) {
+            return Ok(None);
+        }
+        if let Some(baseline) = self.cached_baseline(session_id) {
+            crate::workspace::check_workspace_async(PathBuf::from(cwd), baseline.clone()).await?;
+            return Ok(Some(baseline));
+        }
+        let baseline = crate::workspace::capture_baseline_async(PathBuf::from(cwd)).await?;
+        let existing_or_remote = {
+            let _transition = self
+                .inner
+                .transition
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let marker = self.load_workspace_marker_with_store(&store, session_id);
+            if marker.remote {
+                self.inner
+                    .remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(session_id);
+                return Ok(None);
+            }
+            if let Some(existing) = marker.baseline {
+                Some(existing)
+            } else {
+                self.persist_workspace_baseline_locked(&store, session_id, Some(&baseline))?;
+                None
+            }
+        };
+        if let Some(existing) = existing_or_remote {
+            crate::workspace::check_workspace_async(PathBuf::from(cwd), existing.clone()).await?;
+            return Ok(Some(existing));
+        }
+        self.inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, baseline.clone());
+        Ok(Some(baseline))
+    }
+
+    fn is_remote_session(&self, session_id: SessionId) -> bool {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remote = self
+            .inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if remote.contains(&session_id) {
+            return true;
+        }
+        drop(remote);
+        let marker = self.load_workspace_marker_with_store(&store, session_id);
+        if marker.remote {
+            self.inner
+                .remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id);
+        }
+        marker.remote
+    }
+
+    fn cached_baseline(&self, session_id: SessionId) -> Option<WorkspaceBaseline> {
+        {
+            let cache = self
+                .inner
+                .baselines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(baseline) = cache.get(&session_id) {
+                return Some(baseline.clone());
+            }
+        }
+        let marker = self.load_workspace_marker(session_id);
+        let baseline = marker.baseline?;
+        self.inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id, baseline.clone());
+        Some(baseline)
+    }
+
+    fn load_workspace_marker(&self, session_id: SessionId) -> WorkspaceMarker {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.load_workspace_marker_with_store(&store, session_id)
+    }
+
+    fn load_workspace_marker_with_store(
+        &self,
+        store: &fcode_memory::MemoryStore,
+        session_id: SessionId,
+    ) -> WorkspaceMarker {
+        let raw = match store.session_options_json(session_id) {
+            Ok(Some(encoded)) => encoded,
+            Ok(None) => return WorkspaceMarker::default(),
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "stored session options could not be loaded");
+                return WorkspaceMarker::default();
+            }
+        };
+        match serde_json::from_str::<SessionOptionsRecord>(&raw) {
+            Ok(record) => WorkspaceMarker {
+                remote: record.remote_workspace.unwrap_or(false),
+                baseline: record.workspace_baseline,
+            },
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "stored session options could not be decoded");
+                WorkspaceMarker::default()
+            }
+        }
+    }
+
+    fn persist_workspace_baseline_locked(
+        &self,
+        store: &fcode_memory::MemoryStore,
+        session_id: SessionId,
+        baseline: Option<&WorkspaceBaseline>,
+    ) -> Result<Option<WorkspaceBaseline>, CoreError> {
+        let mut record = match store.session_options_json(session_id)? {
+            Some(encoded) => {
+                serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+            }
+            None => SessionOptionsRecord::default(),
+        };
+        if baseline.is_some() && record.workspace_baseline.is_some() {
+            // Baseline is recorded once at first turn and must never be overwritten.
+        } else {
+            record.workspace_baseline = baseline.cloned();
+        }
+        let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
+        store.set_session_options(session_id, &encoded)?;
+        Ok(record.workspace_baseline)
+    }
+
+    fn set_remote_workspace_with_store(
+        &self,
+        store: &fcode_memory::MemoryStore,
+        session_id: SessionId,
+        is_remote: bool,
+    ) -> Result<(), CoreError> {
+        let mut record = match store.session_options_json(session_id)? {
+            Some(encoded) => {
+                serde_json::from_str::<SessionOptionsRecord>(&encoded).unwrap_or_default()
+            }
+            None => SessionOptionsRecord::default(),
+        };
+        record.remote_workspace = Some(is_remote);
+        let encoded = serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
+        store.set_session_options(session_id, &encoded)?;
+        let mut remote = self
+            .inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_remote {
+            remote.insert(session_id);
+        } else {
+            remote.remove(&session_id);
+        }
+        Ok(())
+    }
+
+    /// Mark a session as remote-backed (`true`) or local (`false`).
+    ///
+    /// This updates both the in-memory remote-session cache and the persisted
+    /// session record so preflight and environment routing stay aligned after
+    /// rebinds, restarts, branch, and handoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session record cannot be updated.
+    pub fn set_remote_workspace(
+        &self,
+        session_id: SessionId,
+        is_remote: bool,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.set_remote_workspace_with_store(&store, session_id, is_remote)
+    }
+
+    /// Returns `true` when the session workspace lives on a remote host.
+    #[must_use]
+    pub fn session_is_remote(&self, session_id: SessionId) -> bool {
+        self.is_remote_session(session_id)
+    }
+
     /// Create a session and optionally submit its first prompt.
     ///
     /// # Errors
@@ -679,7 +949,7 @@ impl SessionEngine {
             return Err(CoreError::InvalidRequest("model must not be empty".into()));
         }
         let cwd = canonical_workspace(&request.cwd)?;
-        self.start_session_resolved(request, cwd.display().to_string())
+        self.start_session_resolved(request, cwd.display().to_string(), false)
             .await
     }
 
@@ -711,13 +981,14 @@ impl SessionEngine {
                 "remote cwd must be an absolute POSIX path or remote URI".into(),
             ));
         }
-        self.start_session_resolved(request, cwd).await
+        self.start_session_resolved(request, cwd, true).await
     }
 
     async fn start_session_resolved(
         &self,
         request: StartSessionRequest,
         cwd_text: String,
+        remote_workspace: bool,
     ) -> Result<StartedSession, CoreError> {
         // Never seed a session title with the workspace folder name. The first
         // user prompt replaces the placeholder immediately and a background
@@ -760,7 +1031,24 @@ impl SessionEngine {
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.insert_session_and_event(&summary, &event)?;
+            let options_json = if remote_workspace {
+                let record = SessionOptionsRecord {
+                    remote_workspace: Some(true),
+                    ..SessionOptionsRecord::default()
+                };
+                Some(serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?)
+            } else {
+                None
+            };
+            store.insert_session_event_and_options(&summary, &event, options_json.as_deref())?;
+            if remote_workspace {
+                self.inner
+                    .remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(session_id);
+            }
+            // Publish only after the session-creation transaction has committed.
             self.publish_event(JournalUpdate { event, summary })?;
         }
         if request.options != SessionOptions::default() {
@@ -1364,6 +1652,16 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&session_id);
+        self.inner
+            .baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+        self.inner
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
         Ok(())
     }
 
@@ -1631,6 +1929,10 @@ impl SessionEngine {
     /// Branch a session: create a new idle session with a copy of the source
     /// conversation and a visible parent link.
     ///
+    /// `remote_workspace` controls the persisted workspace marker for the new
+    /// child. Pass `true` only when the child session is actually bound to a
+    /// remote execution environment.
+    ///
     /// # Errors
     ///
     /// Returns a journal/session error.
@@ -1638,6 +1940,7 @@ impl SessionEngine {
         &self,
         source: SessionId,
         title: Option<String>,
+        remote_workspace: bool,
     ) -> Result<SessionSummary, CoreError> {
         let _transition = self
             .inner
@@ -1669,7 +1972,24 @@ impl SessionEngine {
         );
         summary.last_seq = 1;
         summary.event_count = 1;
-        store.insert_session_and_event(&summary, &started)?;
+        let options_json = if remote_workspace {
+            let record = SessionOptionsRecord {
+                remote_workspace: Some(true),
+                ..SessionOptionsRecord::default()
+            };
+            Some(serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?)
+        } else {
+            None
+        };
+        store.insert_session_event_and_options(&summary, &started, options_json.as_deref())?;
+        if remote_workspace {
+            self.inner
+                .remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(summary.id);
+        }
+        // Publish only after the session-creation transaction has committed.
         self.publish_event(JournalUpdate {
             event: started,
             summary: summary.clone(),
@@ -1701,6 +2021,8 @@ impl SessionEngine {
                 summary: summary.clone(),
             })?;
         }
+        drop(store);
+        drop(_transition);
         Ok(summary)
     }
 

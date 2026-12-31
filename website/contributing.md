@@ -5,7 +5,7 @@ tagline: "How to set up the project, follow the rules and run all local checks."
 
 # Contributing
 
-Status: v1.0.10. fcode is developed under AGPL-3.0-or-later. The contributor
+Status: v1.1.0. fcode is developed under AGPL-3.0-or-later. The contributor
 contract is the same one the product is held to: small changes, real evidence,
 and no claim without a runnable command behind it.
 

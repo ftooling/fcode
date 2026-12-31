@@ -22,7 +22,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
   width: 100%; min-height: 34px;
   display: flex; align-items: center; gap: 6px;
   padding: 4px 6px; border-radius: var(--radius-sm);
-  border: 1px solid transparent; text-align: left;
+  border: 1px solid transparent; text-align: start;
 }
 .project-button:hover { background: var(--elevated-2); border-color: var(--hairline); }
 .project-folder { color: var(--text-faint); font-size: 11px; width: 12px; }
@@ -45,7 +45,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
   display: flex; align-items: center; gap: 8px;
   width: 100%; min-height: 28px; padding: 3px 8px;
   border-radius: var(--radius-sm); border: 1px solid transparent;
-  color: var(--text-secondary); font-size: 11.5px; text-align: left;
+  color: var(--text-secondary); font-size: 11.5px; text-align: start;
 }
 .side-nav button:hover { color: var(--text); background: var(--elevated-2); }
 .side-nav button.active { color: var(--text); background: var(--elevated-2); border-color: var(--hairline); }
@@ -54,7 +54,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 
 .tree-header {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 6px 10px 6px 14px; margin-top: 2px;
+  padding-block: 6px; padding-inline: 14px 10px; margin-top: 2px;
   color: var(--text-faint); font-size: 9.5px; letter-spacing: 0.09em; text-transform: uppercase;
 }
 .project-tree { overflow: auto; padding: 0 6px 8px; flex: 0 1 auto; min-height: 0; }
@@ -62,13 +62,13 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 .project-node-head {
   display: flex; align-items: center; gap: 6px;
   width: 100%; min-height: 28px; padding: 2px 6px;
-  border-radius: var(--radius-sm); color: var(--text-secondary); font-size: 11.5px; text-align: left;
+  border-radius: var(--radius-sm); color: var(--text-secondary); font-size: 11.5px; text-align: start;
 }
 .project-node-head:hover, .project-node-head.active { background: var(--elevated-2); color: var(--text); }
 .tree-caret { width: 10px; color: var(--text-faint); font-size: 9px; }
 .tree-folder { color: var(--amber); font-size: 11px; }
-.tree-count { margin-left: auto; color: var(--text-faint); font-family: var(--mono); font-size: 9px; }
-.project-children { padding-left: 16px; }
+.tree-count { margin-inline-start: auto; color: var(--text-faint); font-family: var(--mono); font-size: 9px; }
+.project-children { padding-inline-start: 16px; }
 .session-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .session-row .session-link { flex: 1; min-width: 0; }
 .session-rename { width: 28px; min-width: 28px; height: 28px; min-height: 28px; opacity: 0; flex: 0 0 auto; }
@@ -77,7 +77,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
   display: flex; align-items: center; gap: 6px;
   width: 100%; min-height: 28px; padding: 2px 6px;
   border-radius: var(--radius-sm); border: 1px solid transparent;
-  color: var(--text-secondary); font-size: 11px; text-align: left;
+  color: var(--text-secondary); font-size: 11px; text-align: start;
 }
 .session-link:hover { background: var(--elevated-2); color: var(--text); }
 .session-link.active { background: var(--elevated-2); border-color: var(--hairline); color: var(--text); }
@@ -113,7 +113,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 .side-item {
   display: flex; flex-direction: column; gap: 3px;
   width: 100%; min-width: 0; max-width: 100%; min-height: 32px; padding: 5px 7px; margin-bottom: 3px;
-  border-radius: var(--radius-sm); border: 1px solid transparent; text-align: left;
+  border-radius: var(--radius-sm); border: 1px solid transparent; text-align: start;
 }
 .side-item:hover { background: var(--elevated-2); }
 .side-item.active { background: var(--elevated-2); border-color: var(--hairline); }
@@ -128,18 +128,18 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
 }
 .side-form textarea { resize: vertical; min-height: 50px; font-family: var(--mono); }
 .provider-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 2px; min-height: 28px; }
-.provider-dot { display: inline-block; width: 6px; height: 6px; border-radius: 99px; background: var(--text-faint); margin-right: 6px; }
+.provider-dot { display: inline-block; width: 6px; height: 6px; border-radius: 99px; background: var(--text-faint); margin-inline-end: 6px; }
 .provider-dot.ready { background: var(--green); box-shadow: 0 0 7px var(--green); }
 .settings-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
 .settings-tab { min-height: 28px; min-width: 28px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--hairline); color: var(--text-secondary); font-size: 10px; }
 .settings-tab.active { color: var(--text); background: var(--elevated-2); border-color: var(--hairline-strong); }
 .preset-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
-.preset-card { display: flex; flex-direction: column; gap: 3px; min-height: 44px; padding: 8px; border: 1px solid var(--hairline); border-radius: 8px; text-align: left; background: var(--elevated-2); }
+.preset-card { display: flex; flex-direction: column; gap: 3px; min-height: 44px; padding: 8px; border: 1px solid var(--hairline); border-radius: 8px; text-align: start; background: var(--elevated-2); }
 .preset-card b { font-size: 11px; }
 .preset-card span { color: var(--text-secondary); font-size: 10px; }
 .preset-card small { color: var(--text-faint); font-family: var(--mono); font-size: 9px; }
 .shortcut-row { display: flex; align-items: center; gap: 5px; min-height: 28px; border-bottom: 1px solid var(--hairline); color: var(--text-secondary); font-size: 11px; flex-wrap: wrap; }
-.shortcut-row span { margin-left: 4px; }
+.shortcut-row span { margin-inline-start: 4px; }
 
 /* ---------- project/session hover actions & full environment badges ---------- */
 /*
@@ -190,7 +190,7 @@ html[data-theme="solarized-light"] .brand-light-only { display: inline-block; }
   flex: 0 0 auto; max-width: none; white-space: nowrap;
   padding: 0 5px; font-size: 8px; line-height: 1.55;
 }
-.project-node-head .tree-count { margin-left: 0; flex: 0 0 auto; transition: opacity var(--motion) var(--ease); }
+.project-node-head .tree-count { margin-inline-start: 0; flex: 0 0 auto; transition: opacity var(--motion) var(--ease); }
 .project-node:hover .project-node-head .tree-count,
 .project-node:focus-within .project-node-head .tree-count {
   opacity: 0.35;

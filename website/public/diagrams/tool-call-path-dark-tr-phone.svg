@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 772" width="360" height="772" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Her araç çağrısında olan beş adım</title>
+  <desc id="diagram-desc">Model çıktısına güvenilmez; kontrol edilemeyen istek reddedilir. Her araç çağrısında olan beş adım: önce kayıt, onay (sorma modu), rol, mod ve eklentiler, kurallar ve sandbox, sonuç günlüğe. İstek ilk olarak günlüğe yazılır; kullanıcı retleri gönderimden önce durur, plan retlerini dağıtıcı verir, sandbox kurulamazsa komut çalışmaz (çıkış kodu 126) ve yarım kalan istekler belirsiz sayılıp yeniden çalıştırılmaz.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #F4F5F7; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #A3B0BE; }
+    .accent { fill: #FF6B70; }
+  </style>
+  <rect x="1" y="1" width="358" height="770" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="18" y="30">Her araç çağrısında</text>
+  <text class="title" x="18" y="52">olan beş adım</text>
+  <text class="small" x="18" y="72">Model çıktısına güvenilmez; kontrol</text>
+  <text class="small" x="18" y="91">edilemeyen istek reddedilir.</text>
+  <rect x="18" y="114" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="127" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="147" text-anchor="middle">1</text>
+  <text class="label" x="72" y="137">Önce kayıt</text>
+  <text class="small" x="72" y="158">istek ilk olarak günlüğe yazılır</text>
+  <rect x="18" y="182" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="195" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="215" text-anchor="middle">2</text>
+  <text class="label" x="72" y="205">Onay (sorma modu)</text>
+  <text class="small" x="72" y="226">kullanıcı onaylar veya reddeder</text>
+  <rect x="18" y="250" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="263" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="283" text-anchor="middle">3</text>
+  <text class="label" x="72" y="273">Rol, mod ve eklentiler</text>
+  <text class="small" x="72" y="294">gönderimden önce denetlenir</text>
+  <rect x="18" y="318" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="331" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="351" text-anchor="middle">4</text>
+  <text class="label" x="72" y="341">Kurallar ve sandbox</text>
+  <text class="small" x="72" y="362">yol politikası, izin listesi, sandbox</text>
+  <rect x="18" y="386" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="399" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="419" text-anchor="middle">5</text>
+  <text class="label" x="72" y="409">Sonuç günlüğe</text>
+  <text class="small" x="72" y="430">kalıcı sonuç veya belirsiz</text>
+  <rect x="18" y="464" width="324" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <rect x="32" y="482" width="9" height="9" rx="2" fill="#E5484D"/>
+  <text class="label" x="49" y="491">Plan ve ret</text>
+  <text class="small" x="32" y="514">Kullanıcı retleri gönderimden önce durur.</text>
+  <text class="small" x="32" y="536">Plan retlerini dağıtıcı verir.</text>
+  <rect x="18" y="564" width="324" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <rect x="32" y="582" width="9" height="9" rx="2" fill="#E5484D"/>
+  <text class="label" x="49" y="591">Güvenli hata</text>
+  <text class="small" x="32" y="614">Sandbox kurulamazsa komut çalışmaz</text>
+  <text class="small" x="32" y="636">(çıkış kodu 126).</text>
+  <rect x="18" y="664" width="324" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <rect x="32" y="682" width="9" height="9" rx="2" fill="#E5484D"/>
+  <text class="label" x="49" y="691">Çökme sonrası</text>
+  <text class="small" x="32" y="714">Yarım kalan istekler belirsiz sayılır</text>
+  <text class="small" x="32" y="736">ve yeniden çalıştırılmaz.</text>
+</svg>

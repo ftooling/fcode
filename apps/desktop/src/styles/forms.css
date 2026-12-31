@@ -694,11 +694,22 @@ html[data-theme="solarized-light"] .brand-mark-stack .brand-light-only { display
 .wizard-advanced > summary { cursor: pointer; font-weight: 600; color: var(--text-secondary); min-height: 28px; display: flex; align-items: center; }
 .wizard-advanced[open] > summary { color: var(--text); margin-bottom: 6px; }
 .wizard-advanced-actions { margin-top: 10px; }
-.provider-catalog-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; text-align: left; }
-.ghost-button.small.provider-catalog-item { height: auto; padding: 5px 9px; white-space: normal; }
-.provider-catalog-item.unsupported { opacity: 0.6; cursor: not-allowed; }
-.provider-catalog-name { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-.provider-catalog-reason { flex-basis: 100%; min-width: 0; max-width: 100%; color: var(--text-faint); font-size: 10.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.provider-catalog-groups { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.provider-catalog-list { display: flex; flex-direction: column; gap: 5px; width: 100%; min-width: 0; }
+.provider-catalog-item {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center; gap: 8px;
+  width: 100%; min-height: 36px; padding: 7px 11px;
+  border-radius: 8px; text-align: left;
+}
+.ghost-button.small.provider-catalog-item { height: auto; padding: 7px 11px; white-space: normal; }
+.provider-catalog-item.unsupported { opacity: 0.72; cursor: not-allowed; }
+.provider-catalog-name { min-width: 0; max-width: 100%; font-weight: 600; overflow-wrap: anywhere; }
+.provider-catalog-hint { min-width: 0; color: var(--text-faint); font-size: 10.5px; white-space: nowrap; }
+.provider-catalog-state { justify-self: end; white-space: nowrap; }
+.provider-catalog-state-muted { color: var(--text-faint); font-size: 10.5px; }
+/* One clean line: long localized reasons ellipsize instead of wrapping. */
+.provider-catalog-reason { grid-column: 1 / -1; min-width: 0; max-width: 100%; color: var(--text-faint); font-size: 10.5px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .auth-unsupported { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
 .mcp-connected-section { border: 1px solid var(--hairline); border-radius: 12px; padding: 12px; margin-bottom: 12px; background: var(--elevated); }
 .mcp-connected-list { display: grid; gap: 6px; }

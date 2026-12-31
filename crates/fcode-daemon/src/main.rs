@@ -193,10 +193,12 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     let workspace_locks =
         std::sync::Arc::new(fcode_daemon::workspace_lock::WorkspaceLockRegistry::new());
     let active_repos = std::sync::Arc::new(fcode_daemon::active_repo::ActiveRepoRegistry::new());
+    let file_hashes = std::sync::Arc::new(fcode_daemon::dispatcher::ReadFileHashes::new());
     let dispatcher = std::sync::Arc::new(
         WorkspaceDispatcher::new()
             .with_read_only(read_only.clone())
             .with_checkpoints(std::sync::Arc::clone(&checkpoints))
+            .with_file_hashes(std::sync::Arc::clone(&file_hashes))
             .with_permissions(std::sync::Arc::clone(&permissions))
             .with_plugins(std::sync::Arc::clone(&plugins))
             .with_environments(std::sync::Arc::clone(&environments))
@@ -227,6 +229,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
         .with_telemetry(telemetry)
         .with_read_only(read_only)
         .with_checkpoints(checkpoints)
+        .with_read_file_hashes(file_hashes)
         .with_permissions(permissions)
         .with_approvals(approvals)
         .with_environments(environments)

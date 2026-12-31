@@ -96,6 +96,7 @@ function loadTsModule(rel, stubs = {}) {
   }
 }
 
+const { createSelectionQueue } = loadTsModule("src/lib/selection-queue.ts");
 const brandCopy = JSON.parse(readSrc("../../shared/brand-copy.json"));
 const EN = JSON.parse(readSrc("src/i18n/en.json"));
 
@@ -227,7 +228,7 @@ test("renderAttachmentsMarkup never fabricates a thumbnail for a plain file path
 installGlobal("localStorage", createStorage());
 const store = loadTsModule("src/state/store.ts", {
   "../../package.json": JSON.parse(readSrc("package.json")),
-  "../i18n": { setLocale: () => {} },
+  "../i18n": { setLocale: () => {}, isLocale: (value) => value === "en" || value === "tr" || value === "fa" },
   "../lib/format": {
     workspaceName: (path) => String(path).split(/[\\/]/).filter(Boolean).pop() ?? "",
   },
@@ -315,6 +316,8 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
   },
   "../components/chat": { parseDiff: () => [] },
   "../i18n": { t },
+  "../lib/composer-history": { pushPromptHistory: () => {} },
+  "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
   "../lib/format": {
     formatId: (value) => String(value),
     humanStatus: (value) => String(value),

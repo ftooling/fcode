@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Furkan Köykıran -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 754" width="360" height="754" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Five steps of every tool call</title>
+  <desc id="diagram-desc">Model output is untrusted; what cannot be checked is refused. Five steps of every tool call: write-ahead claim, approval in ask mode, role, mode and plugin checks, policy and sandbox, and journal outcome. The request is journaled first; user denials stop before dispatch, plan denials come from the dispatcher, sandbox setup failure exits 126 and never runs unsandboxed, and interrupted requests close indeterminate and are never re-executed.</desc>
+  <style>
+    .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; fill: #F4F5F7; }
+    .label { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 650; fill: #F4F5F7; }
+    .small { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; fill: #A3B0BE; }
+    .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; fill: #F4F5F7; }
+    .faint { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #7C8A99; }
+    .mono { font-family: ui-monospace, "IBM Plex Mono", Menlo, Consolas, monospace; font-size: 13px; fill: #A3B0BE; }
+    .accent { fill: #FF6B70; }
+  </style>
+  <rect x="1" y="1" width="358" height="752" rx="14" fill="#090D12" stroke="#1E2935"/>
+  <text class="title" x="18" y="32">Five steps of every tool call</text>
+  <text class="small" x="18" y="54">Model output is untrusted; what cannot</text>
+  <text class="small" x="18" y="73">be checked is refused.</text>
+  <rect x="18" y="96" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="109" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="129" text-anchor="middle">1</text>
+  <text class="label" x="72" y="119">Write-ahead claim</text>
+  <text class="small" x="72" y="140">request journaled first</text>
+  <rect x="18" y="164" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="177" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="197" text-anchor="middle">2</text>
+  <text class="label" x="72" y="187">Approval (ask mode)</text>
+  <text class="small" x="72" y="208">interactive approval</text>
+  <rect x="18" y="232" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="245" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="265" text-anchor="middle">3</text>
+  <text class="label" x="72" y="255">Role, mode and plugins</text>
+  <text class="small" x="72" y="276">checked before dispatch</text>
+  <rect x="18" y="300" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="313" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="333" text-anchor="middle">4</text>
+  <text class="label" x="72" y="323">Policy and sandbox</text>
+  <text class="small" x="72" y="344">path policy, allowlist, sandbox</text>
+  <rect x="18" y="368" width="324" height="58" rx="9" fill="#0E141B" stroke="#1E2935"/>
+  <rect x="30" y="381" width="30" height="30" rx="6" fill="#E5484D" fill-opacity="0.14"/>
+  <text class="label accent" x="45" y="401" text-anchor="middle">5</text>
+  <text class="label" x="72" y="391">Journal outcome</text>
+  <text class="small" x="72" y="412">durable result or indeterminate</text>
+  <rect x="18" y="446" width="324" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <rect x="32" y="464" width="9" height="9" rx="2" fill="#E5484D"/>
+  <text class="label" x="49" y="473">Plan and deny</text>
+  <text class="small" x="32" y="496">User denials stop before dispatch.</text>
+  <text class="small" x="32" y="518">Plan denials come from the dispatcher.</text>
+  <rect x="18" y="546" width="324" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <rect x="32" y="564" width="9" height="9" rx="2" fill="#E5484D"/>
+  <text class="label" x="49" y="573">Fail closed</text>
+  <text class="small" x="32" y="596">Sandbox setup failure exits 126</text>
+  <text class="small" x="32" y="618">without running the command.</text>
+  <rect x="18" y="646" width="324" height="88" rx="9" fill="#131B24" stroke="#1E2935"/>
+  <rect x="32" y="664" width="9" height="9" rx="2" fill="#E5484D"/>
+  <text class="label" x="49" y="673">Recovery</text>
+  <text class="small" x="32" y="696">Interrupted requests close indeterminate</text>
+  <text class="small" x="32" y="718">and are never re-executed.</text>
+</svg>

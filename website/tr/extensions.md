@@ -5,7 +5,7 @@ tagline: "Beceriler, eklentiler, bağlayıcılar ve MCP sunucularıyla yetenek e
 
 # Uzantılar: MCP, Eklentiler, Beceriler
 
-Durum: v1.0.10. fcode'un uzantı yüzeyleri küçük ve bildirimseldir: beceriler markdown'dır, eklentiler bir TOML manifesti artı bir komut listesidir, bağlayıcılar MCP kayıt defterine tek tıkla eklenen şablonlardır. Her uzak kurulum 40 karakterlik tam bir commit SHA'sına sabitlenir, böylece değişebilir bir üst kaynak sonraki başlatmada çalışan şeyi değiştiremez.
+Durum: v1.1.0. fcode'un uzantı yüzeyleri küçük ve bildirimseldir: beceriler markdown'dır, eklentiler bir TOML manifesti artı bir komut listesidir, bağlayıcılar MCP kayıt defterine tek tıkla eklenen şablonlardır. Her uzak kurulum 40 karakterlik tam bir commit SHA'sına sabitlenir, böylece değişebilir bir üst kaynak sonraki başlatmada çalışan şeyi değiştiremez.
 
 Aşağıdaki CLI komutları masaüstü **Settings** merkezinde ve **Plugins & Skills** sayfasında da karşılık bulur; bu sayfa Eklentiler ve Beceriler'i ayrı sekmelerde tutar. Ham yapılandırma dosyaları ve beceri/eklenti klasörleri masaüstü sayfasından tek tıkla açılır (ve `/mcp config` TUI'da ham MCP yapılandırmasını yazdırır).
 

@@ -25,6 +25,9 @@ use crate::mcp_session::{McpSessionRegistry, load_static_mcp_configs};
 use crate::permission::PermissionRegistry;
 use crate::session_policy::{RuntimeMode, SessionPolicy};
 
+type PromptAdmissionCheck =
+    Arc<dyn Fn(SessionId) -> Result<(), fcode_core::CoreError> + Send + Sync>;
+
 /// Executor that runs every ACP prompt through a real fcode session.
 pub struct EngineAcpExecutor {
     engine: SessionEngine,
@@ -34,6 +37,7 @@ pub struct EngineAcpExecutor {
     mcp: Option<Arc<McpSessionRegistry>>,
     mcp_config_file: PathBuf,
     permissions: Option<Arc<PermissionRegistry>>,
+    prompt_admission: Option<PromptAdmissionCheck>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +71,15 @@ impl EngineAcpExecutor {
             mcp: None,
             mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
             permissions: None,
+            prompt_admission: None,
         }
+    }
+
+    /// Attach a shared prompt-admission check (used for remote rebind safety).
+    #[must_use]
+    pub fn with_prompt_admission(mut self, check: PromptAdmissionCheck) -> Self {
+        self.prompt_admission = Some(check);
+        self
     }
 
     /// Attach the shared external MCP session registry.
@@ -421,6 +433,10 @@ impl PromptExecutor for EngineAcpExecutor {
                 .map(|snapshot| snapshot.summary.last_seq)
                 .unwrap_or(0);
             let turn_id = TurnId::new();
+            if let Some(check) = &self.prompt_admission {
+                check(state.engine_session)
+                    .map_err(|error| ExecutorError::Failed(error.to_string()))?;
+            }
             let ticket = engine
                 .begin_prompt(state.engine_session, turn_id, &text)
                 .map_err(|error| ExecutorError::Failed(error.to_string()))?;

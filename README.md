@@ -7,6 +7,8 @@
 
 <h1 align="center">fcode</h1>
 
+[English](README.md) | [Türkçe](README.tr.md)
+
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7dd3a8.svg" /></a>
@@ -23,6 +25,8 @@ fcode is an open source, local-first coding agent written in Rust. Use it in the
 
 ## Install
 
+**Recommended:** the one-line install script. On Linux and macOS, `install.sh` needs `curl`, `tar`, `awk`, and `sha256sum` or `shasum`, and checks the SHA-256 sums before installing. On Windows, `install.ps1` uses the built-in `Get-FileHash` and `Expand-Archive` and needs no extra tools.
+
 **Linux and macOS**
 
 ```bash
@@ -35,17 +39,42 @@ curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install
 irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
 ```
 
-**Or use a package manager**
+<details>
+<summary>Other ways to install</summary>
+
+**npm**
 
 ```bash
 npm install -g @ftooling/fcode      # Linux x64/arm64 (glibc), macOS x64/arm64, Windows x64
-brew install ftooling/tap/fcode     # macOS, Linux
-scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode   # Windows
 ```
 
-Try it without installing: `npx @ftooling/fcode`.
+**Homebrew (macOS, Linux)**
 
-Desktop app for Windows: the installer is on the [latest release](https://github.com/ftooling/fcode/releases/latest).
+```bash
+brew install ftooling/tap/fcode
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop bucket add fcode https://github.com/ftooling/scoop-bucket; scoop install fcode
+```
+
+**Try it once with npx**
+
+```bash
+npx @ftooling/fcode
+```
+
+**Desktop app for Windows**
+
+The installer is on the [latest release](https://github.com/ftooling/fcode/releases/latest). It is not signed yet; verify the download with `SHA256SUMS.txt`.
+
+**From source**
+
+Build steps and requirements are in the [getting-started guide](https://ftooling.dev/fcode/getting-started#install-from-source).
+
+</details>
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

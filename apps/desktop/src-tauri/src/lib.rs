@@ -2216,7 +2216,7 @@ fn merge_restore_state(
     if let Some(locale) = payload
         .get("locale")
         .and_then(Value::as_str)
-        .filter(|value| matches!(*value, "en" | "tr"))
+        .filter(|value| matches!(*value, "en" | "tr" | "fa"))
     {
         tray::set_locale(locale);
         object.insert("locale".to_string(), Value::String(locale.to_string()));
@@ -2430,6 +2430,7 @@ async fn apply_update_and_restart(
 async fn tray_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
     tray::set_locale(&locale);
     tray::notify_locale_changed(&app, &locale);
+    tray::rebuild_menu_on_locale_change(&app);
     tray::refresh_sessions_off_thread(&app).await
 }
 

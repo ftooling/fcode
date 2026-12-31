@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -98,6 +99,44 @@ pub struct AnchoredFile {
 }
 
 impl AnchoredFile {
+    /// Build an anchored view from an in-memory byte buffer.
+    ///
+    /// Callers that already read the file can use this so the anchors, the
+    /// rendered content, and any recorded hash all derive from the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolsError::TooLarge`] or [`ToolsError::NotUtf8`].
+    pub fn from_bytes(path: impl Into<PathBuf>, bytes: &[u8]) -> Result<Self, ToolsError> {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(ToolsError::TooLarge {
+                size: bytes.len() as u64,
+                limit: MAX_FILE_BYTES,
+            });
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|error| ToolsError::NotUtf8(error.to_string()))?;
+        let crlf = text.contains("\r\n");
+        let normalized = if crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.to_string()
+        };
+        let trailing_newline = normalized.ends_with('\n');
+        let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+        let lines = if body.is_empty() && !trailing_newline {
+            Vec::new()
+        } else {
+            body.split('\n').map(str::to_string).collect()
+        };
+        Ok(Self {
+            path: path.into(),
+            lines,
+            crlf,
+            trailing_newline,
+        })
+    }
+
     /// Path that was read.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -142,6 +181,28 @@ impl AnchoredFile {
             .map(|(index, text)| format!("{:>4}#{}|{}", index + 1, line_hash(text), text))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Whether `render()` would exceed `limit` bytes, without building it.
+    ///
+    /// Counts the exact `LINE#HASH|text` formatting (`{:>4}` padded line
+    /// number, `#`, `HASH_CHARS`, `|`, text) plus `"\n"` separators and stops
+    /// as soon as the running byte length exceeds `limit`.
+    #[must_use]
+    pub fn rendered_len_exceeds(&self, limit: usize) -> bool {
+        let mut total = 0_usize;
+        for (index, text) in self.lines.iter().enumerate() {
+            let digits = (index + 1).to_string().len().max(4);
+            let prefix = digits + 1 + HASH_CHARS + 1;
+            total = total
+                .saturating_add(usize::from(index > 0))
+                .saturating_add(prefix)
+                .saturating_add(text.len());
+            if total > limit {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reconstruct the original text.
@@ -204,12 +265,19 @@ pub struct EditReceipt {
     pub applied: usize,
 }
 
-/// Read a file with anchors.
+/// Read a file with anchors, returning both the anchored view and exact bytes.
+///
+/// The size check runs against `fs::metadata` before opening the file, and the
+/// read uses `take(MAX_FILE_BYTES + 1)` from the single opened handle so sparse,
+/// growing, or racing files cannot trigger an unbounded allocation or split the
+/// anchors from the recorded bytes.
 ///
 /// # Errors
 ///
 /// Returns [`ToolsError::TooLarge`], [`ToolsError::NotUtf8`], or an I/O error.
-pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError> {
+pub fn read_anchored_with_bytes(
+    path: impl AsRef<Path>,
+) -> Result<(AnchoredFile, Vec<u8>), ToolsError> {
     let path = path.as_ref();
     let metadata = fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
@@ -218,42 +286,45 @@ pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError>
             limit: MAX_FILE_BYTES,
         });
     }
-    let bytes = fs::read(path)?;
-    let text = String::from_utf8(bytes).map_err(|error| ToolsError::NotUtf8(error.to_string()))?;
-    let crlf = text.contains("\r\n");
-    let normalized = if crlf {
-        text.replace("\r\n", "\n")
-    } else {
-        text
-    };
-    let trailing_newline = normalized.ends_with('\n');
-    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
-    let lines = if body.is_empty() && !trailing_newline {
-        Vec::new()
-    } else {
-        body.split('\n').map(str::to_string).collect()
-    };
-    Ok(AnchoredFile {
-        path: path.to_path_buf(),
-        lines,
-        crlf,
-        trailing_newline,
-    })
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ToolsError::TooLarge {
+            size: bytes.len() as u64,
+            limit: MAX_FILE_BYTES,
+        });
+    }
+    let anchored = AnchoredFile::from_bytes(path, &bytes)?;
+    Ok((anchored, bytes))
 }
 
-/// Apply a validated edit batch atomically.
+/// Read a file with anchors.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::TooLarge`], [`ToolsError::NotUtf8`], or an I/O error.
+pub fn read_anchored(path: impl AsRef<Path>) -> Result<AnchoredFile, ToolsError> {
+    read_anchored_with_bytes(path).map(|(file, _)| file)
+}
+
+/// Apply a validated edit batch atomically, returning the pre-edit bytes read
+/// from the validated buffer alongside the receipt and the exact bytes written.
 ///
 /// # Errors
 ///
 /// Returns [`ToolsError::StaleAnchor`] or [`ToolsError::LineOutOfRange`] when
 /// an anchor is invalid, and an I/O error when writing fails. No file bytes are
 /// changed unless every anchor validates.
-pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditReceipt, ToolsError> {
+pub fn apply_edits_with_bytes(
+    path: impl AsRef<Path>,
+    edits: &[EditOp],
+) -> Result<(EditReceipt, Vec<u8>, Vec<u8>), ToolsError> {
     if edits.is_empty() {
         return Err(ToolsError::EmptyEdit);
     }
     let path = path.as_ref();
-    let file = read_anchored(path)?;
+    let (file, pre_bytes) = read_anchored_with_bytes(path)?;
     let mut seen = std::collections::BTreeSet::new();
     for edit in edits {
         let anchor = edit.anchor();
@@ -313,13 +384,29 @@ pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditRecei
         content.push_str(if file.crlf { "\r\n" } else { "\n" });
     }
     let permissions = fs::metadata(path)?.permissions();
-    write_atomic(path, content.as_bytes(), permissions)?;
-    Ok(EditReceipt {
-        path: path.to_path_buf(),
-        lines_before: file.len(),
-        lines_after: lines.len(),
-        applied,
-    })
+    let bytes = content.into_bytes();
+    write_atomic(path, &bytes, permissions)?;
+    Ok((
+        EditReceipt {
+            path: path.to_path_buf(),
+            lines_before: file.len(),
+            lines_after: lines.len(),
+            applied,
+        },
+        pre_bytes,
+        bytes,
+    ))
+}
+
+/// Apply a validated edit batch atomically.
+///
+/// # Errors
+///
+/// Returns [`ToolsError::StaleAnchor`] or [`ToolsError::LineOutOfRange`] when
+/// an anchor is invalid, and an I/O error when writing fails. No file bytes are
+/// changed unless every anchor validates.
+pub fn apply_edits(path: impl AsRef<Path>, edits: &[EditOp]) -> Result<EditReceipt, ToolsError> {
+    apply_edits_with_bytes(path, edits).map(|(receipt, _, _)| receipt)
 }
 
 fn split_text(text: &str) -> Vec<String> {
@@ -373,6 +460,35 @@ mod tests {
         );
         assert!("0#abcd".parse::<HashAnchor>().is_err());
         assert!("1#zzzz".parse::<HashAnchor>().is_err());
+    }
+
+    #[test]
+    fn rendered_len_exceeds_matches_render_length_boundary() {
+        let empty = AnchoredFile::from_bytes("empty.txt", b"").expect("empty");
+        assert_eq!(empty.render().len(), 0);
+        assert!(!empty.rendered_len_exceeds(0));
+        assert!(!empty.rendered_len_exceeds(1));
+
+        // Includes 9999 -> 10000 transition so padding and separator widths match.
+        let body = (1..=10_050)
+            .map(|line| format!("line {line} some unicode \u{00e9}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let large = AnchoredFile::from_bytes("large.txt", body.as_bytes()).expect("large");
+        let exact = large.render().len();
+        assert!(large.rendered_len_exceeds(exact - 1));
+        assert!(!large.rendered_len_exceeds(exact));
+        assert!(!large.rendered_len_exceeds(exact + 1));
+        assert!(large.rendered_len_exceeds(0));
+
+        // Single- and two-line files exercise the separator and padding widths.
+        for bytes in [b"alpha\n".as_slice(), b"alpha\nbeta\n".as_slice()] {
+            let file = AnchoredFile::from_bytes("small.txt", bytes).expect("small");
+            let exact = file.render().len();
+            assert!(file.rendered_len_exceeds(exact - 1));
+            assert!(!file.rendered_len_exceeds(exact));
+            assert!(!file.rendered_len_exceeds(exact + 1));
+        }
     }
 
     #[test]
@@ -439,6 +555,22 @@ mod tests {
     }
 
     #[test]
+    fn apply_edits_with_bytes_returns_pre_and_post_edit_bytes() {
+        let original = b"alpha\nbeta\n".to_vec();
+        let (_dir, path) = temp_file(&original);
+        let anchor = line_hash("alpha");
+        let edits = vec![EditOp::Replace {
+            anchor: HashAnchor::new(1, anchor).expect("anchor"),
+            text: "ALPHA".to_string(),
+        }];
+        let (receipt, pre_bytes, written) = apply_edits_with_bytes(&path, &edits).expect("apply");
+        assert_eq!(receipt.applied, 1);
+        assert_eq!(pre_bytes, original, "pre-edit bytes match validated buffer");
+        assert_eq!(written, b"ALPHA\nbeta\n".to_vec());
+        assert_eq!(fs::read(&path).expect("read back"), written);
+    }
+
+    #[test]
     fn duplicate_and_out_of_range_edits_are_rejected() {
         let (_dir, path) = temp_file(b"alpha\n");
         let file = read_anchored(&path).expect("read");
@@ -484,6 +616,30 @@ mod tests {
         assert!(matches!(
             read_anchored(&path),
             Err(ToolsError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn read_anchored_with_bytes_returns_matching_bytes_and_rejects_oversized_files() {
+        let (_dir, path) = temp_file(b"alpha\nbeta\n");
+        let (file, bytes) = read_anchored_with_bytes(&path).expect("read");
+        assert_eq!(bytes, b"alpha\nbeta\n");
+        assert_eq!(file.content().as_bytes(), bytes);
+        assert_eq!(
+            file.render(),
+            read_anchored(&path).expect("anchored").render()
+        );
+
+        let (_dir, path) = temp_file(b"small");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        let size = MAX_FILE_BYTES + 1;
+        handle.set_len(size).expect("set len");
+        assert!(matches!(
+            read_anchored_with_bytes(&path),
+            Err(ToolsError::TooLarge { size: actual, limit: MAX_FILE_BYTES }) if actual == size
         ));
     }
 

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Furkan Köykıran
 
 pkgname=fcode-bin
-pkgver=1.0.10
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Native Rust coding-agent harness with TUI, desktop app, swarm and MCP/ACP"
 arch=('x86_64' 'aarch64')

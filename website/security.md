@@ -1,11 +1,11 @@
 ---
-description: "Read the rules that keep fcode safe: model allowlists, restricted commands and files, network checks, permissions and a code signing policy; v1.0.10 unsigned."
-tagline: "Isolated commands, permissions, allowlists and a code signing policy; v1.0.10 is unsigned."
+description: "Read the rules that keep fcode safe: model allowlists, restricted commands and files, network checks, permissions and a code signing policy; v1.1.0 unsigned."
+tagline: "Isolated commands, permissions, allowlists and a code signing policy; v1.1.0 is unsigned."
 ---
 
 # Security Model
 
-This page describes boundaries that exist in the code of v1.0.10: not
+This page describes boundaries that exist in the code of v1.1.0: not
 aspirational controls. The full contract lives in
 [`docs/SECURITY_MODEL.md`](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
@@ -13,7 +13,7 @@ aspirational controls. The full contract lives in
 
 - **Roles:** maintainers own source, release workflow, and signing approvals; GitHub Actions builds tagged release artifacts; SignPath Foundation reviews and approves code signing.
 - **Pipeline:** `.github/workflows/release.yml` builds release artifacts on tagged commits with pinned actions, least-privilege permissions, and published `SHA256SUMS.txt` checksums.
-- **Status:** SignPath Foundation has approved fcode for free code signing through [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Test-signing CI (`.github/workflows/signpath-test.yml`, `workflow_dispatch` only) is active with the self-signed test certificate. Production Authenticode signing turns on once the SignPath HSM release certificate is issued and the `SIGNPATH_RELEASE_ENABLED` release variable is enabled. v1.0.10 release artifacts are unsigned and verified with SHA-256 checksums (`SHA256SUMS.txt`).
+- **Status:** SignPath Foundation has approved fcode for free code signing through [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Test-signing CI (`.github/workflows/signpath-test.yml`, `workflow_dispatch` only) is active with the self-signed test certificate. Production Authenticode signing turns on once the SignPath HSM release certificate is issued and the `SIGNPATH_RELEASE_ENABLED` release variable is enabled. v1.1.0 release artifacts are unsigned and verified with SHA-256 checksums (`SHA256SUMS.txt`).
 - **Privacy:** [https://ftooling.dev/fcode/privacy](https://ftooling.dev/fcode/privacy).
 
 ## Trust boundaries
@@ -33,8 +33,14 @@ closed: a denied resolution or missing capability stops the operation rather tha
 falling back to a weaker path.
 
 <figure class="shot">
-  <img class="dark-only" src="/diagrams/tool-call-path-dark.svg" alt="Diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" loading="eager" decoding="async" />
-  <img class="light-only" src="/diagrams/tool-call-path-light.svg" alt="Light-theme diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" loading="eager" decoding="async" />
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/tool-call-path-dark-phone.svg" width="360" height="754" />
+    <img src="/diagrams/tool-call-path-dark.svg" alt="Diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" loading="eager" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/tool-call-path-light-phone.svg" width="360" height="754" />
+    <img src="/diagrams/tool-call-path-light.svg" alt="Light-theme diagram titled Five steps of every tool call: five steps on the left: write-ahead claim, approval (ask mode), role, mode and plugins, policy and sandbox, and journal outcome; with notes on the right for plan and deny, fail closed, and recovery. Model output is untrusted; what cannot be checked is refused." width="1120" height="760" loading="eager" decoding="async" />
+  </picture>
   <figcaption>The request is journaled first; user denials stop before dispatch, plan denials come from the dispatcher, sandbox setup failure exits 126 without running the command, and interrupted requests close indeterminate and are never re-executed.</figcaption>
 </figure>
 

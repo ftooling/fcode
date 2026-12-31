@@ -14,7 +14,7 @@ pub mod worktree;
 pub use error::ToolsError;
 pub use hash_edit::{
     AnchoredFile, EditOp, EditReceipt, HASH_CHARS, HashAnchor, MAX_FILE_BYTES, apply_edits,
-    line_hash, read_anchored,
+    apply_edits_with_bytes, line_hash, read_anchored, read_anchored_with_bytes,
 };
 pub use policy::{Access, AllowlistEntry, HardDenySet, Policy, resolve_path, save_policy_file};
 pub use sandbox::{SandboxKind, SandboxPolicy, apply, landlock_supported};

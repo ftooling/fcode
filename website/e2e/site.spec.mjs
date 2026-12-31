@@ -48,6 +48,12 @@ const DEMO_FILES = [
   "fcode-desktop-session-dark.webp",
   "fcode-desktop-session-light.webp",
   "fcode-desktop-verticals-status-dark.webp",
+  "fcode-desktop-layout-dark.webp",
+  "fcode-desktop-settings-providers-dark.webp",
+  "fcode-desktop-provider-wizard-dark.webp",
+  "fcode-desktop-context-menu-dark.webp",
+  "fcode-desktop-approval-dark.webp",
+  "fcode-desktop-terminal-dark.webp",
   "fcode-install-tui.gif",
   "fcode-swarm-mcp.gif",
   "fcode-tui-welcome.mp4",
@@ -192,8 +198,18 @@ async function setTheme(page, theme) {
   const html = page.locator("html");
   const isDark = await html.evaluate((el) => el.classList.contains("dark"));
   if ((theme === "dark") !== isDark) {
-    const toggle = page.locator(".theme-toggle, .VPSwitchAppearance").first();
-    await toggle.click();
+    const visibleToggle = page.locator(".theme-toggle, .VPSwitchAppearance").filter({ visible: true }).first();
+    if (await visibleToggle.count()) {
+      await visibleToggle.click();
+    } else {
+      await html.evaluate(
+        (el, next) => {
+          localStorage.setItem("vitepress-theme-appearance", next);
+          el.classList.toggle("dark", next === "dark");
+        },
+        theme,
+      );
+    }
     await expect.poll(() => html.evaluate((el) => el.classList.contains("dark"))).toBe(theme === "dark");
   }
 }
@@ -380,6 +396,80 @@ test("unified geometry, typography, links, and zero overflow across four viewpor
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
+test("phone diagrams keep every drawn label at least 11 px high at 390 px", async ({ page }) => {
+  const tracker = trackPage(page);
+  const docs = ["getting-started", "security", "benchmarks", "harness-bridges", "swarm"];
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const locale of [{ key: "en", prefix: "" }, { key: "tr", prefix: "tr/" }]) {
+    for (const theme of ["dark", "light"]) {
+      for (const doc of docs) {
+        await page.goto(`${BASE}${locale.prefix}${doc}`, { waitUntil: "networkidle" });
+        await setTheme(page, theme);
+        const label = `${locale.key} ${doc} ${theme} at 390px`;
+        expect(await brokenImages(page), `${label}: broken images`).toEqual([]);
+        await expectNoOverflow(page, label);
+        const diagrams = await page.evaluate(async () => {
+          const reports = [];
+          for (const picture of document.querySelectorAll("figure.shot picture")) {
+            const image = picture.querySelector("img");
+            if (!image || image.getBoundingClientRect().width <= 0) continue;
+            const rect = image.getBoundingClientRect();
+            const source = image.currentSrc;
+            const svgText = await (await fetch(source)).text();
+            const frame = document.createElement("iframe");
+            frame.style.cssText = `position:fixed;left:-10000px;top:0;width:${rect.width}px;height:${rect.height}px;border:0;visibility:hidden`;
+            const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+            frame.srcdoc = `<!doctype html><html><body style="margin:0">${svgText}</body></html>`;
+            document.body.appendChild(frame);
+            await loaded;
+            const doc = frame.contentDocument;
+            const svg = doc?.querySelector("svg");
+            if (!svg) {
+              frame.remove();
+              reports.push({ source, error: "missing svg" });
+              continue;
+            }
+            const viewBox = svg.viewBox.baseVal;
+            const scale = Math.min(rect.width / viewBox.width, rect.height / viewBox.height);
+            svg.setAttribute("width", String(viewBox.width * scale));
+            svg.setAttribute("height", String(viewBox.height * scale));
+            svg.style.display = "block";
+            const labels = [...svg.querySelectorAll("text")].map((node) => {
+              const box = node.getBoundingClientRect();
+              return { text: node.textContent.trim(), height: box.height };
+            });
+            const smallest = labels.reduce(
+              (min, item) => (min === null || item.height < min.height ? item : min),
+              null,
+            );
+            frame.remove();
+            reports.push({
+              source,
+              width: rect.width,
+              labelCount: labels.length,
+              minHeight: smallest?.height ?? 0,
+              smallestText: smallest?.text ?? null,
+            });
+          }
+          return reports;
+        });
+        expect(diagrams.length, `${label}: visible diagram count`).toBe(1);
+        const report = diagrams[0];
+        expect(report.error, `${label}: SVG loaded`).toBeUndefined();
+        expect(report.source, `${label}: phone source selected`).toContain("-phone.svg");
+        expect(report.labelCount, `${label}: drawn labels`).toBeGreaterThan(0);
+        expect(
+          report.minHeight,
+          `${label}: smallest drawn label "${report.smallestText}" height`,
+        ).toBeGreaterThanOrEqual(11);
+      }
+    }
+  }
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
 test("hero shows the terminal video inline and uses a still for reduced motion", async ({ page }) => {
   const tracker = trackPage(page);
   await page.goto(BASE, { waitUntil: "networkidle" });
@@ -528,7 +618,7 @@ test("hero media sits right of copy on desktop, below install on phones, and hon
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.0.10 freshness", async ({ page, request }) => {
+test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.1.0 freshness", async ({ page, request }) => {
   const tracker = trackPage(page);
   await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
 
@@ -626,7 +716,7 @@ test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.0.10 fres
   for (const path of ["", "getting-started", "standards", "benchmarks", "extensions", "swarm"]) {
     await page.goto(path ? `${BASE}${path}` : BASE, { waitUntil: "networkidle" });
     const bodyText = await page.locator("body").innerText();
-    expect(bodyText, `${path || "home"} contains v1.0.10`).toContain("v1.0.10");
+    expect(bodyText, `${path || "home"} contains v1.1.0`).toContain("v1.1.0");
     expect(bodyText, `${path || "home"} contains stale v1.0.5`).not.toMatch(/\bv?1\.0\.5\b/);
     expect(await brokenImages(page), `${path || "home"} broken images`).toEqual([]);
   }
@@ -843,7 +933,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       expect(response.status(), `${url} status`).toBeLessThan(400);
       const html = await response.text();
       expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(html, `${url} current v1.0.10 marker`).toContain("1.0.10");
+      expect(html, `${url} current v1.1.0 marker`).toContain("1.1.0");
       for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
         const value = match[1];
         if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
@@ -865,7 +955,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       await expectNoOverflow(page, `${url} desktop`);
       const text = await page.locator("body").innerText();
       expect(text, `${url} stale v1.0.5 text`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(text, `${url} current v1.0.10 text`).toContain("v1.0.10");
+      expect(text, `${url} current v1.1.0 text`).toContain("v1.1.0");
     }
   }
   for (const file of DEMO_FILES) {

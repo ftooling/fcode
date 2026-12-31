@@ -78,6 +78,7 @@ function loadTsModule(rel, stubs = {}) {
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const { createSelectionQueue } = loadTsModule("src/lib/selection-queue.ts");
 
 test("openSseStream registers daemon named events and forwards parsed payloads", () => {
   const instances = [];
@@ -214,7 +215,7 @@ function createActionsHarness(apiPost = async () => ({})) {
   try {
     store = loadTsModule("src/state/store.ts", {
       "../../package.json": JSON.parse(readSrc("package.json")),
-      "../i18n": { setLocale: () => {} },
+      "../i18n": { setLocale: () => {}, isLocale: (value) => value === "en" || value === "tr" || value === "fa" },
       "../lib/format": {
         workspaceName: (path) => String(path).split(/[\\/]/).filter(Boolean).pop() ?? "",
       },
@@ -295,6 +296,8 @@ function createActionsHarness(apiPost = async () => ({})) {
       workspaceName: (path) => String(path).split("/").filter(Boolean).pop() ?? "",
     },
     "../lib/mentions": { parseMentionPaths: () => [] },
+    "../lib/composer-history": { pushPromptHistory: () => {} },
+    "../lib/selection-queue": { selectionQueue: createSelectionQueue() },
     "../lib/session-transcript": { buildTranscriptMarkdown: () => "" },
     "./actions-vertical": {
       activateVertical: async () => false,

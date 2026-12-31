@@ -12,7 +12,7 @@ competitor were measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 ::: info Measurement vintage
-No benchmark run has been recorded on v1.0.10 yet. Figures below were recorded on
+No benchmark run has been recorded on v1.1.0 yet. Figures below were recorded on
 v1.0.6 (`benchmarks/results.json`) in CI
 [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)
 on the runners below (commit `e1b15f2`, 2026-12-23T17:46:35Z). No number on this
@@ -45,6 +45,18 @@ Raw evidence, including every sample: `benchmarks/results.json` and
 runner in the same job where available. Warm startup uses hyperfine on Ubuntu
 (3 warmups / 10 runs) and .NET `Stopwatch` on Windows; cold startup uses 5
 runs with no warmup.
+
+<figure class="shot">
+  <picture class="dark-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/benchmarks-chart-dark-phone.svg" width="360" height="456" />
+    <img src="/diagrams/benchmarks-chart-dark.svg" width="720" height="380" alt="Bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
+  </picture>
+  <picture class="light-only">
+    <source media="(max-width: 640px)" srcset="/diagrams/benchmarks-chart-light-phone.svg" width="360" height="456" />
+    <img src="/diagrams/benchmarks-chart-light.svg" width="720" height="380" alt="Light-theme bar chart titled Peak RSS of --version on Ubuntu, v1.0.6 in MiB: fcode 4.1, claude 40.8, codex 49.7, aider 75.8, opencode 89.1 and gemini 213.6; fcode is highlighted in red." loading="lazy" decoding="async" />
+  </picture>
+  <figcaption>Median peak RSS over ten warm --version runs on Ubuntu, v1.0.6 CI (lower is better).</figcaption>
+</figure>
 
 | Tool | Ubuntu `--version` warm | Windows `--version` warm | Ubuntu peak RSS | Cold `--version` (Ubuntu) | Binary (Ubuntu / Windows) |
 |---|---:|---:|---:|---:|---:|
