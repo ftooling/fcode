@@ -8,6 +8,7 @@ import BrandWordmark from './BrandWordmark.vue'
 import EcosystemStrip from './EcosystemStrip.vue'
 import HomePage from './HomePage.vue'
 import LocaleSwitcher from './LocaleSwitcher.vue'
+import ProviderCatalog from './ProviderCatalog.vue'
 import SiteFooter from './SiteFooter.vue'
 import SurfaceCards from './SurfaceCards.vue'
 import './custom.css'
@@ -41,5 +42,6 @@ export default {
     app.component('SurfaceCards', SurfaceCards)
     app.component('EcosystemStrip', EcosystemStrip)
     app.component('LocaleSwitcher', LocaleSwitcher)
+    app.component('ProviderCatalog', ProviderCatalog)
   },
 }

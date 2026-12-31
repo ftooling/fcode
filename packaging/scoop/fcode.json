@@ -7,7 +7,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/ftooling/fcode/releases/download/v1.1.0/fcode-v1.1.0-x86_64-pc-windows-msvc.zip",
-      "hash": "a1efbe0c438202b3f2d14a4ebc5a9bb34ee917ecf1a6fcf99f8d7b84997c0f64",
+      "hash": "d2c33422d2f6cd8334f40e4241506e9ce32a6891eb4ded3e8d617ab1b25677be",
       "extract_dir": "fcode-v1.1.0-x86_64-pc-windows-msvc"
     }
   },

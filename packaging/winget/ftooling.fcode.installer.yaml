@@ -19,7 +19,7 @@ InstallationMetadata:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/ftooling/fcode/releases/download/v1.1.0/fcode_1.1.0_x64-setup.exe
-    InstallerSha256: 3622e77fbaff0542d5e0381d466b5b743494608339e3c7d593298d77820619fb
+    InstallerSha256: 7568d2535a5fbef434fd0f10ceecf9c5326c17dc996417bab3b36c25d6e1af4a
     ProductCode: fcode
 ManifestType: installer
 ManifestVersion: 1.28.0

@@ -433,24 +433,30 @@ requests, so a restart cannot silently execute a privileged call.
   plugin commands with a 30s timeout, process-group kill, and 1 MiB output cap.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked by `fcode-mcp/src/ssrf.rs`.
-- The daemon HTTP API parses `Host` exactly (`127.0.0.1`, `localhost`, `[::1]`
-  plus an optional numeric port) and parses `Origin` with `url::Url`; prefix
-  lookalikes such as `127.0.0.1.attacker.example` are rejected. Browsers still
-  cannot read responses without a permissive CORS header, which the daemon does
-  not send.
+- In loopback mode the daemon HTTP API parses `Host` exactly (`127.0.0.1`,
+  `localhost`, `[::1]` plus an optional numeric port) and parses `Origin` with
+  `url::Url`; prefix lookalikes such as `127.0.0.1.attacker.example` are
+  rejected. Browsers still cannot read responses without a permissive CORS
+  header, which the daemon does not send.
 
 Every API request passes through one guard on every bind: when `FCODE_API_TOKEN`
 is set and non-empty, the client must send `Authorization: Bearer <token>` or
-receives 401; `Sec-Fetch-Site` rejects cross-site browser requests; `Host` must
-be loopback when present; and `Origin` must be loopback or Tauri. On loopback the
-token is optional. Non-loopback binds are refused unless
-`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN` are configured, but
-the loopback `Host` guard still rejects normal remote hostnames; use an SSH
-tunnel to the loopback port for remote access today. ADR 0024 defines the
-accepted follow-up for #125/#126: serverless, end-to-end encrypted remote
-pairing with per-device Ed25519 keys, scoped access, and instant revocation,
-without an fcode-hosted relay or stored session content. Run one daemon per user
-on a single-user machine and never expose the loopback port to a network.
+receives 401; `Sec-Fetch-Site` rejects cross-site browser requests; and `Origin`
+must be loopback or Tauri. In loopback mode (no `FCODE_ALLOW_REMOTE_API=1`, or
+no non-empty `FCODE_API_TOKEN`), `Host` must be loopback when present; the token
+is optional on loopback binds. Explicit remote mode requires both
+`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`. In that mode the
+guard still requires the matching bearer token, and it accepts well-formed
+non-loopback `Host` values such as Tailscale names, LAN IPv4/IPv6 addresses,
+and custom hostnames with an optional numeric port while rejecting malformed
+Host headers, cross-site requests, and disallowed origins. No permissive CORS
+headers are added. Non-loopback binds are refused at startup unless both
+variables are configured. The static bearer token remains a temporary
+compatibility path; ADR 0024 defines the accepted follow-up for #125/#126:
+serverless, end-to-end encrypted remote pairing with per-device Ed25519 keys,
+scoped access, and instant revocation, without an fcode-hosted relay or stored
+session content. Run one daemon per user on a single-user machine and do not
+expose the loopback port to a network.
 
 ---
 
@@ -590,8 +596,11 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
 - Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
   non-empty `FCODE_API_TOKEN` are configured; when `FCODE_API_TOKEN` is set,
   every API request on every bind must send `Authorization: Bearer <token>`.
-  Loopback binds keep the existing Host and Origin guards, which also reject
-  normal remote hostnames on non-loopback binds.
+  Loopback mode keeps the loopback Host and Origin guards. With
+  `FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`, authenticated
+  remote mode also accepts well-formed non-loopback `Host` values while still
+  rejecting malformed Host headers, cross-site requests, and disallowed
+  origins, with no permissive CORS headers.
 - Panel and plugin command working directories reject the fcode config and data
   directories; panel `cwd` must match the bound session workspace.
 - Plugin directory deletion canonicalizes and verifies strict containment under

@@ -318,6 +318,7 @@ jobs:
           pnpm --dir website install --frozen-lockfile
           pnpm --dir website build
           node scripts/check-site-sitemap.mjs
+          bash scripts/check-version-parity.sh --dist
 
       - name: Install Playwright Chromium
         run: pnpm --dir website exec playwright install --with-deps chromium

@@ -117,14 +117,20 @@ impl DaemonClient {
 
     /// Read one session's active vertical state.
     pub async fn session_vertical(&self, session: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session}/vertical"))
-            .await
+        self.get(&format!(
+            "/api/v1/sessions/{}/vertical",
+            path_segment(session)?
+        ))
+        .await
     }
 
     /// Activate, switch, or clear a vertical/mode for one session.
     pub async fn set_session_vertical(&self, session: &str, body: Value) -> Result<Value, String> {
-        self.post(&format!("/api/v1/sessions/{session}/vertical"), body)
-            .await
+        self.post(
+            &format!("/api/v1/sessions/{}/vertical", path_segment(session)?),
+            body,
+        )
+        .await
     }
 
     /// Fetch one declarative panel payload.
@@ -137,8 +143,8 @@ impl DaemonClient {
     ) -> Result<Value, String> {
         let mut path = format!(
             "/api/v1/verticals/{}/panels/{}?cwd={}",
-            urlencode(vertical_id),
-            urlencode(panel_id),
+            path_segment(vertical_id)?,
+            path_segment(panel_id)?,
             urlencode(cwd)
         );
         if let Some(session) = session {
@@ -149,7 +155,11 @@ impl DaemonClient {
 
     /// List notes for one session.
     pub async fn session_notes(&self, session: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session}/notes")).await
+        self.get(&format!(
+            "/api/v1/sessions/{}/notes",
+            path_segment(session)?
+        ))
+        .await
     }
 
     /// Add a note to one session.
@@ -160,7 +170,7 @@ impl DaemonClient {
         body: &str,
     ) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/notes"),
+            &format!("/api/v1/sessions/{}/notes", path_segment(session)?),
             json!({"title": title, "body": body}),
         )
         .await
@@ -168,8 +178,12 @@ impl DaemonClient {
 
     /// Delete one note from a session.
     pub async fn delete_session_note(&self, session: &str, note_id: &str) -> Result<Value, String> {
-        self.delete(&format!("/api/v1/sessions/{session}/notes/{note_id}"))
-            .await
+        self.delete(&format!(
+            "/api/v1/sessions/{}/notes/{}",
+            path_segment(session)?,
+            path_segment(note_id)?
+        ))
+        .await
     }
 
     /// Run a registered plugin slash command through the daemon.
@@ -193,13 +207,17 @@ impl DaemonClient {
 
     /// Live test a configured provider.
     pub async fn test_provider(&self, provider: &str) -> Result<Value, String> {
-        self.post(&format!("/api/v1/providers/{provider}/test"), json!({}))
-            .await
+        self.post(
+            &format!("/api/v1/providers/{}/test", path_segment(provider)?),
+            json!({}),
+        )
+        .await
     }
 
     /// Delete/disconnect a stored provider.
     pub async fn delete_provider(&self, provider: &str) -> Result<Value, String> {
-        self.delete(&format!("/api/v1/providers/{provider}")).await
+        self.delete(&format!("/api/v1/providers/{}", path_segment(provider)?))
+            .await
     }
 
     /// Model catalog.
@@ -213,23 +231,22 @@ impl DaemonClient {
     }
 
     /// Session snapshot.
-    ///
-    /// The id is encoded as one path segment: `/attach` passes user input, and
-    /// a raw `/`, `?`, or `#` would address a different daemon route.
     pub async fn snapshot(&self, session: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{}", urlencode(session)))
+        self.get(&format!("/api/v1/sessions/{}", path_segment(session)?))
             .await
     }
 
     /// Live connected MCP servers and tools for a session.
     pub async fn session_mcp(&self, session: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session}/mcp")).await
+        self.get(&format!("/api/v1/sessions/{}/mcp", path_segment(session)?))
+            .await
     }
 
     /// Events after a sequence.
     pub async fn events(&self, session: &str, after: u64, limit: u32) -> Result<Value, String> {
         self.get(&format!(
-            "/api/v1/sessions/{session}/events?after_seq={after}&limit={limit}"
+            "/api/v1/sessions/{}/events?after_seq={after}&limit={limit}",
+            path_segment(session)?
         ))
         .await
     }
@@ -243,8 +260,9 @@ impl DaemonClient {
         let response = self
             .http
             .get(format!(
-                "{}/api/v1/sessions/{session}/stream?after_seq={after_seq}",
-                self.base
+                "{}/api/v1/sessions/{}/stream?after_seq={after_seq}",
+                self.base,
+                path_segment(session)?
             ))
             .header("accept", "text/event-stream")
             .send()
@@ -338,7 +356,7 @@ impl DaemonClient {
     /// Submit a prompt and wait for the turn outcome.
     pub async fn prompt(&self, session: &str, text: &str) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/prompt"),
+            &format!("/api/v1/sessions/{}/prompt", path_segment(session)?),
             json!({"text": text}),
         )
         .await
@@ -347,7 +365,7 @@ impl DaemonClient {
     /// Switch model without losing context.
     pub async fn set_model(&self, session: &str, model: &str) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/model"),
+            &format!("/api/v1/sessions/{}/model", path_segment(session)?),
             json!({"model": model}),
         )
         .await
@@ -356,7 +374,7 @@ impl DaemonClient {
     /// Rename a session.
     pub async fn rename_session(&self, session: &str, title: &str) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/rename"),
+            &format!("/api/v1/sessions/{}/rename", path_segment(session)?),
             json!({"title": title}),
         )
         .await
@@ -365,7 +383,20 @@ impl DaemonClient {
     /// Branch a session.
     pub async fn branch(&self, session: &str, title: Option<&str>) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/branch"),
+            &format!("/api/v1/sessions/{}/branch", path_segment(session)?),
+            json!({"title": title}),
+        )
+        .await
+    }
+
+    /// Continue a session in a new child session; the parent journal is kept.
+    pub async fn handoff_session(
+        &self,
+        session: &str,
+        title: Option<&str>,
+    ) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{}/handoff", path_segment(session)?),
             json!({"title": title}),
         )
         .await
@@ -373,7 +404,8 @@ impl DaemonClient {
 
     /// Delete a session journal.
     pub async fn delete_session(&self, session: &str) -> Result<Value, String> {
-        self.delete(&format!("/api/v1/sessions/{session}")).await
+        self.delete(&format!("/api/v1/sessions/{}", path_segment(session)?))
+            .await
     }
 
     /// List git-tracked workspace files for `@` mentions.
@@ -417,14 +449,17 @@ impl DaemonClient {
 
     /// Read the session permission mode.
     pub async fn permission(&self, session: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session}/permission"))
-            .await
+        self.get(&format!(
+            "/api/v1/sessions/{}/permission",
+            path_segment(session)?
+        ))
+        .await
     }
 
     /// Set the session permission mode.
     pub async fn set_permission(&self, session: &str, mode: &str) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/permission"),
+            &format!("/api/v1/sessions/{}/permission", path_segment(session)?),
             json!({"mode": mode}),
         )
         .await
@@ -432,8 +467,11 @@ impl DaemonClient {
 
     /// Cancel the active turn.
     pub async fn cancel_turn(&self, session: &str) -> Result<Value, String> {
-        self.post(&format!("/api/v1/sessions/{session}/cancel"), json!({}))
-            .await
+        self.post(
+            &format!("/api/v1/sessions/{}/cancel", path_segment(session)?),
+            json!({}),
+        )
+        .await
     }
 
     /// Resolve a pending engine approval request.
@@ -444,7 +482,7 @@ impl DaemonClient {
         decision: &str,
     ) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/approvals"),
+            &format!("/api/v1/sessions/{}/approvals", path_segment(session)?),
             json!({"approval_id": approval_id, "decision": decision}),
         )
         .await
@@ -452,8 +490,11 @@ impl DaemonClient {
 
     /// Revert the newest checkpointed turn.
     pub async fn undo(&self, session: &str) -> Result<Value, String> {
-        self.post(&format!("/api/v1/sessions/{session}/undo"), json!({}))
-            .await
+        self.post(
+            &format!("/api/v1/sessions/{}/undo", path_segment(session)?),
+            json!({}),
+        )
+        .await
     }
 
     /// Start a swarm.
@@ -478,7 +519,8 @@ impl DaemonClient {
 
     /// Swarm view.
     pub async fn swarm(&self, id: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/swarms/{id}")).await
+        self.get(&format!("/api/v1/swarms/{}", path_segment(id)?))
+            .await
     }
 
     /// Remember a CoALA item.
@@ -538,8 +580,11 @@ impl DaemonClient {
 
     /// Fetch the cumulative token usage and estimated spend of a session.
     pub async fn session_spend(&self, session_id: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session_id}/spend"))
-            .await
+        self.get(&format!(
+            "/api/v1/sessions/{}/spend",
+            path_segment(session_id)?
+        ))
+        .await
     }
 
     /// Persist active locale (`"en"` or `"tr"`).
@@ -580,7 +625,7 @@ impl DaemonClient {
     /// Bind an environment to a session.
     pub async fn set_session_environment(&self, session: &str, id: &str) -> Result<Value, String> {
         self.post(
-            &format!("/api/v1/sessions/{session}/environment"),
+            &format!("/api/v1/sessions/{}/environment", path_segment(session)?),
             json!({ "environment_id": id }),
         )
         .await
@@ -1337,6 +1382,18 @@ async fn decode(response: reqwest::Response) -> Result<Value, String> {
         return Ok(Value::Null);
     }
     serde_json::from_str(&body).map_err(|error| error.to_string())
+}
+
+/// Encode an id as exactly one path segment.
+///
+/// Ids can be user input, and a raw `/`, `?`, or `#` would address a different
+/// daemon route. Dot segments are refused instead: URL parsers resolve even
+/// `%2E%2E` as `..`, so encoding cannot keep them in place.
+fn path_segment(id: &str) -> Result<String, String> {
+    if matches!(id, "." | "..") {
+        return Err(format!("invalid id `{id}`"));
+    }
+    Ok(urlencode(id))
 }
 
 fn urlencode(value: &str) -> String {

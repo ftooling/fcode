@@ -13,9 +13,9 @@ provides=('fcode')
 conflicts=('fcode')
 options=('!strip' '!debug')
 source_x86_64=("https://github.com/ftooling/fcode/releases/download/v${pkgver}/fcode-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
-sha256sums_x86_64=('9b10eef9fc437c6323c45eb024d07c3a5b09dfe6558bea16843591f48093f835')
+sha256sums_x86_64=('43d80569ab94df806b082b6335c11db7d38a8296fae5eaadb9d373b91237dfa4')
 source_aarch64=("https://github.com/ftooling/fcode/releases/download/v${pkgver}/fcode-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums_aarch64=('46359d535dfd8e180e4b105dc43ba4d54a3d840d0ae23c086b07887c15fe685e')
+sha256sums_aarch64=('71a69a4bc3776c000d52535403726ca0f84600fcc68a2f93c1fb95c454f502cb')
 
 package() {
   local triple
