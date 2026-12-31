@@ -44,6 +44,14 @@ const POPULAR_ORDER = [
 
 const LOCAL_ORDER = ["ollama", "lmstudio", "llamacpp", "vllm"];
 
+const SUPPORTED_TIERS = new Set([
+  "popular",
+  "local",
+  "cloud",
+  "gateway",
+  "custom",
+]);
+
 const GATEWAY_IDS = new Set([
   "cloudflare-ai-gateway",
   "helicone",
@@ -338,12 +346,35 @@ function containsForbidden(text) {
   return FORBIDDEN_TOKENS.some((token) => lower.includes(token));
 }
 
-function toU64(value) {
+function toU64(value, field = "integer") {
+  if (value === undefined || value === null || value === "") {
+    return 0;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "") return 0;
+    if (/^[+-]?\d+$/.test(trimmed)) {
+      const parsed = BigInt(trimmed);
+      if (parsed <= 0n) return 0;
+      if (parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new Error(
+          `${field} value ${trimmed} is outside the safe integer range`,
+        );
+      }
+      return Number(parsed);
+    }
+  }
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) {
     return 0;
   }
-  return Math.trunc(number);
+  const truncated = Math.trunc(number);
+  if (!Number.isSafeInteger(truncated)) {
+    throw new Error(
+      `${field} value ${String(value)} is outside the safe integer range`,
+    );
+  }
+  return truncated;
 }
 
 function toBool(value) {
@@ -402,8 +433,8 @@ function normalizeModel(rawModel, fallbackId) {
   return {
     id,
     name,
-    context: toU64(limit.context ?? rawModel.context ?? 0),
-    output: toU64(limit.output ?? rawModel.output ?? 0),
+    context: toU64(limit.context ?? rawModel.context ?? 0, `context for model \`${id}\``),
+    output: toU64(limit.output ?? rawModel.output ?? 0, `output for model \`${id}\``),
     tool_call: toBool(rawModel.tool_call ?? tool.call ?? false),
     reasoning: toBool(rawModel.reasoning ?? false),
   };
@@ -436,10 +467,15 @@ function normalizeFullCatalogProvider(raw, limitModels) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const id = String(raw.id ?? "").trim();
   if (!id) return null;
+  const tier =
+    typeof raw.tier === "string" && raw.tier.trim() ? raw.tier.trim() : "cloud";
+  if (!SUPPORTED_TIERS.has(tier)) {
+    throw new Error(`unsupported tier \`${tier}\` for provider \`${id}\``);
+  }
   const provider = {
     id,
     name: String(raw.name ?? id).trim() || id,
-    tier: typeof raw.tier === "string" && raw.tier.trim() ? raw.tier.trim() : "cloud",
+    tier,
     auth_modes: normalizeAuthModes(raw),
     wire: typeof raw.wire === "string" && raw.wire.trim() ? raw.wire.trim() : inferWire(id, raw),
     base_url: String(raw.base_url ?? raw.api ?? "").trim(),
@@ -503,6 +539,8 @@ function normalizeCatalog(value, limitModels) {
   } else if (value && typeof value === "object" && !Array.isArray(value)) {
     const hasGemini = Object.hasOwn(value, "gemini");
     const hasAz = Object.hasOwn(value, "azure-openai");
+    const hasFireworks = Object.hasOwn(value, "fireworks");
+    const hasTogether = Object.hasOwn(value, "together");
     for (const [key, entry] of Object.entries(value)) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const declared = String(entry.id ?? key).trim();
@@ -513,6 +551,12 @@ function normalizeCatalog(value, limitModels) {
       } else if (declared === "azure") {
         if (hasAz) continue;
         id = "azure-openai";
+      } else if (declared === "fireworks-ai") {
+        if (hasFireworks) continue;
+        id = "fireworks";
+      } else if (declared === "togetherai") {
+        if (hasTogether) continue;
+        id = "together";
       }
       const provider = normalizeRawProvider(id, { ...entry, id }, limitModels);
       if (provider && !providers.has(provider.id)) {
@@ -521,6 +565,10 @@ function normalizeCatalog(value, limitModels) {
     }
   } else {
     throw new Error("input must be a models.dev object or FullCatalog document");
+  }
+
+  if (providers.size === 0) {
+    throw new Error("input contains no accepted provider entries");
   }
 
   for (const preset of LOCAL_PRESETS) {

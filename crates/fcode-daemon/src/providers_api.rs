@@ -2040,7 +2040,12 @@ mod tests {
         assert_eq!(openai["ready"], json!(false));
 
         // Model-id substring search finds the owning provider.
-        let (status, value) = call(app, "GET", "/api/v1/providers/catalog?q=gpt-5.5", None).await;
+        let model_query = fcode_provider::catalog_provider("openai")
+            .and_then(|provider| provider.models.first())
+            .map(|model| model.id.clone())
+            .expect("openai catalog model");
+        let path = format!("/api/v1/providers/catalog?q={model_query}");
+        let (status, value) = call(app, "GET", &path, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             value["providers"]

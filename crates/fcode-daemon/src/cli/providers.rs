@@ -690,6 +690,8 @@ fn normalize_raw_catalog(root: &Value) -> Result<FullCatalog, String> {
     };
     let has_gemini = object.contains_key("gemini");
     let has_azure_openai = object.contains_key("azure-openai");
+    let has_fireworks = object.contains_key("fireworks");
+    let has_together = object.contains_key("together");
     let mut providers: BTreeMap<String, FullCatalogProvider> = BTreeMap::new();
     for (key, value) in object {
         if !value.is_object() {
@@ -714,11 +716,26 @@ fn normalize_raw_catalog(root: &Value) -> Result<FullCatalog, String> {
                 }
                 "azure-openai"
             }
+            "fireworks-ai" => {
+                if has_fireworks {
+                    continue;
+                }
+                "fireworks"
+            }
+            "togetherai" => {
+                if has_together {
+                    continue;
+                }
+                "together"
+            }
             other => other,
         };
         if let Some(provider) = normalize_raw_provider(id, value) {
             providers.entry(provider.id.clone()).or_insert(provider);
         }
+    }
+    if providers.is_empty() {
+        return Err("models.dev catalog contains no accepted providers".to_string());
     }
     for spec in LOCAL_PROVIDER_SPECS {
         let provider = builtin_catalog_provider(spec);
@@ -1705,6 +1722,128 @@ mod tests {
             }
         });
         (format!("http://{addr}/api.json"), handle)
+    }
+
+    #[test]
+    fn raw_catalog_normalizer_maps_upstream_provider_aliases() {
+        let alias_only = json!({
+            "fireworks-ai": {
+                "id": "fireworks-ai",
+                "name": "Fireworks upstream",
+                "api": "https://alias-fireworks.example/v1",
+                "models": {
+                    "fw-model": {
+                        "id": "fw-model",
+                        "name": "FW Model",
+                        "limit": {"context": 1024, "output": 128}
+                    }
+                }
+            },
+            "togetherai": {
+                "id": "togetherai",
+                "name": "Together upstream",
+                "api": "",
+                "models": {
+                    "tg-model": {
+                        "id": "tg-model",
+                        "name": "TG Model",
+                        "limit": {"context": 2048, "output": 256}
+                    }
+                }
+            }
+        });
+        let catalog = normalize_raw_catalog(&alias_only).expect("alias catalog");
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|provider| provider.id != "fireworks-ai" && provider.id != "togetherai")
+        );
+        let fireworks = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == "fireworks")
+            .expect("fireworks mapped from alias");
+        assert_eq!(fireworks.tier, "popular");
+        assert_eq!(fireworks.base_url, "https://api.fireworks.ai/inference/v1");
+        assert_eq!(fireworks.models[0].id, "fw-model");
+        let together = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == "together")
+            .expect("together mapped from alias");
+        assert_eq!(together.tier, "popular");
+        assert_eq!(together.base_url, "https://api.together.xyz/v1");
+        assert_eq!(together.models[0].id, "tg-model");
+
+        let both_forms = json!({
+            "fireworks": {
+                "id": "fireworks",
+                "models": {
+                    "canonical-fw": {
+                        "id": "canonical-fw",
+                        "name": "Canonical FW",
+                        "limit": {"context": 1024, "output": 128}
+                    }
+                }
+            },
+            "fireworks-ai": {
+                "id": "fireworks-ai",
+                "models": {
+                    "alias-fw": {
+                        "id": "alias-fw",
+                        "name": "Alias FW",
+                        "limit": {"context": 1024, "output": 128}
+                    }
+                }
+            },
+            "together": {
+                "id": "together",
+                "models": {
+                    "canonical-tg": {
+                        "id": "canonical-tg",
+                        "name": "Canonical TG",
+                        "limit": {"context": 2048, "output": 256}
+                    }
+                }
+            },
+            "togetherai": {
+                "id": "togetherai",
+                "models": {
+                    "alias-tg": {
+                        "id": "alias-tg",
+                        "name": "Alias TG",
+                        "limit": {"context": 2048, "output": 256}
+                    }
+                }
+            }
+        });
+        let catalog = normalize_raw_catalog(&both_forms).expect("canonical catalog");
+        let fireworks = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == "fireworks")
+            .expect("canonical fireworks");
+        assert_eq!(fireworks.models.len(), 1);
+        assert_eq!(fireworks.models[0].id, "canonical-fw");
+        let together = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == "together")
+            .expect("canonical together");
+        assert_eq!(together.models.len(), 1);
+        assert_eq!(together.models[0].id, "canonical-tg");
+    }
+
+    #[test]
+    fn raw_catalog_normalizer_rejects_payloads_without_accepted_providers() {
+        for payload in [json!({}), json!({"error": "upstream unavailable"})] {
+            let error = normalize_raw_catalog(&payload).expect_err("must reject payload");
+            assert!(
+                error.contains("no accepted providers"),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[test]

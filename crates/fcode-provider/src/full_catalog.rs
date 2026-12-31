@@ -194,17 +194,25 @@ fn catalog_override_path_from(
         .unwrap_or_else(|| default_dir.join("catalog_data.json"))
 }
 
-/// Parse and validate a catalog document, rejecting private relays, deprecated
-/// snapshots, schema mismatches, and out-of-order tiers.
-pub fn parse_and_validate_catalog(raw: &str) -> Result<FullCatalog, String> {
-    let lowered = raw.to_ascii_lowercase();
+fn check_forbidden_tokens(text: &str) -> Result<(), String> {
+    let lowered = text.to_ascii_lowercase();
     for token in FORBIDDEN_CATALOG_TOKENS {
         if lowered.contains(token) {
             return Err(format!("catalog contains forbidden token `{token}`"));
         }
     }
+    Ok(())
+}
+
+/// Parse and validate a catalog document, rejecting private relays, deprecated
+/// snapshots, schema mismatches, and out-of-order tiers.
+pub fn parse_and_validate_catalog(raw: &str) -> Result<FullCatalog, String> {
+    check_forbidden_tokens(raw)?;
     let catalog: FullCatalog =
         serde_json::from_str(raw).map_err(|error| format!("invalid catalog JSON: {error}"))?;
+    let decoded = serde_json::to_string(&catalog)
+        .map_err(|error| format!("serialize catalog for validation: {error}"))?;
+    check_forbidden_tokens(&decoded)?;
     if catalog.version != 1 {
         return Err(format!(
             "unsupported catalog version {}; expected 1",
@@ -315,8 +323,14 @@ pub fn clear_runtime_catalog_at(path: &Path) -> Result<bool, String> {
 /// lists the popular providers before the generic cloud entries.
 #[must_use]
 pub fn search_catalog(query: &str) -> Vec<&'static FullCatalogProvider> {
+    search_catalog_in(&full_catalog().providers, query)
+}
+
+fn search_catalog_in<'a>(
+    providers: &'a [FullCatalogProvider],
+    query: &str,
+) -> Vec<&'a FullCatalogProvider> {
     let needle = query.trim().to_ascii_lowercase();
-    let providers = &full_catalog().providers;
     if needle.is_empty() {
         return providers.iter().collect();
     }
@@ -337,7 +351,14 @@ pub fn search_catalog(query: &str) -> Vec<&'static FullCatalogProvider> {
 /// Exact (case-sensitive) provider lookup by id.
 #[must_use]
 pub fn catalog_provider(id: &str) -> Option<&'static FullCatalogProvider> {
-    full_catalog().providers.iter().find(|p| p.id == id)
+    catalog_provider_in(&full_catalog().providers, id)
+}
+
+fn catalog_provider_in<'a>(
+    providers: &'a [FullCatalogProvider],
+    id: &str,
+) -> Option<&'a FullCatalogProvider> {
+    providers.iter().find(|p| p.id == id)
 }
 
 /// Declared output-token limit for a model route, used to derive a sensible
@@ -365,7 +386,7 @@ mod tests {
 
     #[test]
     fn full_catalog_embeds_all_models_dev_providers() {
-        let catalog = full_catalog();
+        let catalog = embedded_catalog();
         assert!(
             catalog.providers.len() >= 100,
             "catalog must embed the full models.dev list, got {}",
@@ -377,7 +398,7 @@ mod tests {
 
     #[test]
     fn popular_providers_come_before_generic_cloud_entries() {
-        let catalog = full_catalog();
+        let catalog = embedded_catalog();
         let index_of = |id: &str| {
             catalog
                 .providers
@@ -400,43 +421,58 @@ mod tests {
 
     #[test]
     fn search_catalog_is_case_insensitive_over_all_fields() {
-        assert!(search_catalog("OPENAI").iter().any(|p| p.id == "openai"));
+        let catalog = embedded_catalog();
+        let providers = &catalog.providers;
         assert!(
-            search_catalog("anthropic")
+            search_catalog_in(providers, "OPENAI")
+                .iter()
+                .any(|p| p.id == "openai")
+        );
+        assert!(
+            search_catalog_in(providers, "anthropic")
                 .iter()
                 .any(|p| p.id == "anthropic"),
             "name/id substring must match"
         );
+        let openai_model = providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .and_then(|p| p.models.first())
+            .expect("embedded openai catalog has a model");
         assert!(
-            search_catalog("gpt-5.5").iter().any(|p| p.id == "openai"),
+            search_catalog_in(providers, &openai_model.id)
+                .iter()
+                .any(|p| p.id == "openai"),
             "model-id substring must match"
         );
         assert!(
-            search_catalog("PoPuLaR")
+            search_catalog_in(providers, "PoPuLaR")
                 .iter()
                 .all(|p| p.tier == "popular")
-                && !search_catalog("popular").is_empty(),
+                && !search_catalog_in(providers, "popular").is_empty(),
             "tier substring must match"
         );
         assert_eq!(
-            search_catalog("").len(),
-            full_catalog().providers.len(),
+            search_catalog_in(providers, "").len(),
+            providers.len(),
             "an empty query returns every provider in order"
         );
-        assert!(search_catalog("definitely-not-a-provider-xyz").is_empty());
+        assert!(search_catalog_in(providers, "definitely-not-a-provider-xyz").is_empty());
     }
 
     #[test]
     fn catalog_provider_looks_up_exact_ids_only() {
+        let catalog = embedded_catalog();
         for id in ["openai", "anthropic", "gemini", "openrouter", "ollama"] {
-            let provider = catalog_provider(id).unwrap_or_else(|| panic!("`{id}` missing"));
+            let provider = catalog_provider_in(&catalog.providers, id)
+                .unwrap_or_else(|| panic!("`{id}` missing"));
             assert!(!provider.name.is_empty());
             assert!(!provider.wire.is_empty());
             assert!(!provider.models.is_empty());
         }
-        assert!(catalog_provider("OpenAI").is_none());
-        assert!(catalog_provider("").is_none());
-        assert!(catalog_provider("nonexistent-provider").is_none());
+        assert!(catalog_provider_in(&catalog.providers, "OpenAI").is_none());
+        assert!(catalog_provider_in(&catalog.providers, "").is_none());
+        assert!(catalog_provider_in(&catalog.providers, "nonexistent-provider").is_none());
     }
 
     #[test]
@@ -531,6 +567,22 @@ mod tests {
     }
 
     #[test]
+    fn parse_and_validate_catalog_rejects_unicode_escaped_forbidden_tokens() {
+        let escaped = sample_catalog_json().replace("gpt-test", r"\u0061rcehub");
+        let error =
+            parse_and_validate_catalog(&escaped).expect_err("escaped forbidden token rejected");
+        assert!(
+            error.contains("forbidden token"),
+            "unexpected error: {error}"
+        );
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("catalog_data.json");
+        assert!(save_runtime_catalog_raw_to(&path, &escaped).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn parse_and_validate_catalog_rejects_out_of_order_tiers() {
         let mut value: serde_json::Value =
             serde_json::from_str(&sample_catalog_json()).expect("sample json");
@@ -550,14 +602,16 @@ mod tests {
     #[test]
     fn runtime_catalog_falls_back_when_override_is_missing_or_invalid() {
         let dir = tempfile::TempDir::new().expect("tempdir");
+        let embedded = embedded_catalog();
         let missing = dir.path().join("missing.json");
         let from_missing = load_catalog_with_fallback(&missing);
-        assert_eq!(from_missing.provider_count, full_catalog().provider_count);
+        assert_eq!(from_missing.provider_count, embedded.provider_count);
+        assert_eq!(from_missing.providers.len(), embedded.providers.len());
 
         let invalid = dir.path().join("invalid.json");
         fs::write(&invalid, "{not-json").expect("write invalid");
         let from_invalid = load_catalog_with_fallback(&invalid);
-        assert!(from_invalid.providers.len() >= 100);
+        assert_eq!(from_invalid.provider_count, embedded.provider_count);
 
         let forbidden = dir.path().join("forbidden.json");
         fs::write(
@@ -566,7 +620,7 @@ mod tests {
         )
         .expect("write forbidden");
         let from_forbidden = load_catalog_with_fallback(&forbidden);
-        assert!(from_forbidden.providers.len() >= 100);
+        assert_eq!(from_forbidden.provider_count, embedded.provider_count);
 
         let valid = dir.path().join("valid.json");
         fs::write(&valid, sample_catalog_json()).expect("write valid");

@@ -39,11 +39,20 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
 
+      - name: Download models.dev snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --proto '=https' --tlsv1.2 \
+            https://models.dev/api.json \
+            --output "${RUNNER_TEMP}/models-dev.json"
+          test -s "${RUNNER_TEMP}/models-dev.json"
+
       - name: Sync catalog from models.dev
-        run: node scripts/sync-models-dev.mjs
+        run: node scripts/sync-models-dev.mjs --input "${RUNNER_TEMP}/models-dev.json"
 
       - name: Verify generated catalog
-        run: node scripts/sync-models-dev.mjs --check
+        run: node scripts/sync-models-dev.mjs --check --input "${RUNNER_TEMP}/models-dev.json"
 
       - name: Run catalog tests
         run: cargo test -p fcode-provider full_catalog
@@ -57,7 +66,7 @@ jobs:
             echo "catalog_data.json is already up to date"
             exit 0
           fi
-          branch="chore/catalog-sync-${GITHUB_RUN_ID}"
+          branch="chore/catalog-sync-${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
           git config user.name "Furkan Köykıran"
           git config user.email "furkankoykiran@gmail.com"
           git checkout -b "$branch"
@@ -65,13 +74,16 @@ jobs:
           git commit -m "chore(catalog): sync models.dev provider catalog"
           gh auth setup-git
           git push origin "HEAD:refs/heads/${branch}"
-          gh pr list --state open --json number,headRefName \
-            --jq '.[] | select(.headRefName == "chore/catalog-sync" or (.headRefName | startswith("chore/catalog-sync-"))) | .number' |
-            while read -r pr; do
-              gh pr close "$pr" --comment "Superseded by a fresh catalog sync run."
-            done
           gh pr create \
             --base main \
             --head "$branch" \
             --title "chore(catalog): sync models.dev provider catalog" \
             --body "Weekly models.dev catalog refresh. node scripts/sync-models-dev.mjs --check and cargo test -p fcode-provider full_catalog pass on this branch."
+          gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName == "chore/catalog-sync" or (.headRefName | startswith("chore/catalog-sync-"))) | "\(.number) \(.headRefName)"' |
+            while read -r pr head; do
+              if [ "$head" = "$branch" ]; then
+                continue
+              fi
+              gh pr close "$pr" --comment "Superseded by a fresh catalog sync run."
+            done
