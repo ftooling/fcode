@@ -4,6 +4,10 @@
 //! One-time SPAKE2 pairing challenges, links, and host confirmation.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ring::hkdf::{self, HKDF_SHA256};
@@ -30,6 +34,13 @@ const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 30_000;
 const CONFIRM_DOMAIN: &[u8] = b"fcode-remote-confirm-v1";
 const PAIRING_HKDF_SALT: &[u8] = b"fcode-remote-pairing-v1";
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Path of the persistent pending-pairing store under the shared config folder.
+#[must_use]
+pub fn default_pairing_path() -> PathBuf {
+    fcode_protocol::paths::config_dir().join("remote-pairings.json")
+}
 
 /// One-time pairing offer shown on the host. The link carries only endpoint
 /// and pairing id; the 8-digit code is displayed separately.
@@ -304,10 +315,85 @@ pub fn start_remote(
     Ok((exchange, outbound_message))
 }
 
-/// In-memory store of pending one-time pairing records.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredPairingRecord {
+    pairing_id: String,
+    code: String,
+    scope: RemoteScope,
+    label: String,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+    attempts: u32,
+    max_attempts: u32,
+    backoff_until_ms: u64,
+    locked_out: bool,
+    verified: bool,
+}
+
+impl From<&PairingChallenge> for StoredPairingRecord {
+    fn from(challenge: &PairingChallenge) -> Self {
+        Self {
+            pairing_id: challenge.pairing_id.clone(),
+            code: challenge.code.clone(),
+            scope: challenge.scope,
+            label: challenge.label.clone(),
+            created_at_ms: challenge.created_at_ms,
+            expires_at_ms: challenge.expires_at_ms,
+            attempts: challenge.attempts,
+            max_attempts: challenge.max_attempts,
+            backoff_until_ms: challenge.backoff_until_ms,
+            locked_out: challenge.locked_out,
+            verified: matches!(challenge.status, PairingStatus::Verified),
+        }
+    }
+}
+
+impl From<StoredPairingRecord> for PairingChallenge {
+    fn from(stored: StoredPairingRecord) -> Self {
+        Self {
+            pairing_id: stored.pairing_id,
+            code: stored.code,
+            scope: stored.scope,
+            label: stored.label,
+            created_at_ms: stored.created_at_ms,
+            expires_at_ms: stored.expires_at_ms,
+            attempts: stored.attempts,
+            max_attempts: stored.max_attempts,
+            backoff_until_ms: stored.backoff_until_ms,
+            locked_out: stored.locked_out,
+            status: if stored.verified {
+                PairingStatus::Verified
+            } else {
+                PairingStatus::AwaitingRemote
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PairingDocument {
+    records: BTreeMap<String, StoredPairingRecord>,
+    #[serde(default = "default_max_attempts")]
+    max_attempts: u32,
+}
+
+fn default_max_attempts() -> u32 {
+    DEFAULT_MAX_PAIRING_ATTEMPTS
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Pending one-time pairing records, optionally persisted to disk so a later
+/// daemon process can complete the exchange and host confirmation.
 pub struct PairingStore {
     records: BTreeMap<String, PairingChallenge>,
     max_attempts: u32,
+    path: Option<PathBuf>,
 }
 
 impl Default for PairingStore {
@@ -323,7 +409,83 @@ impl PairingStore {
         Self {
             records: BTreeMap::new(),
             max_attempts: DEFAULT_MAX_PAIRING_ATTEMPTS,
+            path: None,
         }
+    }
+
+    /// Open a store backed by `path`, loading any pending records.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, RemoteError> {
+        let path = path.into();
+        let mut store = Self {
+            records: BTreeMap::new(),
+            max_attempts: DEFAULT_MAX_PAIRING_ATTEMPTS,
+            path: Some(path.clone()),
+        };
+        if path.exists() {
+            let text = std::fs::read_to_string(&path)?;
+            if !text.trim().is_empty() {
+                let document: PairingDocument = serde_json::from_str(&text)?;
+                store.max_attempts = if document.max_attempts == 0 {
+                    DEFAULT_MAX_PAIRING_ATTEMPTS
+                } else {
+                    document.max_attempts
+                };
+                store.records = document
+                    .records
+                    .into_iter()
+                    .map(|(pairing_id, record)| (pairing_id, record.into()))
+                    .collect();
+            }
+        }
+        Ok(store)
+    }
+
+    fn persist(&self) -> Result<(), RemoteError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let parent = parent_dir(path);
+        std::fs::create_dir_all(parent)?;
+        let document = PairingDocument {
+            records: self
+                .records
+                .iter()
+                .map(|(pairing_id, record)| (pairing_id.clone(), record.into()))
+                .collect(),
+            max_attempts: self.max_attempts,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&document)?;
+        bytes.push(b'\n');
+        let temp_path = parent.join(format!(
+            ".remote-pairings.tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<(), RemoteError> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp_path, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result?;
+        #[cfg(unix)]
+        {
+            let directory = std::fs::File::open(parent)?;
+            directory.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Create a pending pairing record and return the host-facing offer.
@@ -364,6 +526,10 @@ impl PairingStore {
                 status: PairingStatus::AwaitingRemote,
             };
             self.records.insert(pairing_id.clone(), challenge);
+            if let Err(error) = self.persist() {
+                self.records.remove(&pairing_id);
+                return Err(error);
+            }
             return Ok(PairingOffer {
                 pairing_id,
                 endpoint,
@@ -412,6 +578,7 @@ impl PairingStore {
         };
         if expired {
             self.records.remove(pairing_id);
+            self.persist()?;
             return Err(RemoteError::PairingExpired);
         }
         Ok(())
@@ -467,6 +634,7 @@ impl PairingStore {
             Ok(key) => key,
             Err(error) => {
                 record.register_failure(now_ms);
+                self.persist()?;
                 return Err(RemoteError::Spake2(error.to_string()));
             }
         };
@@ -476,16 +644,19 @@ impl PairingStore {
         let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &pairing_key);
         if hmac::verify(&hmac_key, &transcript, remote_confirm_tag).is_err() {
             record.register_failure(now_ms);
+            self.persist()?;
             return Err(RemoteError::PairingConfirmationFailed);
         }
         record.status = PairingStatus::Verified;
-        Ok(HostVerification {
+        let verification = HostVerification {
             pairing_id: record.pairing_id.clone(),
             sas,
             pairing_key,
             scope: record.scope,
             label: record.label.clone(),
-        })
+        };
+        self.persist()?;
+        Ok(verification)
     }
 
     /// Host confirmation gate. The device public key is persisted only after
@@ -509,6 +680,7 @@ impl PairingStore {
         }
         if !host_confirmed {
             self.records.remove(pairing_id);
+            self.persist()?;
             return Err(RemoteError::PairingRejected);
         }
         let scope = record.scope;
@@ -523,6 +695,7 @@ impl PairingStore {
         let registered =
             registry.register_device(&device_id, &label, &public_key_hex, scope, now_ms)?;
         self.records.remove(pairing_id);
+        self.persist()?;
         Ok(registered)
     }
 }

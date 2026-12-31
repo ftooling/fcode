@@ -4,11 +4,13 @@
 //! Persistent per-device registry storing public keys, scopes, and revocation.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RemoteError;
@@ -16,6 +18,62 @@ use crate::keys::{normalize_public_key_hex, verify_reconnect_challenge};
 use crate::scopes::{RemoteScope, action_required_scope};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static REGISTRY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+struct RegistryLock {
+    file: File,
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+enum SaveFailure {
+    BeforeRename(RemoteError),
+    AfterRename(RemoteError),
+}
+
+impl SaveFailure {
+    fn replaced_file(&self) -> bool {
+        matches!(self, Self::AfterRename(_))
+    }
+
+    fn into_error(self) -> RemoteError {
+        match self {
+            Self::BeforeRename(error) | Self::AfterRename(error) => error,
+        }
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(".lock");
+    PathBuf::from(raw)
+}
+
+fn acquire_registry_lock(path: &Path) -> Result<RegistryLock, RemoteError> {
+    let lock_path = lock_path_for(path);
+    std::fs::create_dir_all(parent_dir(&lock_path))?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    FileExt::lock_exclusive(&file)?;
+    Ok(RegistryLock { file })
+}
 
 /// Path of the daemon device registry under the shared config directory.
 #[must_use]
@@ -148,10 +206,18 @@ impl DeviceRegistry {
 
     /// Persist the registry atomically. On Unix the temporary file is created
     /// with mode `0600` before rename so the public keys never have broad
-    /// permissions.
+    /// permissions, and the parent directory is synced after the rename.
     pub fn save(&self) -> Result<(), RemoteError> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        let _process_guard = REGISTRY_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_registry_lock(&self.path)?;
+        self.save_classified().map_err(SaveFailure::into_error)
+    }
+
+    fn save_classified(&self) -> Result<(), SaveFailure> {
+        let parent = parent_dir(&self.path);
+        std::fs::create_dir_all(parent).map_err(|error| SaveFailure::BeforeRename(error.into()))?;
         let file_name = self
             .path
             .file_name()
@@ -160,7 +226,8 @@ impl DeviceRegistry {
         let document = RegistryDocument {
             devices: self.devices.clone(),
         };
-        let mut bytes = serde_json::to_vec_pretty(&document)?;
+        let mut bytes = serde_json::to_vec_pretty(&document)
+            .map_err(|error| SaveFailure::BeforeRename(error.into()))?;
         bytes.push(b'\n');
 
         let temp_path = parent.join(format!(
@@ -183,21 +250,41 @@ impl DeviceRegistry {
             std::fs::rename(&temp_path, &self.path)?;
             Ok(())
         })();
-        if write_result.is_err() {
+        if let Err(error) = write_result {
             let _ = std::fs::remove_file(&temp_path);
+            return Err(SaveFailure::BeforeRename(error));
         }
-        write_result
+
+        #[cfg(unix)]
+        {
+            let directory =
+                File::open(parent).map_err(|error| SaveFailure::AfterRename(error.into()))?;
+            directory
+                .sync_all()
+                .map_err(|error| SaveFailure::AfterRename(error.into()))?;
+        }
+        Ok(())
+    }
+
+    fn reload_from_disk(&mut self) -> Result<(), RemoteError> {
+        let latest = Self::load(&self.path)?;
+        self.devices = latest.devices;
+        Ok(())
     }
 
     fn persist_or_rollback(
         &mut self,
         previous: BTreeMap<String, RemoteDeviceRecord>,
     ) -> Result<(), RemoteError> {
-        if let Err(error) = self.save() {
-            self.devices = previous;
-            return Err(error);
+        match self.save_classified() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if !error.replaced_file() {
+                    self.devices = previous;
+                }
+                Err(error.into_error())
+            }
         }
-        Ok(())
     }
 
     /// Register a newly paired device. Existing device ids and existing public
@@ -214,6 +301,11 @@ impl DeviceRegistry {
         let device_id = validate_device_id(device_id)?;
         let public_key_hex = normalize_public_key_hex(public_key_hex)?;
         let label = normalize_label(label)?;
+        let _process_guard = REGISTRY_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_registry_lock(&self.path)?;
+        self.reload_from_disk()?;
         if self.devices.contains_key(&device_id) {
             return Err(RemoteError::DeviceAlreadyRegistered(device_id));
         }
@@ -244,26 +336,33 @@ impl DeviceRegistry {
     /// Revoke a device immediately. Revocation is persisted and blocks every
     /// later reconnect challenge, scope check, and handshake for that id.
     pub fn revoke_device(&mut self, device_id: &str) -> Result<RemoteDeviceRecord, RemoteError> {
+        let _process_guard = REGISTRY_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_registry_lock(&self.path)?;
+        self.reload_from_disk()?;
         let was_revoked = self
             .devices
             .get(device_id)
             .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?
             .revoked;
-        if let Some(record) = self.devices.get_mut(device_id) {
+        let updated = if let Some(record) = self.devices.get_mut(device_id) {
             record.revoked = true;
-        }
-        let updated = self
-            .devices
-            .get(device_id)
-            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?
-            .clone();
-        if let Err(error) = self.save() {
-            if let Some(restored) = self.devices.get_mut(device_id) {
-                restored.revoked = was_revoked;
+            record.clone()
+        } else {
+            return Err(RemoteError::DeviceNotFound(device_id.to_string()));
+        };
+        match self.save_classified() {
+            Ok(()) => Ok(updated),
+            Err(error) => {
+                if !error.replaced_file()
+                    && let Some(restored) = self.devices.get_mut(device_id)
+                {
+                    restored.revoked = was_revoked;
+                }
+                Err(error.into_error())
             }
-            return Err(error);
         }
-        Ok(updated)
     }
 
     /// Verify an Ed25519 reconnect challenge for `device_id` and update
@@ -275,6 +374,11 @@ impl DeviceRegistry {
         signature: &[u8],
         now_ms: u64,
     ) -> Result<RemoteDeviceRecord, RemoteError> {
+        let _process_guard = REGISTRY_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_registry_lock(&self.path)?;
+        self.reload_from_disk()?;
         let record = self
             .devices
             .get(device_id)
@@ -287,16 +391,21 @@ impl DeviceRegistry {
         if let Some(record) = self.devices.get_mut(device_id) {
             record.last_seen_at_ms = now_ms;
         }
-        if let Err(error) = self.save() {
-            if let Some(restored) = self.devices.get_mut(device_id) {
-                restored.last_seen_at_ms = previous_last_seen;
+        match self.save_classified() {
+            Ok(()) => self
+                .devices
+                .get(device_id)
+                .cloned()
+                .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string())),
+            Err(error) => {
+                if !error.replaced_file()
+                    && let Some(restored) = self.devices.get_mut(device_id)
+                {
+                    restored.last_seen_at_ms = previous_last_seen;
+                }
+                Err(error.into_error())
             }
-            return Err(error);
         }
-        self.devices
-            .get(device_id)
-            .cloned()
-            .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))
     }
 
     /// Authorize a named remote action for an active device.
@@ -521,6 +630,52 @@ mod tests {
             registry.get("dev-1").expect("record").public_key_hex,
             first.public_key_hex()
         );
+    }
+
+    #[test]
+    fn concurrent_revocations_preserve_every_device() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let mut registry = DeviceRegistry::load(&path).expect("load");
+        let mut device_ids = Vec::new();
+        for index in 0..8u64 {
+            let keypair = generate_device_keypair().expect("keypair");
+            let device_id = format!("dev-{index}");
+            registry
+                .register_device(
+                    &device_id,
+                    "device",
+                    &keypair.public_key_hex(),
+                    RemoteScope::Read,
+                    100 + index,
+                )
+                .expect("register");
+            device_ids.push(device_id);
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(device_ids.len()));
+        let mut handles = Vec::new();
+        for device_id in device_ids.clone() {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut registry = DeviceRegistry::load(&path).expect("load stale snapshot");
+                barrier.wait();
+                let record = registry.revoke_device(&device_id).expect("revoke");
+                assert!(record.revoked);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join revoker");
+        }
+
+        let reloaded = DeviceRegistry::load(&path).expect("reload");
+        for device_id in device_ids {
+            assert!(
+                reloaded.get(&device_id).expect("record").revoked,
+                "{device_id} must remain revoked"
+            );
+        }
     }
 
     #[test]

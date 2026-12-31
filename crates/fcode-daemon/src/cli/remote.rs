@@ -3,16 +3,19 @@
 
 //! `fcode remote` CLI: one-time pairing offers, device list, and revocation.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use fcode_remote::{
     DEFAULT_PAIRING_TTL, DeviceRegistry, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingStore,
-    RemoteScope,
+    RemoteAuditEvent, RemoteAuditLog, RemoteScope,
 };
 
 use super::*;
 
 const DEFAULT_LABEL: &str = "remote device";
+const DEVICES_FILE: &str = "remote-devices.json";
+const AUDIT_FILE: &str = "remote-audit.jsonl";
+const PAIRINGS_FILE: &str = "remote-pairings.json";
 
 struct PairOptions {
     scope: RemoteScope,
@@ -30,7 +33,7 @@ pub(super) fn cmd_remote(args: Vec<String>) -> Result<(), String> {
     let rest = args.into_iter().skip(1).collect::<Vec<_>>();
     let config_dir = fcode_protocol::paths::config_dir();
     let output = match command.as_str() {
-        "pair" => cmd_pair(&rest, now_unix_ms())?,
+        "pair" => cmd_pair_in(&rest, now_unix_ms(), &config_dir.join(PAIRINGS_FILE))?,
         "devices" | "list" | "ls" => cmd_devices(&rest, &config_dir)?,
         "revoke" => cmd_revoke(&rest, &config_dir)?,
         other => {
@@ -44,10 +47,7 @@ pub(super) fn cmd_remote(args: Vec<String>) -> Result<(), String> {
 }
 
 fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0)
 }
 
 fn take_value(
@@ -118,9 +118,15 @@ fn parse_pair_args(args: &[String], default_endpoint: &str) -> Result<PairOption
     Ok(options)
 }
 
+#[cfg(test)]
 fn cmd_pair(args: &[String], now_ms: u64) -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    cmd_pair_in(args, now_ms, &dir.path().join(PAIRINGS_FILE))
+}
+
+fn cmd_pair_in(args: &[String], now_ms: u64, store_path: &Path) -> Result<String, String> {
     let options = parse_pair_args(args, &fcode_protocol::profile::default_daemon_url())?;
-    let mut store = PairingStore::new();
+    let mut store = PairingStore::open(store_path).map_err(|error| error.to_string())?;
     let offer = store
         .create_pairing(
             &options.endpoint,
@@ -159,8 +165,8 @@ fn cmd_devices(args: &[String], config_dir: &Path) -> Result<String, String> {
             other => return Err(format!("unknown remote devices option `{other}`")),
         }
     }
-    let registry = DeviceRegistry::load(config_dir.join("remote-devices.json"))
-        .map_err(|error| error.to_string())?;
+    let registry =
+        DeviceRegistry::load(config_dir.join(DEVICES_FILE)).map_err(|error| error.to_string())?;
     let devices = registry.devices();
     if json_output {
         let payload = json!({ "devices": devices });
@@ -201,11 +207,23 @@ fn cmd_revoke(args: &[String], config_dir: &Path) -> Result<String, String> {
         }
     }
     let device_id = device_id.ok_or("usage: fcode remote revoke <device-id> [--json]")?;
-    let mut registry = DeviceRegistry::load(config_dir.join("remote-devices.json"))
-        .map_err(|error| error.to_string())?;
+    let mut registry =
+        DeviceRegistry::load(config_dir.join(DEVICES_FILE)).map_err(|error| error.to_string())?;
     let record = registry
         .revoke_device(&device_id)
         .map_err(|error| error.to_string())?;
+    let audit = RemoteAuditLog::new(config_dir.join(AUDIT_FILE));
+    audit
+        .append(&RemoteAuditEvent::Revoked {
+            device_id: record.device_id.clone(),
+            at_ms: now_unix_ms(),
+        })
+        .map_err(|error| {
+            format!(
+                "device {} ({}) was revoked, but the audit event could not be appended: {error}",
+                record.device_id, record.label
+            )
+        })?;
     if json_output {
         return serde_json::to_string_pretty(&record).map_err(|error| error.to_string());
     }
@@ -290,6 +308,56 @@ mod tests {
     }
 
     #[test]
+    fn pair_cli_offer_survives_reload_and_completes_confirmation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairing_path = dir.path().join(PAIRINGS_FILE);
+        let output = cmd_pair_in(
+            &[
+                "--scope".to_string(),
+                "prompt".to_string(),
+                "--endpoint".to_string(),
+                "100.64.0.2:8899".to_string(),
+                "--label".to_string(),
+                "laptop".to_string(),
+                "--json".to_string(),
+            ],
+            1_000,
+            &pairing_path,
+        )
+        .expect("pair output");
+        let value: Value = serde_json::from_str(&output).expect("json");
+        let pairing_id = value["pairing_id"].as_str().expect("pairing id");
+        let code = value["code"].as_str().expect("code");
+
+        let mut store = PairingStore::open(&pairing_path).expect("reopen pairing store");
+        assert!(store.contains(pairing_id));
+        let (remote, remote_message) =
+            fcode_remote::start_remote(pairing_id, code).expect("start remote");
+        let host_message = store
+            .start_host(pairing_id, 2_000)
+            .expect("start host after reload");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+        store
+            .finish_host(pairing_id, &remote_message, &remote_done.confirm_tag, 2_000)
+            .expect("host finish after reload");
+
+        let keypair = generate_device_keypair().expect("keypair");
+        let enrollment =
+            fcode_remote::DeviceEnrollment::new("dev-1", "laptop", keypair.public_key_hex());
+        let mut registry = DeviceRegistry::load(dir.path().join(DEVICES_FILE)).expect("registry");
+        let record = store
+            .confirm_pairing(pairing_id, true, enrollment, &mut registry, 2_100)
+            .expect("host confirm after reload");
+        assert_eq!(record.device_id, "dev-1");
+        assert_eq!(record.scope, RemoteScope::Prompt);
+        assert!(
+            !PairingStore::open(&pairing_path)
+                .expect("reopen consumed store")
+                .contains(pairing_id)
+        );
+    }
+
+    #[test]
     fn devices_and_revoke_are_persisted_in_config_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first_key = generate_device_keypair().expect("keypair").public_key_hex();
@@ -342,6 +410,36 @@ mod tests {
         let confirmation = cmd_revoke(&["dev-2".to_string()], dir.path()).expect("revoke text");
         assert!(confirmation.contains("Revoked device dev-2"));
         assert!(cmd_revoke(&["missing".to_string()], dir.path()).is_err());
+
+        let audit = RemoteAuditLog::new(dir.path().join(AUDIT_FILE));
+        let events = audit.events().expect("audit events");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            RemoteAuditEvent::Revoked { device_id, .. } if device_id == "dev-1"
+        ));
+        assert!(matches!(
+            &events[1],
+            RemoteAuditEvent::Revoked { device_id, .. } if device_id == "dev-2"
+        ));
+    }
+
+    #[test]
+    fn revoke_reports_audit_failure_without_hiding_completed_revocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = generate_device_keypair().expect("keypair").public_key_hex();
+        let mut registry = DeviceRegistry::load(dir.path().join(DEVICES_FILE)).expect("registry");
+        registry
+            .register_device("dev-1", "laptop", &key, RemoteScope::Read, 1_000)
+            .expect("register");
+        std::fs::create_dir(dir.path().join(AUDIT_FILE)).expect("block audit path with directory");
+
+        let error = cmd_revoke(&["dev-1".to_string()], dir.path()).expect_err("audit must fail");
+        assert!(error.contains("dev-1"));
+        assert!(error.contains("was revoked"));
+        assert!(error.contains("audit event"));
+        let reloaded = DeviceRegistry::load(dir.path().join(DEVICES_FILE)).expect("reload");
+        assert!(reloaded.get("dev-1").expect("record").revoked);
     }
 
     #[test]

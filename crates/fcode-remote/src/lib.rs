@@ -24,7 +24,7 @@ pub use keys::{
 pub use pairing::{
     DEFAULT_MAX_PAIRING_ATTEMPTS, DEFAULT_PAIRING_TTL, HostVerification, MAX_PAIRING_TTL,
     MIN_PAIRING_TTL, PairingChallenge, PairingOffer, PairingStore, RemoteExchange,
-    RemoteVerification, pairing_link, start_remote,
+    RemoteVerification, default_pairing_path, pairing_link, start_remote,
 };
 pub use registry::{DeviceEnrollment, DeviceRegistry, RemoteDeviceRecord, default_registry_path};
 pub use scopes::{RemoteScope, action_required_scope};
