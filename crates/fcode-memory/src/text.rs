@@ -56,6 +56,7 @@ pub fn searchable_text(event: &SessionEvent) -> String {
             }
             text
         }
+        SessionEventKind::Notice { text } => text.clone(),
         SessionEventKind::Error { error } => error.message.clone(),
         SessionEventKind::SessionEnded { reason } => format!("{reason:?}"),
     };

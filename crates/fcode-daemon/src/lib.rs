@@ -29,6 +29,7 @@ pub mod provider_backend;
 pub mod provider_pool;
 pub mod providers_api;
 pub mod read_only;
+pub mod remote_api;
 pub mod schedule;
 pub mod session_policy;
 pub mod state;

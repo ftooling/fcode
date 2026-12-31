@@ -66,7 +66,7 @@ USAGE:
     fcode tree                   List fcode git worktrees
     fcode worktree <COMMAND>     create, list, inspect, diff, patch, apply, remove
     fcode bench [--json]         Run reproducible local micro-benchmarks
-    fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
+    fcode doctor [--redact] [--fix] Diagnose or repair credentials, daemon, data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
     fcode help [COMMAND]         Print this help, or the help of a command
@@ -503,6 +503,9 @@ USAGE:
 
 OPTIONS:
     --redact                         Scrub paths and details from the report
+    --fix                            Propose and apply safe local repairs
+    --yes                            Apply --fix repairs without prompting
+    --json                           Machine-readable --fix report
     -h, --help                       Show this help
 ",
     ),

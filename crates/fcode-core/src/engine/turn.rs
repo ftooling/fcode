@@ -169,6 +169,7 @@ impl SessionEngine {
             model_override,
             max_turn_cost_usd,
             max_session_cost_usd,
+            instruction_working_dir,
         } = request;
         let mut verification_status = VerificationStatus::NotChecked;
         let mut verification_checks: Vec<VerificationCheckResult> = Vec::new();
@@ -183,6 +184,30 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
+        let workspace_instructions = if session_options.workspace_instructions == Some(false)
+            || self.is_remote_session(session_id)
+        {
+            None
+        } else {
+            let root = Path::new(&summary.cwd);
+            let found = match instruction_working_dir.as_deref() {
+                Some(working_dir) if working_dir != root => {
+                    crate::instructions::discover_workspace_instructions_from_root(
+                        root,
+                        working_dir,
+                    )
+                }
+                _ => crate::instructions::discover_workspace_instructions(root),
+            };
+            for warning in &found.warnings {
+                tracing::warn!(%session_id, "{warning}");
+            }
+            if found.is_empty() { None } else { Some(found) }
+        };
+        let instruction_notices = workspace_instructions
+            .as_ref()
+            .map(crate::instructions::WorkspaceInstructions::user_notices)
+            .unwrap_or_default();
         let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
             Ok(baseline) => baseline,
             Err(error) => {
@@ -303,6 +328,19 @@ impl SessionEngine {
                     event,
                     summary: projected.clone(),
                 });
+                for notice in &instruction_notices {
+                    let event = append_locked(
+                        &store,
+                        &mut projected,
+                        SessionEventKind::Notice {
+                            text: notice.clone(),
+                        },
+                    )?;
+                    updates.push(JournalUpdate {
+                        event,
+                        summary: projected.clone(),
+                    });
+                }
                 let rename_update = if let Some(title) = provisional.clone()
                     && store.latest_title_origin(session_id)? != Some(TitleOrigin::Manual)
                 {
@@ -401,6 +439,7 @@ impl SessionEngine {
             system_prompt_append: session_options.system_prompt_append.clone(),
             max_tokens: max_tokens.or(session_options.max_tokens),
             workspace_baseline,
+            workspace_instructions,
         };
         let span = telemetry::model_span(&request_base, capture);
         let step_limit = max_steps

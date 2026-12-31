@@ -4,17 +4,21 @@
 //! Shared daemon state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use fcode_core::SessionEngine;
 use fcode_memory::TelemetryStore;
 use fcode_plugin::CordisRuntime;
 use fcode_provider::config_store::ProvidersDocument;
+use fcode_remote::{DeviceRegistry, PairingStore, RemoteAuditLog};
 use fcode_swarm::SwarmHub;
 
 use crate::active_repo::ActiveRepoRegistry;
 use crate::approval::ApprovalBroker;
 use crate::checkpoints::CheckpointStore;
+use crate::config_raw::ConfigRoots;
 use crate::dispatcher::ReadFileHashes;
 use crate::environments::EnvironmentRegistry;
 use crate::mcp_session::McpSessionRegistry;
@@ -26,6 +30,10 @@ use crate::session_policy::SessionPolicyRegistry;
 use crate::turns::TurnRuntime;
 use crate::verticals::VerticalRegistry;
 use crate::workspace_lock::WorkspaceLockRegistry;
+
+/// Per-device signed-request replay cache: device id to nonce expiry in Unix
+/// milliseconds. Capacity is bounded independently for each device.
+pub type ReplayCache = BTreeMap<String, BTreeMap<String, u64>>;
 
 /// Daemon state shared by HTTP and IPC handlers.
 #[derive(Clone)]
@@ -67,6 +75,8 @@ pub struct DaemonState {
     pub mcp: Arc<McpSessionRegistry>,
     /// Static `mcp.json` file loaded for new sessions.
     pub mcp_config_file: std::path::PathBuf,
+    /// Resolved config roots shared by raw config, plugins, and session defaults.
+    config_roots: ConfigRoots,
     /// Per-session runtime mode, telemetry surface, and MCP trust policy.
     pub policies: Arc<SessionPolicyRegistry>,
     /// Explicitly authorized `(environment_id, workspace_scope)` pairs for
@@ -78,6 +88,65 @@ pub struct DaemonState {
     shutdown: tokio_util::sync::CancellationToken,
     /// Per-process token written to the profile data dir for updater shutdown.
     updater_token: Option<String>,
+    /// Directory holding `remote-devices.json` and `remote-audit.jsonl` when
+    /// remote state is initialized lazily by a local owner.
+    remote_config_dir: Option<PathBuf>,
+    /// In-memory pending pairing store. `None` until a local owner explicitly
+    /// initializes remote state; `PairingStore::new()` has no disk path so the
+    /// live SPAKE2 `pairing_key` never touches disk.
+    pub remote_pairing: Arc<Mutex<Option<PairingStore>>>,
+    /// Paired device public key registry. `None` until remote state is enabled.
+    pub remote_devices: Arc<Mutex<Option<DeviceRegistry>>>,
+    /// Append-only remote access audit log.
+    pub remote_audit: Arc<Mutex<Option<RemoteAuditLog>>>,
+    /// Replay cache for signed device requests, isolated and bounded per
+    /// device so one device cannot exhaust capacity for its peers.
+    pub remote_device_nonces: Arc<Mutex<ReplayCache>>,
+    /// SAS confirmation fingerprints from verified host exchanges, memory only.
+    pub remote_pairing_sas: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Active SSE streams opened by paired devices, keyed by device id and
+    /// stream id so revocation can terminate every stream for one device.
+    remote_device_streams:
+        Arc<Mutex<BTreeMap<String, BTreeMap<u64, tokio_util::sync::CancellationToken>>>>,
+}
+
+static REMOTE_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Tracks one active device-authenticated SSE stream and removes it when the
+/// stream is dropped.
+pub struct RemoteDeviceStreamGuard {
+    streams: Arc<Mutex<BTreeMap<String, BTreeMap<u64, tokio_util::sync::CancellationToken>>>>,
+    device_id: String,
+    stream_id: u64,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl RemoteDeviceStreamGuard {
+    /// Whether this stream has been cancelled by device revocation.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// Resolves when this stream has been cancelled by device revocation.
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+}
+
+impl Drop for RemoteDeviceStreamGuard {
+    fn drop(&mut self) {
+        let mut streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(device_streams) = streams.get_mut(&self.device_id) {
+            device_streams.remove(&self.stream_id);
+            if device_streams.is_empty() {
+                streams.remove(&self.device_id);
+            }
+        }
+    }
 }
 
 impl DaemonState {
@@ -111,10 +180,18 @@ impl DaemonState {
             active_repos: Arc::new(ActiveRepoRegistry::new()),
             mcp: McpSessionRegistry::new(),
             mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
+            config_roots: ConfigRoots::production(),
             policies: Arc::new(SessionPolicyRegistry::new()),
             authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             shutdown: tokio_util::sync::CancellationToken::new(),
             updater_token: None,
+            remote_config_dir: None,
+            remote_pairing: Arc::new(Mutex::new(None)),
+            remote_devices: Arc::new(Mutex::new(None)),
+            remote_audit: Arc::new(Mutex::new(None)),
+            remote_device_nonces: Arc::new(Mutex::new(BTreeMap::new())),
+            remote_pairing_sas: Arc::new(Mutex::new(BTreeMap::new())),
+            remote_device_streams: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let environments = Arc::clone(&state.environments);
         state.restore_worktree_constraints(&environments);
@@ -339,10 +416,204 @@ impl DaemonState {
         self
     }
 
+    /// Override the resolved configuration roots used by non-HTTP session
+    /// creators (IPC, scheduler, swarm, automation planner, ACP).
+    #[must_use]
+    pub fn with_config_roots(mut self, roots: ConfigRoots) -> Self {
+        self.config_roots = roots;
+        self
+    }
+
+    /// Resolved configuration roots for this daemon state.
+    #[must_use]
+    pub fn config_roots(&self) -> &ConfigRoots {
+        &self.config_roots
+    }
+
+    /// Default `workspace_instructions` session option from the resolved
+    /// `plugins.json`: `Some(false)` when globally disabled, otherwise `None`.
+    #[must_use]
+    pub fn default_workspace_instructions(&self) -> Option<bool> {
+        crate::extensions::default_workspace_instructions(&self.config_roots.plugins_file)
+    }
+
+    /// Whether turn discovery treats the session workspace as remote.
+    ///
+    /// Uses the engine's persisted remote-workspace marker so status endpoints
+    /// match what the next turn actually sends. Switching the active default
+    /// environment must not retroactively hide daemon-host instructions from an
+    /// unbound local session whose turns still discover them.
+    #[must_use]
+    pub fn session_uses_remote_workspace(&self, session_id: fcode_protocol::SessionId) -> bool {
+        self.engine.session_is_remote(session_id)
+    }
+
+    /// Effective local sub-repository selected for repository instruction
+    /// discovery, or `None` when the session is remote or the selection points
+    /// at the workspace root itself.
+    ///
+    /// Multi-repo sessions keep the parent workspace as `summary.cwd` while
+    /// `/api/v1/sessions/{id}/cwd` stores the active child repository in
+    /// [`Self::active_repos`]. Repository instructions must be discovered from
+    /// the parent workspace root down to that selected child so both status
+    /// payloads and turns agree.
+    #[must_use]
+    pub fn session_instruction_working_dir(
+        &self,
+        session_id: fcode_protocol::SessionId,
+    ) -> Option<String> {
+        if self.session_uses_remote_workspace(session_id) {
+            return None;
+        }
+        let selected = self.active_repos.get(session_id)?;
+        let workspace_cwd = self.engine.snapshot(session_id).ok()?.summary.cwd;
+        (selected != workspace_cwd).then_some(selected)
+    }
+
     /// Attach the shared session policy registry.
     #[must_use]
     pub fn with_policies(mut self, policies: Arc<SessionPolicyRegistry>) -> Self {
         self.policies = policies;
         self
+    }
+
+    /// Override the config directory used for lazy remote device registry and
+    /// audit log storage.
+    #[must_use]
+    pub fn with_remote_config_dir(mut self, dir: PathBuf) -> Self {
+        self.remote_config_dir = Some(dir);
+        self
+    }
+
+    /// Attach a pre-initialized pairing store for the daemon process. Pairing
+    /// keys live only in this in-memory store and are never persisted.
+    #[must_use]
+    pub fn with_remote_pairing(self, store: PairingStore) -> Self {
+        *self
+            .remote_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        self
+    }
+
+    /// Attach a pre-initialized device registry.
+    #[must_use]
+    pub fn with_remote_devices(self, registry: DeviceRegistry) -> Self {
+        *self
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(registry);
+        self
+    }
+
+    /// Attach a remote audit log.
+    #[must_use]
+    pub fn with_remote_audit(self, log: RemoteAuditLog) -> Self {
+        *self
+            .remote_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(log);
+        self
+    }
+
+    fn remote_config_dir(&self) -> PathBuf {
+        self.remote_config_dir
+            .clone()
+            .unwrap_or_else(fcode_protocol::paths::config_dir)
+    }
+
+    /// Whether remote device state has been explicitly initialized in this
+    /// daemon process. Remote device authentication fails closed when false.
+    #[must_use]
+    pub fn remote_enabled(&self) -> bool {
+        self.remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Load persisted remote device state (device registry and audit log)
+    /// without touching the in-memory SPAKE2 pairing store. Used at startup
+    /// when remote mode is enabled and lazily by local-owner pairing handlers.
+    pub fn load_remote_persistent_state(&self) -> Result<(), fcode_remote::RemoteError> {
+        let needs_devices = self
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none();
+        let loaded = if needs_devices {
+            let dir = self.remote_config_dir();
+            Some(DeviceRegistry::load(dir.join("remote-devices.json"))?)
+        } else {
+            None
+        };
+        if let Some(registry) = loaded {
+            let mut slot = self
+                .remote_devices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(registry);
+            }
+        }
+        let mut audit = self
+            .remote_audit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if audit.is_none() {
+            *audit = Some(RemoteAuditLog::new(
+                self.remote_config_dir().join("remote-audit.jsonl"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Initialize lazy remote state from a local-owner HTTP request, returning
+    /// I/O or parse errors cleanly instead of panicking. Pairing keys stay in
+    /// memory: the pairing store has no disk path and starts empty.
+    pub fn ensure_remote_enabled(&self) -> Result<(), fcode_remote::RemoteError> {
+        self.load_remote_persistent_state()?;
+        let mut slot = self
+            .remote_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(PairingStore::new());
+        }
+        Ok(())
+    }
+
+    /// Register a device-authenticated SSE stream so revocation can terminate
+    /// it.
+    #[must_use]
+    pub fn register_remote_device_stream(&self, device_id: &str) -> RemoteDeviceStreamGuard {
+        let stream_id = REMOTE_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let token = tokio_util::sync::CancellationToken::new();
+        self.remote_device_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(device_id.to_string())
+            .or_default()
+            .insert(stream_id, token.clone());
+        RemoteDeviceStreamGuard {
+            streams: Arc::clone(&self.remote_device_streams),
+            device_id: device_id.to_string(),
+            stream_id,
+            token,
+        }
+    }
+
+    /// Cancel and remove every active SSE stream opened by one device.
+    pub fn terminate_remote_device_streams(&self, device_id: &str) {
+        let streams = self
+            .remote_device_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(device_id);
+        if let Some(streams) = streams {
+            for token in streams.into_values() {
+                token.cancel();
+            }
+        }
     }
 }

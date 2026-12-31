@@ -456,6 +456,29 @@ pub fn run_due(
     now: Timestamp,
     permissions: Option<Arc<crate::permission::PermissionRegistry>>,
 ) -> Result<usize, ScheduleError> {
+    run_due_with_plugins(
+        engine,
+        path,
+        now,
+        permissions,
+        &crate::extensions::plugins_json_path(),
+    )
+}
+
+/// Execute every due job using an explicit `plugins.json` path for the
+/// global `workspace_instructions` default.
+///
+/// # Errors
+///
+/// Returns a schedule file error. Individual session failures are logged.
+pub fn run_due_with_plugins(
+    engine: &SessionEngine,
+    path: &Path,
+    now: Timestamp,
+    permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    plugins_json: &Path,
+) -> Result<usize, ScheduleError> {
+    let workspace_instructions = crate::extensions::default_workspace_instructions(plugins_json);
     let due = take_due(path, now)?;
     for job in &due {
         let engine = engine.clone();
@@ -470,7 +493,10 @@ pub fn run_due(
                     model: job.model.clone(),
                     title: Some(format!("scheduled {}", job.id)),
                     prompt: None,
-                    options: fcode_core::SessionOptions::default(),
+                    options: fcode_core::SessionOptions {
+                        workspace_instructions,
+                        ..fcode_core::SessionOptions::default()
+                    },
                 })
                 .await
             {
@@ -556,6 +582,31 @@ pub async fn run_now(
     id: &str,
     permissions: Option<Arc<crate::permission::PermissionRegistry>>,
 ) -> Result<String, ScheduleError> {
+    run_now_with_plugins(
+        engine,
+        path,
+        id,
+        permissions,
+        &crate::extensions::plugins_json_path(),
+    )
+    .await
+}
+
+/// Start a job immediately using an explicit `plugins.json` path for the
+/// global `workspace_instructions` default.
+///
+/// # Errors
+///
+/// Returns an error when the id is unknown, the schedule file cannot be
+/// updated, or the session engine refuses to start the session.
+pub async fn run_now_with_plugins(
+    engine: &SessionEngine,
+    path: &Path,
+    id: &str,
+    permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    plugins_json: &Path,
+) -> Result<String, ScheduleError> {
+    let workspace_instructions = crate::extensions::default_workspace_instructions(plugins_json);
     let job = {
         let file = load(path)?;
         file.jobs
@@ -575,7 +626,10 @@ pub async fn run_now(
             model: job.model.clone(),
             title: Some(title),
             prompt: None,
-            options: fcode_core::SessionOptions::default(),
+            options: fcode_core::SessionOptions {
+                workspace_instructions,
+                ..fcode_core::SessionOptions::default()
+            },
         })
         .await
         .map_err(|error| ScheduleError::Io(error.to_string()))?;

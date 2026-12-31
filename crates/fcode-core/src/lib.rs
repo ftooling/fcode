@@ -10,6 +10,7 @@
 pub mod backend;
 mod engine;
 pub mod error;
+pub mod instructions;
 pub mod telemetry;
 pub mod tool;
 pub mod workspace;
@@ -26,6 +27,12 @@ pub use engine::{
     TurnOutcome, TurnStop, check_spend_cap, clamp_agent_steps, normalize_verification_options,
 };
 pub use error::{CoreError, ToolPolicyDenied};
+pub use instructions::{
+    INSTRUCTION_FILE_NAMES, INSTRUCTION_TRUNCATION_MARKER, InstructionFile,
+    MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_TOTAL_BYTES, WorkspaceInstructions,
+    discover_workspace_instructions, discover_workspace_instructions_from_root,
+    load_workspace_instructions,
+};
 pub use tool::{
     ApprovalGate, ApprovalPrompt, DEFAULT_TOOL_TIMEOUT, ToolClaim, ToolDispatcher, ToolInvocation,
 };

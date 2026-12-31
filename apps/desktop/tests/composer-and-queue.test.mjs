@@ -441,6 +441,27 @@ test("sendQueuedNow steers and cancels an active turn", async () => {
   assert.equal(apiCalls.filter((call) => call.path.endsWith("/cancel")).length, cancelsBefore);
 });
 
+test("notice events render as system notes", () => {
+  resetState();
+  sessionActions.applyEvents([
+    {
+      seq: 1,
+      kind: {
+        type: "notice",
+        data: { text: "workspace instruction file `AGENTS.md` was truncated" },
+      },
+    },
+  ]);
+  assert.deepEqual(systemNotes, [
+    "workspace instruction file `AGENTS.md` was truncated",
+  ]);
+  resetState();
+  sessionActions.applyEvents([
+    { seq: 1, kind: { type: "notice", data: { text: "   " } } },
+  ]);
+  assert.deepEqual(systemNotes, [], "blank notices must not render");
+});
+
 test("same-model events never add a fake model switched system note", () => {
   resetState();
   sessionActions.applyEvents([

@@ -75,6 +75,7 @@ fn request() -> ModelRequest {
         system_prompt_append: None,
         max_tokens: None,
         workspace_baseline: None,
+        workspace_instructions: None,
     }
 }
 
