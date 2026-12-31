@@ -26,7 +26,9 @@ pub use engine::{
     TurnOutcome, TurnStop, check_spend_cap, clamp_agent_steps,
 };
 pub use error::{CoreError, ToolPolicyDenied};
-pub use tool::{ApprovalGate, ApprovalPrompt, ToolClaim, ToolDispatcher, ToolInvocation};
+pub use tool::{
+    ApprovalGate, ApprovalPrompt, DEFAULT_TOOL_TIMEOUT, ToolClaim, ToolDispatcher, ToolInvocation,
+};
 pub use workspace::{
     MAX_BASELINE_DIRTY_FILES, WorkspaceBaseline, capture_baseline, capture_git_baseline,
     check_workspace,

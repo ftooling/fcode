@@ -277,10 +277,11 @@ impl SessionEngine {
             bound_cwd: Some(bound_cwd),
             turn_id,
             call_id,
-            tool,
+            tool: tool.clone(),
             arguments,
             approved_by_user,
         };
+        let timeout_limit = dispatcher.timeout(&invocation);
         let started = Instant::now();
         let result = if let Some(error) = binding_error {
             Err(error)
@@ -296,25 +297,47 @@ impl SessionEngine {
         } else {
             let dispatch = AssertUnwindSafe(dispatcher.dispatch(invocation)).catch_unwind();
             tokio::pin!(dispatch);
+            let run_dispatch = async {
+                match timeout_limit {
+                    Some(limit) => match tokio::time::timeout(limit, &mut dispatch).await {
+                        Ok(result) => result.unwrap_or_else(|_| {
+                            Err(CoreError::Backend("tool dispatcher panicked".into()))
+                        }),
+                        Err(_) => {
+                            let timeout_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                            Err(CoreError::ToolTimedOut(format!(
+                                "tool `{tool}` timed out after {}",
+                                format_tool_timeout_label(timeout_ms)
+                            )))
+                        }
+                    },
+                    None => (&mut dispatch).await.unwrap_or_else(|_| {
+                        Err(CoreError::Backend("tool dispatcher panicked".into()))
+                    }),
+                }
+            };
             if let Some(gate) = cancel {
                 tokio::select! {
                     biased;
-                    result = &mut dispatch => result
-                        .unwrap_or_else(|_| Err(CoreError::Backend("tool dispatcher panicked".into()))),
+                    result = run_dispatch => result,
                     () = gate.cancelled() => Err(CoreError::Backend(
                         "tool cancelled: session is ending".into(),
                     )),
                 }
             } else {
-                dispatch
-                    .await
-                    .unwrap_or_else(|_| Err(CoreError::Backend("tool dispatcher panicked".into())))
+                run_dispatch.await
             }
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (ok, output) = match &result {
-            Ok(output) => (true, truncate(output, 64 * 1024)),
-            Err(error) => (false, truncate(&error.to_string(), 64 * 1024)),
+        let (ok, output, reason, timeout_ms) = match &result {
+            Ok(output) => (true, truncate(output, 64 * 1024), None, None),
+            Err(CoreError::ToolTimedOut(message)) => (
+                false,
+                truncate(message, 64 * 1024),
+                Some(message.clone()),
+                timeout_limit.and_then(|limit| u64::try_from(limit.as_millis()).ok()),
+            ),
+            Err(error) => (false, truncate(&error.to_string(), 64 * 1024), None, None),
         };
         let _transition = self
             .inner
@@ -343,6 +366,8 @@ impl SessionEngine {
                     ok,
                     output: output.clone(),
                     duration_ms,
+                    reason: reason.clone(),
+                    timeout_ms,
                 },
             )?;
             JournalUpdate {
@@ -366,5 +391,14 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending_claims(&store, session_id)
+    }
+}
+
+/// Render a timeout limit for tool error messages and journal reasons.
+fn format_tool_timeout_label(timeout_ms: u64) -> String {
+    if timeout_ms >= 1000 && timeout_ms % 1000 == 0 {
+        format!("{}s", timeout_ms / 1000)
+    } else {
+        format!("{timeout_ms}ms")
     }
 }
