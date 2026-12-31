@@ -2820,8 +2820,8 @@ args = ["not-json"]
 [[commands]]
 name = "status_json"
 description = "Status"
-executable = "powershell"
-args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", "WwBDAG8AbgBzAG8AbABlAF0AOgA6AFcAcgBpAHQAZQBMAGkAbgBlACgAJwB7ACIAdABlAHgAdAAiADoAIgBoAGUAYQBsAHQAaAB5ACIAfQAnACkA"]
+executable = "cmd"
+args = ["/D", "/C", "status.cmd"]
 
 [[commands]]
 name = "run"
@@ -2931,6 +2931,14 @@ actions = [
         let plugin_dir = plugins_root.join("demo");
         std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
         std::fs::write(plugin_dir.join("fcode-plugin.toml"), manifest).expect("write manifest");
+        // The Windows status-pill command fixture is a local .cmd file. Writing it in the
+        // plugin directory (the command CWD for this API) keeps the command fast and avoids
+        // cmd.exe's \" quoting pitfalls.
+        std::fs::write(
+            plugin_dir.join("status.cmd"),
+            "@echo {\"text\":\"healthy\"}\r\n",
+        )
+        .expect("write status fixture");
         let parsed = fcode_plugin::parse_manifest(manifest).expect("manifest");
         let mut runtime = fcode_plugin::CordisRuntime::new();
         runtime.register(parsed, plugin_dir, "user", true);
@@ -2972,11 +2980,13 @@ actions = [
     #[tokio::test]
     async fn status_pills_evaluate_static_and_command_sources_fail_closed() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = pack_app(tmp.path(), &pack_manifest());
+        let (app, _state, plugins_root) = pack_state(tmp.path(), &pack_manifest());
+        let plugin_dir = plugins_root.join("demo");
+        let cwd = plugin_dir.to_string_lossy().replace('\\', "/");
         let (status, body) = send_json(
             app.clone(),
             "GET",
-            "/api/v1/verticals/demo/status-pills",
+            &format!("/api/v1/verticals/demo/status-pills?cwd={cwd}"),
             None,
         )
         .await;
