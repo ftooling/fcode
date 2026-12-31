@@ -175,10 +175,19 @@ enum PairingStatus {
         spake: Spake2<Ed25519Group>,
         host_message: Vec<u8>,
     },
-    Verified,
+    Verified {
+        pairing_key: [u8; 32],
+    },
+    VerifiedReloaded,
     VerifiedPending {
         verification: HostVerification,
     },
+}
+
+impl PairingStatus {
+    fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified { .. } | Self::VerifiedReloaded)
+    }
 }
 
 /// One pending pairing record owned by the host daemon.
@@ -328,7 +337,7 @@ impl RemoteExchange {
         Ok(RemoteVerification {
             pairing_id: self.pairing_id,
             sas,
-            pairing_key,
+            pairing_key: pairing_key.to_vec(),
             confirm_tag,
         })
     }
@@ -392,7 +401,7 @@ impl From<&PairingChallenge> for StoredPairingRecord {
             max_attempts: challenge.max_attempts,
             backoff_until_ms: challenge.backoff_until_ms,
             locked_out: challenge.locked_out,
-            verified: matches!(challenge.status, PairingStatus::Verified),
+            verified: challenge.status.is_verified(),
         }
     }
 }
@@ -411,7 +420,7 @@ impl From<StoredPairingRecord> for PairingChallenge {
             backoff_until_ms: stored.backoff_until_ms,
             locked_out: stored.locked_out,
             status: if stored.verified {
-                PairingStatus::Verified
+                PairingStatus::VerifiedReloaded
             } else {
                 PairingStatus::AwaitingRemote
             },
@@ -566,8 +575,18 @@ impl PairingStore {
                 &local.status,
                 PairingStatus::HostStarted { .. } | PairingStatus::VerifiedPending { .. }
             );
-            if preserve && !disk.locked_out && !matches!(disk.status, PairingStatus::Verified) {
+            if preserve && !disk.locked_out && !disk.status.is_verified() {
                 disk.status = local.status;
+            } else if !disk.locked_out
+                && matches!(disk.status, PairingStatus::VerifiedReloaded)
+                && let PairingStatus::Verified { pairing_key } = &local.status
+            {
+                // Keep the live SPAKE2 key in memory across disk reloads while
+                // never persisting it. A fresh process still loads a verified
+                // record as VerifiedReloaded and must repeat the live exchange.
+                disk.status = PairingStatus::Verified {
+                    pairing_key: *pairing_key,
+                };
             }
         }
         self.records = records;
@@ -825,7 +844,17 @@ impl PairingStore {
                 .ok_or(RemoteError::PairingNotFound)?;
             match std::mem::replace(&mut record.status, PairingStatus::AwaitingRemote) {
                 PairingStatus::VerifiedPending { verification } => {
-                    record.status = PairingStatus::Verified;
+                    let pairing_key =
+                        match <[u8; 32]>::try_from(verification.pairing_key.as_slice()) {
+                            Ok(pairing_key) => pairing_key,
+                            Err(_) => {
+                                record.status = PairingStatus::VerifiedPending { verification };
+                                return Err(RemoteError::Crypto(
+                                    "invalid pairing key length".to_string(),
+                                ));
+                            }
+                        };
+                    record.status = PairingStatus::Verified { pairing_key };
                     Some(verification)
                 }
                 other => {
@@ -880,11 +909,11 @@ impl PairingStore {
             self.persist().map_err(PairingSaveFailure::into_error)?;
             return Err(RemoteError::PairingConfirmationFailed);
         }
-        record.status = PairingStatus::Verified;
+        record.status = PairingStatus::Verified { pairing_key };
         let verification = HostVerification {
             pairing_id: record.pairing_id.clone(),
             sas,
-            pairing_key,
+            pairing_key: pairing_key.to_vec(),
             scope: record.scope,
             label: record.label.clone(),
         };
@@ -914,13 +943,16 @@ impl PairingStore {
     ) -> Result<RemoteDeviceRecord, RemoteError> {
         let _guard = self.lock_and_reload()?;
         self.prepare(pairing_id, now_ms)?;
-        let record = self
+        let pairing_key = match &self
             .records
             .get(pairing_id)
-            .ok_or(RemoteError::PairingNotFound)?;
-        if !matches!(record.status, PairingStatus::Verified) {
-            return Err(RemoteError::PairingNotVerified);
-        }
+            .ok_or(RemoteError::PairingNotFound)?
+            .status
+        {
+            PairingStatus::Verified { pairing_key } => *pairing_key,
+            PairingStatus::VerifiedReloaded => return Err(RemoteError::PairingInvalidState),
+            _ => return Err(RemoteError::PairingNotVerified),
+        };
         if !host_confirmed {
             let removed = self.records.remove(pairing_id);
             if let Err(error) = self.persist() {
@@ -933,6 +965,13 @@ impl PairingStore {
             }
             return Err(RemoteError::PairingRejected);
         }
+        // Authenticate the enrollment against the live SPAKE2 pairing key
+        // before consuming the pairing or touching the device registry.
+        enrollment.verify_enrollment(&pairing_key, pairing_id)?;
+        let record = self
+            .records
+            .get(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
         let scope = record.scope;
         let record_label = record.label.clone();
         let label = if enrollment.label.trim().is_empty() {
@@ -979,7 +1018,7 @@ fn derive_pairing_material(
     spake_key: &[u8],
     remote_message: &[u8],
     host_message: &[u8],
-) -> Result<(Vec<u8>, String), RemoteError> {
+) -> Result<([u8; 32], String), RemoteError> {
     let salt = hkdf::Salt::new(HKDF_SHA256, PAIRING_HKDF_SALT);
     let prk = salt.extract(spake_key);
 
@@ -999,7 +1038,7 @@ fn derive_pairing_material(
 
     let sas_value =
         u32::from_be_bytes([sas_bytes[0], sas_bytes[1], sas_bytes[2], sas_bytes[3]]) % 1_000_000;
-    Ok((key_bytes.to_vec(), format!("{sas_value:06}")))
+    Ok((key_bytes, format!("{sas_value:06}")))
 }
 
 fn confirmation_transcript(
@@ -1328,7 +1367,7 @@ mod tests {
                 .challenge(&offer.pairing_id)
                 .expect("challenge")
                 .status,
-            PairingStatus::Verified
+            PairingStatus::Verified { .. }
         ));
 
         let expiring = store
@@ -1423,11 +1462,18 @@ mod tests {
                 100,
             )
             .expect("offer");
-        let (host_done, _remote_done) = complete_successful_exchange(&mut store, &offer, 200);
+        let (host_done, remote_done) = complete_successful_exchange(&mut store, &offer, 200);
         assert_eq!(host_done.sas.len(), 6);
 
         let keypair = generate_device_keypair().expect("keypair");
-        let enrollment = DeviceEnrollment::new("device-1", "tablet", keypair.public_key_hex());
+        let enrollment = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
+            "device-1",
+            "tablet",
+            keypair.public_key_hex(),
+        )
+        .expect("sign enrollment");
         let rejected = store
             .confirm_pairing(
                 &offer.pairing_id,
@@ -1451,9 +1497,17 @@ mod tests {
                 400,
             )
             .expect("offer");
-        let (_, _) = complete_successful_exchange(&mut second_store, &second, 500);
+        let (_, second_remote_done) = complete_successful_exchange(&mut second_store, &second, 500);
+        let signed = DeviceEnrollment::signed(
+            &second_remote_done.pairing_key,
+            &second.pairing_id,
+            "device-1",
+            "tablet",
+            keypair.public_key_hex(),
+        )
+        .expect("sign second enrollment");
         let record = second_store
-            .confirm_pairing(&second.pairing_id, true, enrollment, &mut registry, 600)
+            .confirm_pairing(&second.pairing_id, true, signed, &mut registry, 600)
             .expect("host confirmed");
         assert_eq!(record.device_id, "device-1");
         assert_eq!(record.scope, RemoteScope::Approval);
@@ -1634,10 +1688,17 @@ mod tests {
                 1_000,
             )
             .expect("offer");
-        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
+        let (_, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
 
         let first_key = generate_device_keypair().expect("keypair").public_key_hex();
-        let first = DeviceEnrollment::new("device-1", "laptop", first_key);
+        let first = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
+            "device-1",
+            "laptop",
+            first_key,
+        )
+        .expect("sign first enrollment");
         let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
         let permissions = PermissionGuard::set(pairing_dir.path(), 0o500);
         let error = store
@@ -1664,7 +1725,14 @@ mod tests {
         let second_key = generate_device_keypair()
             .expect("second keypair")
             .public_key_hex();
-        let second = DeviceEnrollment::new("device-2", "laptop", second_key);
+        let second = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
+            "device-2",
+            "laptop",
+            second_key,
+        )
+        .expect("sign second enrollment");
         let error = reopened_store
             .confirm_pairing(
                 &offer.pairing_id,
@@ -1802,12 +1870,15 @@ mod tests {
                 1_000,
             )
             .expect("offer");
-        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
-        let enrollment = DeviceEnrollment::new(
+        let (_, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
+        let enrollment = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
             "device-1",
             "laptop",
             generate_device_keypair().expect("keypair").public_key_hex(),
-        );
+        )
+        .expect("sign enrollment");
 
         let permissions = PermissionGuard::set(registry_dir.path(), 0o500);
         let error = store
@@ -1863,13 +1934,16 @@ mod tests {
                 1_000,
             )
             .expect("offer");
-        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
+        let (_, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
 
-        let duplicate_id = DeviceEnrollment::new(
+        let duplicate_id = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
             "device-1",
             "laptop",
             generate_device_keypair().expect("keypair").public_key_hex(),
-        );
+        )
+        .expect("sign duplicate id");
         let error = store
             .confirm_pairing(&offer.pairing_id, true, duplicate_id, &mut registry, 3_000)
             .expect_err("duplicate device id must fail");
@@ -1877,8 +1951,14 @@ mod tests {
         assert!(store.contains(&offer.pairing_id));
         assert_eq!(registry.len(), 1);
 
-        let duplicate_key =
-            DeviceEnrollment::new("device-2", "laptop", existing_key.public_key_hex());
+        let duplicate_key = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
+            "device-2",
+            "laptop",
+            existing_key.public_key_hex(),
+        )
+        .expect("sign duplicate key");
         let error = store
             .confirm_pairing(&offer.pairing_id, true, duplicate_key, &mut registry, 3_000)
             .expect_err("duplicate public key must fail");
@@ -1886,11 +1966,14 @@ mod tests {
         assert!(store.contains(&offer.pairing_id));
         assert_eq!(registry.len(), 1);
 
-        let fresh = DeviceEnrollment::new(
+        let fresh = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
             "device-2",
             "laptop",
             generate_device_keypair().expect("keypair").public_key_hex(),
-        );
+        )
+        .expect("sign fresh");
         let registered = store
             .confirm_pairing(&offer.pairing_id, true, fresh, &mut registry, 3_000)
             .expect("confirm fresh enrollment");
@@ -1916,12 +1999,15 @@ mod tests {
                 1_000,
             )
             .expect("offer");
-        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
-        let enrollment = DeviceEnrollment::new(
+        let (_, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
+        let enrollment = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
             "device-1",
             "laptop",
             generate_device_keypair().expect("keypair").public_key_hex(),
-        );
+        )
+        .expect("sign enrollment");
         let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
 
         let permissions = PermissionGuard::set(registry_dir.path(), 0o300);
@@ -2006,6 +2092,129 @@ mod tests {
             )
             .expect("retry finish host");
         assert_eq!(retried.sas, remote_done.sas);
+    }
+
+    #[test]
+    fn relay_enrollment_tampering_fails_and_registers_nothing() {
+        let valid_key = generate_device_keypair().expect("keypair").public_key_hex();
+        let other_key = generate_device_keypair()
+            .expect("other keypair")
+            .public_key_hex();
+
+        enum Tamper {
+            PublicKey,
+            DeviceId,
+            Label,
+            PairingId,
+            Tag,
+        }
+
+        let cases = [
+            ("public_key_hex", Tamper::PublicKey, other_key),
+            ("device_id", Tamper::DeviceId, "device-evil".to_string()),
+            ("label", Tamper::Label, "evil".to_string()),
+            (
+                "pairing_id",
+                Tamper::PairingId,
+                "other-pairing-id".to_string(),
+            ),
+            ("enrollment_tag", Tamper::Tag, String::new()),
+        ];
+        for (name, tamper, value) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut registry =
+                DeviceRegistry::load(dir.path().join("remote-devices.json")).expect("registry");
+            let mut store = PairingStore::new();
+            let offer = store
+                .create_pairing(
+                    "127.0.0.1:8899",
+                    RemoteScope::Prompt,
+                    Some("laptop"),
+                    DEFAULT_PAIRING_TTL,
+                    1_000,
+                )
+                .expect("offer");
+            let (_, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
+            let mut enrollment = DeviceEnrollment::signed(
+                &remote_done.pairing_key,
+                &offer.pairing_id,
+                "device-1",
+                "laptop",
+                valid_key.clone(),
+            )
+            .expect("sign enrollment");
+            match tamper {
+                Tamper::PublicKey => enrollment.public_key_hex = value,
+                Tamper::DeviceId => enrollment.device_id = value,
+                Tamper::Label => enrollment.label = value,
+                Tamper::PairingId => {
+                    enrollment = DeviceEnrollment::signed(
+                        &remote_done.pairing_key,
+                        &value,
+                        "device-1",
+                        "laptop",
+                        valid_key.clone(),
+                    )
+                    .expect("sign wrong pairing");
+                }
+                Tamper::Tag => enrollment.enrollment_tag[0] ^= 0x80,
+            }
+
+            let error = store
+                .confirm_pairing(&offer.pairing_id, true, enrollment, &mut registry, 3_000)
+                .expect_err("tampered enrollment must be rejected");
+            assert!(
+                matches!(error, RemoteError::PairingConfirmationFailed),
+                "{name}: unexpected error: {error:?}"
+            );
+            assert!(registry.is_empty(), "{name}: must register zero devices");
+            assert!(
+                store.contains(&offer.pairing_id),
+                "{name}: failed authentication must not consume the pairing"
+            );
+        }
+    }
+
+    #[test]
+    fn reloaded_verified_pairing_refuses_confirmation_without_live_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairing_path = dir.path().join("remote-pairings.json");
+        let registry_path = dir.path().join("remote-devices.json");
+        let mut store = PairingStore::open(&pairing_path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (_, remote_done) = complete_successful_exchange(&mut store, &offer, 2_000);
+        drop(store);
+
+        let mut reloaded = PairingStore::open(&pairing_path).expect("reload store");
+        assert!(matches!(
+            reloaded
+                .challenge(&offer.pairing_id)
+                .expect("reloaded challenge")
+                .status,
+            PairingStatus::VerifiedReloaded
+        ));
+        let enrollment = DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            &offer.pairing_id,
+            "device-1",
+            "laptop",
+            generate_device_keypair().expect("keypair").public_key_hex(),
+        )
+        .expect("sign enrollment");
+        let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
+        let error = reloaded
+            .confirm_pairing(&offer.pairing_id, true, enrollment, &mut registry, 3_000)
+            .expect_err("reloaded verified pairing must require a live exchange");
+        assert!(matches!(error, RemoteError::PairingInvalidState));
+        assert!(registry.is_empty());
     }
 
     #[test]

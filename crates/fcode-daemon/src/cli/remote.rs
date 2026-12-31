@@ -345,8 +345,14 @@ mod tests {
             .expect("host finish after reload");
 
         let keypair = generate_device_keypair().expect("keypair");
-        let enrollment =
-            fcode_remote::DeviceEnrollment::new("dev-1", "laptop", keypair.public_key_hex());
+        let enrollment = fcode_remote::DeviceEnrollment::signed(
+            &remote_done.pairing_key,
+            pairing_id,
+            "dev-1",
+            "laptop",
+            keypair.public_key_hex(),
+        )
+        .expect("sign enrollment");
         let mut registry = DeviceRegistry::load(dir.path().join(DEVICES_FILE)).expect("registry");
         let record = store
             .confirm_pairing(pairing_id, true, enrollment, &mut registry, 2_100)

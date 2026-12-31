@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fs2::FileExt;
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RemoteError;
@@ -19,6 +20,7 @@ use crate::scopes::{RemoteScope, action_required_scope};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REGISTRY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+const ENROLLMENT_MAC_DOMAIN: &[u8] = b"fcode-remote-enrollment-v1";
 
 struct RegistryLock {
     file: File,
@@ -154,10 +156,12 @@ pub struct DeviceEnrollment {
     pub device_id: String,
     pub label: String,
     pub public_key_hex: String,
+    pub enrollment_tag: [u8; 32],
 }
 
 impl DeviceEnrollment {
-    /// Construct enrollment data from device metadata.
+    /// Construct enrollment data from device metadata without an
+    /// authentication tag. Pairing confirmation rejects untagged enrollments.
     #[must_use]
     pub fn new(
         device_id: impl Into<String>,
@@ -168,8 +172,75 @@ impl DeviceEnrollment {
             device_id: device_id.into(),
             label: label.into(),
             public_key_hex: public_key_hex.into(),
+            enrollment_tag: [0u8; 32],
         }
     }
+
+    /// Construct enrollment data authenticated with the SPAKE2 pairing key.
+    pub fn signed(
+        pairing_key: &[u8],
+        pairing_id: &str,
+        device_id: impl Into<String>,
+        label: impl Into<String>,
+        public_key_hex: impl Into<String>,
+    ) -> Result<Self, RemoteError> {
+        let device_id = validate_device_id(&device_id.into())?;
+        let label = normalize_label(&label.into())?;
+        let public_key_hex = normalize_public_key_hex(&public_key_hex.into())?;
+        let transcript = enrollment_transcript(pairing_id, &device_id, &label, &public_key_hex);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, pairing_key);
+        let enrollment_tag: [u8; 32] = hmac::sign(&key, &transcript)
+            .as_ref()
+            .try_into()
+            .map_err(|_| RemoteError::Crypto("unexpected enrollment tag length".to_string()))?;
+        Ok(Self {
+            device_id,
+            label,
+            public_key_hex,
+            enrollment_tag,
+        })
+    }
+
+    pub(crate) fn verify_enrollment(
+        &self,
+        pairing_key: &[u8],
+        pairing_id: &str,
+    ) -> Result<(), RemoteError> {
+        let device_id = validate_device_id(&self.device_id)?;
+        let label = normalize_label(&self.label)?;
+        let public_key_hex = normalize_public_key_hex(&self.public_key_hex)?;
+        let transcript = enrollment_transcript(pairing_id, &device_id, &label, &public_key_hex);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, pairing_key);
+        hmac::verify(&key, &transcript, &self.enrollment_tag)
+            .map_err(|_| RemoteError::PairingConfirmationFailed)
+    }
+}
+
+fn append_length_prefixed(transcript: &mut Vec<u8>, value: &[u8]) {
+    transcript.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    transcript.extend_from_slice(value);
+}
+
+fn enrollment_transcript(
+    pairing_id: &str,
+    device_id: &str,
+    normalized_label: &str,
+    normalized_public_key_hex: &str,
+) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(
+        ENROLLMENT_MAC_DOMAIN.len()
+            + 32
+            + pairing_id.len()
+            + device_id.len()
+            + normalized_label.len()
+            + normalized_public_key_hex.len(),
+    );
+    transcript.extend_from_slice(ENROLLMENT_MAC_DOMAIN);
+    append_length_prefixed(&mut transcript, pairing_id.as_bytes());
+    append_length_prefixed(&mut transcript, device_id.as_bytes());
+    append_length_prefixed(&mut transcript, normalized_label.as_bytes());
+    append_length_prefixed(&mut transcript, normalized_public_key_hex.as_bytes());
+    transcript
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
