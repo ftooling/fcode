@@ -364,13 +364,15 @@ impl DaemonState {
         crate::extensions::default_workspace_instructions(&self.config_roots.plugins_file)
     }
 
-    /// Whether the session workspace lives in a non-local environment or is
-    /// marked as a remote workspace.
+    /// Whether turn discovery treats the session workspace as remote.
+    ///
+    /// Uses the engine's persisted remote-workspace marker so status endpoints
+    /// match what the next turn actually sends. Switching the active default
+    /// environment must not retroactively hide daemon-host instructions from an
+    /// unbound local session whose turns still discover them.
     #[must_use]
     pub fn session_uses_remote_workspace(&self, session_id: fcode_protocol::SessionId) -> bool {
         self.engine.session_is_remote(session_id)
-            || self.environments.for_session(session_id)
-                != crate::environments::DEFAULT_ENVIRONMENT_ID
     }
 
     /// Attach the shared session policy registry.

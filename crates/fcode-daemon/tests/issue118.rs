@@ -499,6 +499,90 @@ async fn remote_sessions_and_environments_hide_host_instructions() {
     assert_eq!(extensions["workspace_instructions"]["in_use"], false);
 }
 
+#[tokio::test]
+async fn unbound_local_session_status_matches_turn_discovery_after_default_switch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::write(workspace.join("AGENTS.md"), "host guidance\n").expect("agents");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (app, state) = test_app(
+        dir.path(),
+        Arc::new(RecordingBackend {
+            requests: Arc::clone(&requests),
+        }),
+    );
+
+    let (status, created) = create_http_session(
+        &app,
+        json!({
+            "cwd": workspace,
+            "model": "mock-provider/mock-model-fast",
+            "permission": "ask"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = SessionId::from_str(created["session"]["id"].as_str().expect("session id"))
+        .expect("session id");
+    assert_eq!(state.environments.explicit_for_session(id), None);
+
+    state.environments.set_active("ssh:devbox");
+    assert_eq!(state.environments.for_session(id), "ssh:devbox");
+
+    let instructions = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{id}/instructions"))
+                .header("host", "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("instructions");
+    assert_eq!(instructions.status(), StatusCode::OK);
+    let instructions = read_json(instructions).await;
+    assert_eq!(instructions["workspace_instructions"]["in_use"], true);
+    assert_eq!(
+        instructions["workspace_instructions"]["files"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{id}"))
+                .header("host", "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("snapshot");
+    let snapshot = read_json(snapshot).await;
+    assert_eq!(snapshot["workspace_instructions"]["in_use"], true);
+
+    let prompted = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/prompt"))
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"text": "hello"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    assert_eq!(prompted.status(), StatusCode::OK);
+    let recorded = requests.lock().expect("requests");
+    assert_eq!(
+        instructions["workspace_instructions"]["in_use"],
+        recorded[0].workspace_instructions.is_some(),
+        "status instructions must match what turn discovery sends"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_instructions_toggle_and_vertical_clear_preserve_options() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -683,21 +767,31 @@ async fn scheduled_sessions_honor_global_instructions_disable() {
             .expect("run due");
     assert_eq!(fired, 1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut due_sessions = Vec::new();
-    while due_sessions.is_empty() && tokio::time::Instant::now() < deadline {
-        due_sessions = engine.list_sessions(10).expect("list sessions");
-        if due_sessions.is_empty() {
+    let mut scheduled_session_id = None;
+    while scheduled_session_id.is_none() && tokio::time::Instant::now() < deadline {
+        scheduled_session_id = schedule::load(&path)
+            .expect("load schedules")
+            .jobs
+            .into_iter()
+            .find(|candidate| candidate.id == job.id)
+            .and_then(|candidate| candidate.last_session_id);
+        if scheduled_session_id.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    let scheduled_session_id =
+        scheduled_session_id.expect("scheduled job must record its session id");
+    let scheduled_session_id = SessionId::from_str(&scheduled_session_id).expect("session id");
+    let due_sessions = engine.list_sessions(10).expect("list sessions");
     assert_eq!(
         due_sessions.len(),
         1,
         "scheduled job must create one session"
     );
+    assert_eq!(due_sessions[0].id, scheduled_session_id);
     assert_eq!(
         engine
-            .session_options(due_sessions[0].id)
+            .session_options(scheduled_session_id)
             .workspace_instructions,
         Some(false)
     );
