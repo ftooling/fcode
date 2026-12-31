@@ -135,7 +135,8 @@ function guidedActionForm(
   const controls = fields
     .map((field, index) => fieldControl(field, index, prefix, "vertical-field"))
     .join("");
-  return `<form class="vertical-action-form side-form" data-vertical-action-form="1" data-vertical-action="${escapeHtml(action.id)}" data-vertical-command="${escapeHtml(action.command)}" data-vertical-panel="${escapeHtml(panelId)}" data-vertical-plugin="${escapeHtml(plugin)}" data-vertical-id="${escapeHtml(vertical)}">
+  const formId = `vertical-action-form-${escapeHtml(panelId)}-${escapeHtml(action.id)}`;
+  return `<form id="${formId}" class="vertical-action-form side-form" data-vertical-action-form="1" data-vertical-action="${escapeHtml(action.id)}" data-vertical-command="${escapeHtml(action.command)}" data-vertical-panel="${escapeHtml(panelId)}" data-vertical-plugin="${escapeHtml(plugin)}" data-vertical-id="${escapeHtml(vertical)}">
     <div class="vertical-action-form-head"><strong>${escapeHtml(action.label)}</strong></div>
     ${controls}
     <button type="submit" class="ghost-button small vertical-action-submit">${escapeHtml(action.label)}</button>
@@ -336,6 +337,67 @@ export function renderSettingsFormMarkup(pack: any, settings: unknown, error = "
     ${controls}
     <button type="submit" class="primary-button small">${escapeHtml(t("vertical.settingsSave"))}</button>
   </form>`;
+}
+
+
+/** Collect raw values from a declarative settings or guided-action form. */
+export function collectVerticalFormValues(
+  form: { querySelectorAll(selector: string): ArrayLike<Element> },
+  attribute: "data-vertical-setting" | "data-vertical-field",
+): Record<string, string | boolean> {
+  const values: Record<string, string | boolean> = {};
+  const controls = Array.from(form.querySelectorAll(`[${attribute}]`)) as HTMLElement[];
+  for (const control of controls) {
+    const key = control.getAttribute(attribute) ?? "";
+    if (!key) continue;
+    if (
+      control.tagName === "INPUT" &&
+      control.getAttribute("type") === "checkbox"
+    ) {
+      values[key] = Boolean((control as HTMLInputElement).checked);
+      continue;
+    }
+    if (
+      control.tagName === "INPUT" ||
+      control.tagName === "SELECT" ||
+      control.tagName === "TEXTAREA"
+    ) {
+      values[key] = String(
+        (control as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value ?? "",
+      );
+    }
+  }
+  return values;
+}
+
+/** Rebuild minimal action field definitions from rendered guided-action controls. */
+export function inferVerticalActionFields(
+  form: { querySelectorAll(selector: string): ArrayLike<Element> },
+): VerticalActionField[] {
+  const fields: VerticalActionField[] = [];
+  const controls = Array.from(form.querySelectorAll("[data-vertical-field]")) as HTMLElement[];
+  for (const control of controls) {
+    const key = control.getAttribute("data-vertical-field") ?? "";
+    if (!key) continue;
+    const rawKind = control.getAttribute("data-kind") ?? "string";
+    const kind = (["bool", "string", "enum", "number"].includes(rawKind)
+      ? rawKind
+      : "string") as VerticalActionField["kind"];
+    const options = kind === "enum"
+      ? Array.from(control.querySelectorAll<HTMLOptionElement>("option"))
+          .map((option) => String(option.value ?? option.getAttribute("value") ?? ""))
+          .filter(Boolean)
+      : [];
+    fields.push({
+      key,
+      label: key,
+      kind,
+      description: "",
+      required: false,
+      options,
+    });
+  }
+  return fields;
 }
 
 export const VERTICAL_LIMITS = {

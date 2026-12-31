@@ -233,8 +233,10 @@ export async function loadVerticalPanels(refreshOn?: string): Promise<void> {
   const pack = state.activeVertical as any;
   if (!pack?.id) {
     state.verticalPanelData = {};
+    if (refreshOn === "turn_end") void loadVerticalStatusPills();
     return;
   }
+  if (refreshOn === "turn_end") void loadVerticalStatusPills();
   const panels = (Array.isArray(pack.panels) ? pack.panels : []).filter((panel: any) => {
     if (!refreshOn) return true;
     const trigger = String(panel?.refresh_on ?? "manual");

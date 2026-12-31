@@ -439,3 +439,79 @@ test("panels render escaped status pills, settings forms, and guided action fiel
   assert.match(malformed, /vertical-panel-error/);
   assert.match(malformed, /vertical\.invalidActionFields/);
 });
+
+test("loadSessionVertical fetches panels, status pills, and settings together", async () => {
+  const { api, state, gets, pack } = createHarness({
+    onGet: (path) => {
+      if (path === "/api/v1/sessions/session-1/vertical") {
+        return { vertical: pack, mode: null, permission_mode: "ask" };
+      }
+      if (path.startsWith("/api/v1/verticals/fmath/status-pills")) return { status_pills: [] };
+      if (path === "/api/v1/verticals/fmath/settings") return { settings: [] };
+      return { data: {} };
+    },
+  });
+  await api.loadSessionVertical("session-1");
+  assert.ok(gets.includes("/api/v1/sessions/session-1/vertical"));
+  assert.ok(gets.some((path) => path.startsWith("/api/v1/verticals/fmath/status-pills")));
+  assert.ok(gets.includes("/api/v1/verticals/fmath/settings"));
+  assert.equal(state.activeVertical?.id, "fmath");
+});
+
+test("vertical inspector and topbar mount status pills and settings markup", () => {
+  const inspector = readSrc("src/components/inspector-and-admin.ts");
+  const chrome = readSrc("src/components/shell-chrome.ts");
+  const html = readSrc("index.html");
+  const css = readSrc("src/styles/vertical.css");
+  assert.match(inspector, /renderStatusPillsMarkup\(state\.verticalStatusPills, state\.verticalStatusPillsError\)/);
+  assert.match(inspector, /renderSettingsFormMarkup\(pack, state\.verticalSettings, state\.verticalSettingsError\)/);
+  assert.match(chrome, /#vertical-status-pills/);
+  assert.match(chrome, /renderStatusPillsMarkup\(state\.verticalStatusPills, state\.verticalStatusPillsError\)/);
+  assert.match(html, /id="vertical-status-pills"/);
+  for (const selector of [
+    ".vertical-status-pills",
+    ".vertical-status-pill",
+    ".vertical-settings-form",
+    ".vertical-action-form",
+  ]) {
+    assert.ok(css.includes(selector), `vertical.css must define ${selector}`);
+  }
+});
+
+test("vertical shell events load pills/settings and dispatch vertical forms", () => {
+  const events = readSrc("src/components/shell-events.ts");
+  assert.match(events, /panel === "vertical"[\s\S]{0,160}loadVerticalPanels\(\), loadVerticalStatusPills\(\), loadVerticalSettings\(\)/);
+  assert.match(events, /data-vertical-settings-form/);
+  assert.match(events, /saveVerticalSettings\(/);
+  assert.match(events, /data-vertical-action-form/);
+  assert.match(events, /runVerticalGuidedAction\(\{/);
+  assert.match(events, /Promise\.all\(\[loadVerticalPanels\(\), loadVerticalStatusPills\(\)\]\)/);
+});
+
+test("every referenced vertical i18n key exists in en, tr, and fa with matching placeholders", () => {
+  const sources = [
+    "src/components/vertical-panels.ts",
+    "src/state/actions-vertical.ts",
+    "src/components/inspector-and-admin.ts",
+    "src/components/shell-events.ts",
+  ];
+  const keys = new Set();
+  for (const rel of sources) {
+    const source = readSrc(rel);
+    for (const match of source.matchAll(/t\("(vertical\.[A-Za-z0-9_]+)"/g)) {
+      keys.add(match[1]);
+    }
+  }
+  const en = JSON.parse(readSrc("src/i18n/en.json"));
+  const tr = JSON.parse(readSrc("src/i18n/tr.json"));
+  const fa = JSON.parse(readSrc("src/i18n/fa.json"));
+  const placeholders = (value) =>
+    [...String(value).matchAll(/\{([^{}]+)\}/g)].map((match) => match[1]).sort();
+  for (const key of keys) {
+    for (const [locale, dictionary] of [["en", en], ["tr", tr], ["fa", fa]]) {
+      assert.ok(dictionary[key]?.trim(), `${locale} missing ${key}`);
+    }
+    assert.deepEqual(placeholders(tr[key]), placeholders(en[key]), `tr placeholder mismatch for ${key}`);
+    assert.deepEqual(placeholders(fa[key]), placeholders(en[key]), `fa placeholder mismatch for ${key}`);
+  }
+});
