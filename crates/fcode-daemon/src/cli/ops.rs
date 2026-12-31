@@ -3,6 +3,7 @@
 
 use super::*;
 use ext as extensions;
+use std::io::Write;
 
 pub(super) fn cmd_bench(args: Vec<String>) -> Result<(), String> {
     let json = args.iter().any(|arg| arg == "--json");
@@ -192,10 +193,32 @@ fn doctor_split_journal_lines(
 }
 
 pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
-    let redact = args.iter().any(|arg| arg == "--redact");
-    if let Some(unknown) = args.iter().find(|arg| !matches!(arg.as_str(), "--redact")) {
-        return Err(format!("unknown doctor flag `{unknown}`"));
+    let mut redact = false;
+    let mut fix = false;
+    let mut yes = false;
+    let mut json = false;
+    for arg in &args {
+        match arg.as_str() {
+            "--redact" => redact = true,
+            "--fix" => fix = true,
+            "--yes" => yes = true,
+            "--json" => json = true,
+            other => return Err(format!("unknown doctor flag `{other}`")),
+        }
     }
+    if yes && !fix {
+        return Err("doctor --yes requires --fix".to_string());
+    }
+    if json && !fix {
+        return Err("doctor --json requires --fix".to_string());
+    }
+    if fix {
+        return cmd_doctor_fix(redact, yes, json);
+    }
+    cmd_doctor_diagnose(redact).await
+}
+
+async fn cmd_doctor_diagnose(redact: bool) -> Result<(), String> {
     let home = fcode_protocol::paths::home_dir_env();
     let clean = |text: &str| {
         if redact {
@@ -291,6 +314,432 @@ pub(super) async fn cmd_doctor(args: Vec<String>) -> Result<(), String> {
     } else {
         Err(format!("doctor: {failures} check(s) failed"))
     }
+}
+
+/// Paths checked by `fcode doctor --fix`.
+struct DoctorFixPaths {
+    data: PathBuf,
+    config: PathBuf,
+    sockets: Vec<PathBuf>,
+}
+
+impl DoctorFixPaths {
+    fn current() -> Self {
+        let data = data_dir();
+        let config = fcode_protocol::paths::config_dir();
+        let mut sockets = Vec::new();
+        #[cfg(unix)]
+        {
+            sockets.push(data.join("ipc").join("fcode.sock"));
+            let runtime = crate::ipc::default_socket_path();
+            if !sockets.contains(&runtime) {
+                sockets.push(runtime);
+            }
+        }
+        Self {
+            data,
+            config,
+            sockets,
+        }
+    }
+}
+
+/// One safe, deterministic repair proposed by `fcode doctor --fix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DoctorRepair {
+    CreateDir(PathBuf),
+    #[cfg(unix)]
+    SetDirMode0700(PathBuf),
+    RemoveStaleFile {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+impl DoctorRepair {
+    fn path(&self) -> &Path {
+        match self {
+            Self::CreateDir(path) => path,
+            #[cfg(unix)]
+            Self::SetDirMode0700(path) => path,
+            Self::RemoveStaleFile { path, .. } => path,
+        }
+    }
+
+    fn describe(&self, redact: bool) -> String {
+        let path = doctor_path_text(self.path(), redact);
+        match self {
+            Self::CreateDir(_) => format!("  + create directory {path}"),
+            #[cfg(unix)]
+            Self::SetDirMode0700(_) => {
+                format!("  ~ set directory permissions to 0700 on {path}")
+            }
+            Self::RemoveStaleFile { reason, .. } => {
+                format!("  - remove stale file {path} ({reason})")
+            }
+        }
+    }
+
+    fn json(&self, redact: bool) -> Value {
+        let path = doctor_path_text(self.path(), redact);
+        match self {
+            Self::CreateDir(_) => json!({
+                "action": "create_dir",
+                "path": path,
+            }),
+            #[cfg(unix)]
+            Self::SetDirMode0700(_) => json!({
+                "action": "set_mode_0700",
+                "path": path,
+            }),
+            Self::RemoveStaleFile { reason, .. } => json!({
+                "action": "remove_stale_file",
+                "path": path,
+                "reason": reason,
+            }),
+        }
+    }
+
+    fn apply(&self) -> Result<(), String> {
+        match self {
+            Self::CreateDir(path) => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder
+                    .create(path)
+                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|error| {
+                            format!("cannot set permissions on {}: {error}", path.display())
+                        })?;
+                }
+                Ok(())
+            }
+            #[cfg(unix)]
+            Self::SetDirMode0700(path) => {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |error| format!("cannot set permissions on {}: {error}", path.display()),
+                )
+            }
+            Self::RemoveStaleFile { path, .. } => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+            },
+        }
+    }
+}
+
+/// Repairs and non-destructive notes for one `fcode doctor --fix` run.
+#[derive(Debug, Default)]
+struct DoctorFixPlan {
+    repairs: Vec<DoctorRepair>,
+    notes: Vec<String>,
+}
+
+fn plan_private_dir(path: &Path, repairs: &mut Vec<DoctorRepair>) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode != 0o700 {
+                    repairs.push(DoctorRepair::SetDirMode0700(path.to_path_buf()));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = metadata;
+        }
+        Ok(_) => {
+            // A file or symlink where a directory belongs needs an operator
+            // decision; diagnostics still report the failed check.
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            repairs.push(DoctorRepair::CreateDir(path.to_path_buf()));
+        }
+        Err(_) => {
+            // An unreadable path is not mutated; diagnostics report it.
+        }
+    }
+}
+
+#[cfg(unix)]
+fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.file_type().is_socket() {
+        return;
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            repairs.push(DoctorRepair::RemoveStaleFile {
+                path: path.to_path_buf(),
+                reason: "socket has no listener".to_string(),
+            });
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(not(unix))]
+fn plan_stale_socket(_path: &Path, _repairs: &mut Vec<DoctorRepair>) {}
+
+fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool) -> DoctorFixPlan {
+    let mut plan = DoctorFixPlan::default();
+    plan_private_dir(&paths.data, &mut plan.repairs);
+    plan_private_dir(&paths.config, &mut plan.repairs);
+
+    let mut daemon_alive = false;
+    let pid_path = paths.data.join("daemon.pid");
+    match std::fs::read_to_string(&pid_path) {
+        Ok(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                plan.repairs.push(DoctorRepair::RemoveStaleFile {
+                    path: pid_path,
+                    reason: "empty daemon pid file".to_string(),
+                });
+            } else if let Ok(pid) = trimmed.parse::<u32>() {
+                if pid <= 1 {
+                    plan.repairs.push(DoctorRepair::RemoveStaleFile {
+                        path: pid_path,
+                        reason: format!("invalid daemon pid {pid}"),
+                    });
+                } else if process_alive(pid) {
+                    daemon_alive = true;
+                } else {
+                    plan.repairs.push(DoctorRepair::RemoveStaleFile {
+                        path: pid_path,
+                        reason: format!("daemon process {pid} is not running"),
+                    });
+                }
+            } else {
+                plan.repairs.push(DoctorRepair::RemoveStaleFile {
+                    path: pid_path,
+                    reason: "daemon pid file does not contain a pid".to_string(),
+                });
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+    if !daemon_alive {
+        for socket in &paths.sockets {
+            plan_stale_socket(socket, &mut plan.repairs);
+        }
+    }
+    plan
+}
+
+fn path_entry_matches(entry: &Path, expected: &Path) -> bool {
+    let entry = entry.to_string_lossy();
+    let expected = expected.to_string_lossy();
+    let entry = entry.trim_end_matches(['/', '\\']);
+    let expected = expected.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        entry
+            .replace('\\', "/")
+            .eq_ignore_ascii_case(&expected.replace('\\', "/"))
+    } else {
+        entry == expected
+    }
+}
+
+fn doctor_path_note(
+    home: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    redact: bool,
+) -> Option<String> {
+    let home = home?;
+    let bin = home.join(".local").join("bin");
+    let path_env = path_env?;
+    if std::env::split_paths(path_env).any(|entry| path_entry_matches(&entry, &bin)) {
+        return None;
+    }
+    Some(format!(
+        "  ! {} is not on PATH; add it in your shell profile, for example: export PATH=\"$HOME/.local/bin:$PATH\"",
+        doctor_path_text(&bin, redact)
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DoctorFixOptions {
+    redact: bool,
+    yes: bool,
+    json: bool,
+    interactive: bool,
+}
+
+fn confirm_doctor_fix(
+    options: DoctorFixOptions,
+    input: &mut dyn std::io::BufRead,
+    prompt_out: &mut dyn Write,
+) -> Result<(), String> {
+    if options.yes {
+        return Ok(());
+    }
+    if !options.interactive {
+        return Err(
+            "doctor --fix needs an interactive terminal for confirmation; re-run with --yes to apply non-interactively"
+                .to_string(),
+        );
+    }
+    write!(prompt_out, "Apply these fixes? [y/N] ").map_err(|error| error.to_string())?;
+    prompt_out.flush().map_err(|error| error.to_string())?;
+    let mut line = String::new();
+    let read = input
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    if read > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err("doctor --fix was not confirmed; no changes were made".to_string())
+    }
+}
+
+fn execute_doctor_fix(
+    plan: &DoctorFixPlan,
+    options: DoctorFixOptions,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn Write,
+    prompt_out: &mut dyn Write,
+) -> Result<(), String> {
+    let describe = |repair: &DoctorRepair| repair.describe(options.redact);
+    if plan.repairs.is_empty() {
+        if options.json {
+            let payload = json!({
+                "ok": true,
+                "fix": true,
+                "changed": false,
+                "nothing_to_fix": true,
+                "repairs": [],
+                "applied": [],
+                "failed": [],
+                "notes": &plan.notes,
+            });
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())?
+            )
+            .map_err(|error| error.to_string())?;
+        } else {
+            writeln!(
+                out,
+                "fcode doctor --fix{}",
+                if options.redact { " (redacted)" } else { "" }
+            )
+            .map_err(|error| error.to_string())?;
+            for note in &plan.notes {
+                writeln!(out, "{note}").map_err(|error| error.to_string())?;
+            }
+            writeln!(out, "doctor: nothing to fix").map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
+
+    if options.json {
+        for repair in &plan.repairs {
+            writeln!(prompt_out, "{}", describe(repair)).map_err(|error| error.to_string())?;
+        }
+        for note in &plan.notes {
+            writeln!(prompt_out, "{note}").map_err(|error| error.to_string())?;
+        }
+    } else {
+        writeln!(
+            out,
+            "fcode doctor --fix{}",
+            if options.redact { " (redacted)" } else { "" }
+        )
+        .map_err(|error| error.to_string())?;
+        for repair in &plan.repairs {
+            writeln!(out, "{}", describe(repair)).map_err(|error| error.to_string())?;
+        }
+        for note in &plan.notes {
+            writeln!(out, "{note}").map_err(|error| error.to_string())?;
+        }
+    }
+    out.flush().map_err(|error| error.to_string())?;
+    confirm_doctor_fix(options, input, if options.json { prompt_out } else { out })?;
+
+    let mut applied: Vec<&DoctorRepair> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for repair in &plan.repairs {
+        match repair.apply() {
+            Ok(()) => applied.push(repair),
+            Err(error) => failed.push(format!("{}: {error}", describe(repair).trim_start())),
+        }
+    }
+    if options.json {
+        let payload = json!({
+            "ok": failed.is_empty(),
+            "fix": true,
+            "changed": !applied.is_empty(),
+            "nothing_to_fix": false,
+            "repairs": plan.repairs.iter().map(|repair| repair.json(options.redact)).collect::<Vec<_>>(),
+            "applied": applied.iter().map(|repair| repair.json(options.redact)).collect::<Vec<_>>(),
+            "failed": &failed,
+            "notes": &plan.notes,
+        });
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())?
+        )
+        .map_err(|error| error.to_string())?;
+    } else {
+        for failure in &failed {
+            writeln!(out, "  x {failure}").map_err(|error| error.to_string())?;
+        }
+        if failed.is_empty() {
+            writeln!(out, "doctor: fixed {} item(s)", applied.len())
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("doctor --fix: {} repair(s) failed", failed.len()))
+    }
+}
+
+fn cmd_doctor_fix(redact: bool, yes: bool, json: bool) -> Result<(), String> {
+    let paths = DoctorFixPaths::current();
+    let mut plan = plan_doctor_fixes(&paths, &fcode_winjob::process_exists);
+    let home = fcode_protocol::paths::home_dir_env();
+    if let Some(note) =
+        doctor_path_note(home.as_deref(), std::env::var_os("PATH").as_deref(), redact)
+    {
+        plan.notes.push(note);
+    }
+    let options = DoctorFixOptions {
+        redact,
+        yes,
+        json,
+        interactive: providers::stdin_is_interactive(),
+    };
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let stderr = std::io::stderr();
+    let mut prompt_out = stderr.lock();
+    execute_doctor_fix(&plan, options, &mut input, &mut out, &mut prompt_out)
 }
 
 pub(super) fn run_acp(mut args: Vec<String>) -> Result<(), String> {
@@ -576,5 +1025,303 @@ mod tests {
             text.contains("FCODE_DATA_DIR"),
             "the environment variable must still be named: {text}"
         );
+    }
+
+    fn doctor_test_private_dir(path: &Path) {
+        std::fs::create_dir_all(path).expect("create test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("set test dir mode");
+        }
+    }
+
+    fn doctor_test_paths(root: &Path, sockets: Vec<PathBuf>) -> DoctorFixPaths {
+        DoctorFixPaths {
+            data: root.join("data"),
+            config: root.join("config"),
+            sockets,
+        }
+    }
+
+    fn doctor_test_run_fix(
+        plan: &DoctorFixPlan,
+        options: DoctorFixOptions,
+        input: &str,
+    ) -> (Result<(), String>, String, String) {
+        let mut reader = std::io::Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let mut prompt_out = Vec::new();
+        let result = execute_doctor_fix(plan, options, &mut reader, &mut out, &mut prompt_out);
+        (
+            result,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&prompt_out).into_owned(),
+        )
+    }
+
+    #[test]
+    fn doctor_fix_reports_nothing_to_do_without_writing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, vec![root.join("run").join("daemon.sock")]);
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert!(plan.repairs.is_empty(), "{:?}", plan.repairs);
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: false,
+            json: false,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("nothing to fix succeeds without --yes");
+        assert!(stdout.contains("nothing to fix"), "{stdout}");
+        assert_eq!(std::fs::read_dir(&paths.data).expect("data").count(), 0);
+        assert_eq!(std::fs::read_dir(&paths.config).expect("config").count(), 0);
+        assert!(!paths.data.join("daemon.pid").exists());
+
+        let json_options = DoctorFixOptions {
+            json: true,
+            ..options
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, json_options, "");
+        result.expect("json nothing to fix");
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert_eq!(payload["nothing_to_fix"], json!(true));
+        assert!(payload["repairs"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn doctor_fix_declining_or_eof_writes_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        std::fs::write(paths.data.join("daemon.pid"), "424242").expect("write pid");
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert!(!plan.repairs.is_empty());
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: false,
+            json: false,
+            interactive: true,
+        };
+        for answer in ["n\n", "", "maybe\n"] {
+            let (result, stdout, _) = doctor_test_run_fix(&plan, options, answer);
+            assert!(result.is_err(), "answer {answer:?} must decline");
+            assert!(
+                result.unwrap_err().contains("not confirmed"),
+                "decline message"
+            );
+            assert!(stdout.contains("[y/N]"), "{stdout}");
+            assert!(!paths.config.exists(), "config must not be created");
+            assert!(
+                paths.data.join("daemon.pid").exists(),
+                "pid file must survive decline"
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_fix_accepts_interactive_yes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: false,
+            json: false,
+            interactive: true,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "yes\n");
+        result.expect("interactive yes applies");
+        assert!(stdout.contains("[y/N]"), "{stdout}");
+        assert!(paths.config.is_dir(), "config directory created");
+        assert!(plan_doctor_fixes(&paths, &|_| false).repairs.is_empty());
+    }
+
+    #[test]
+    fn doctor_fix_non_tty_without_yes_never_writes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert!(!plan.repairs.is_empty());
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: false,
+            json: false,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "y\n");
+        let error = result.expect_err("non-tty without --yes must fail");
+        assert!(error.contains("interactive terminal"), "{error}");
+        assert!(error.contains("--yes"), "{error}");
+        assert!(!stdout.contains("Apply these fixes"), "{stdout}");
+        assert!(!paths.config.exists(), "config must not be created");
+    }
+
+    #[test]
+    fn doctor_fix_yes_applies_safe_repairs_and_is_idempotent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o755))
+                .expect("widen data mode");
+        }
+        std::fs::write(paths.data.join("daemon.pid"), "424242").expect("write pid");
+
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        #[cfg(unix)]
+        assert_eq!(plan.repairs.len(), 3, "{:?}", plan.repairs);
+        #[cfg(not(unix))]
+        assert_eq!(plan.repairs.len(), 2, "{:?}", plan.repairs);
+        assert!(!paths.config.is_dir());
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: true,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("apply repairs");
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(true));
+        assert_eq!(
+            payload["applied"].as_array().expect("applied array").len(),
+            plan.repairs.len()
+        );
+        assert!(paths.config.is_dir());
+        assert!(!paths.data.join("daemon.pid").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let data_mode = std::fs::metadata(&paths.data)
+                .expect("data metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            let config_mode = std::fs::metadata(&paths.config)
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(data_mode, 0o700);
+            assert_eq!(config_mode, 0o700);
+        }
+
+        let second = plan_doctor_fixes(&paths, &|_| false);
+        assert!(second.repairs.is_empty(), "{:?}", second.repairs);
+        let (result, stdout, _) = doctor_test_run_fix(
+            &second,
+            DoctorFixOptions {
+                json: false,
+                ..options
+            },
+            "",
+        );
+        result.expect("second run is clean");
+        assert!(stdout.contains("nothing to fix"), "{stdout}");
+    }
+
+    #[test]
+    fn doctor_fix_preserves_live_daemon_pid_and_socket() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, vec![root.join("run").join("daemon.sock")]);
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        std::fs::write(paths.data.join("daemon.pid"), "424242").expect("write pid");
+
+        let plan = plan_doctor_fixes(&paths, &|pid| pid == 424242);
+        assert!(plan.repairs.is_empty(), "{:?}", plan.repairs);
+        assert!(paths.data.join("daemon.pid").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_removes_stale_socket_and_keeps_live_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let runtime = root.join("run");
+        std::fs::create_dir_all(&runtime).expect("runtime dir");
+        let stale_socket = root.join("data").join("ipc").join("fcode.sock");
+        std::fs::create_dir_all(stale_socket.parent().expect("ipc parent")).expect("ipc dir");
+        let stale_listener = UnixListener::bind(&stale_socket).expect("bind stale socket");
+        drop(stale_listener);
+        assert!(stale_socket.exists(), "dropped listener leaves socket file");
+
+        let live_socket = runtime.join("daemon.sock");
+        let live_listener = UnixListener::bind(&live_socket).expect("bind live socket");
+
+        let paths = doctor_test_paths(root, vec![stale_socket.clone(), live_socket.clone()]);
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+        assert_eq!(plan.repairs[0].path(), stale_socket.as_path());
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: false,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("remove stale socket");
+        assert!(stdout.contains("socket has no listener"), "{stdout}");
+        assert!(!stale_socket.exists());
+        assert!(live_socket.exists());
+        assert!(plan_doctor_fixes(&paths, &|_| false).repairs.is_empty());
+        drop(live_listener);
+    }
+
+    #[test]
+    fn doctor_path_note_explains_missing_local_bin_and_skips_present_entry() {
+        let home = Path::new("home").join("user");
+        let bin = home.join(".local").join("bin");
+        let without_bin =
+            std::env::join_paths([Path::new("usr"), Path::new("bin")]).expect("join path list");
+        let note = doctor_path_note(Some(&home), Some(&without_bin), false)
+            .expect("missing local bin note");
+        assert!(
+            note.contains(&doctor_path_text(&bin, false)),
+            "note names the missing folder: {note}"
+        );
+        assert!(note.contains("export PATH="), "{note}");
+        let with_bin =
+            std::env::join_paths([Path::new("usr"), bin.as_path()]).expect("join path list");
+        assert!(doctor_path_note(Some(&home), Some(&with_bin), false).is_none());
+        // A trailing separator in a PATH entry still matches the folder.
+        let with_trailing = format!("{}{}", bin.display(), std::path::MAIN_SEPARATOR);
+        assert!(
+            doctor_path_note(
+                Some(&home),
+                Some(std::ffi::OsStr::new(&with_trailing)),
+                false
+            )
+            .is_none()
+        );
+        assert!(doctor_path_note(Some(&home), None, false).is_none());
     }
 }
