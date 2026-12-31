@@ -54,13 +54,15 @@ json_string_field() {
 node_parity() {
   node - "$@" <<'NODE'
 const fs = require('node:fs');
+const path = require('node:path');
 
 const mode = process.argv[2];
 const version = process.argv[3];
 const currentTag = `v${version}`;
 const args = process.argv.slice(4);
 
-const VERSION_RE = /(?<![0-9A-Za-z])v(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)(?![0-9A-Za-z])/g;
+const VERSION_RE = /(?<![0-9A-Za-z])v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![0-9A-Za-z-]|\.[0-9A-Za-z])/g;
+const UNPREFIXED_FCODE_VERSION_RE = /(?<=\bfcode[ _-])(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![0-9A-Za-z-]|\.[0-9A-Za-z])/gi;
 
 function fail(message) {
   console.error(`VERSION_PARITY_FAIL: ${message}`);
@@ -80,18 +82,61 @@ function readRequired(file) {
 
 function versionTokens(line) {
   const out = [];
-  VERSION_RE.lastIndex = 0;
-  let match;
-  while ((match = VERSION_RE.exec(line)) !== null) {
-    out.push({ tag: match[0], start: match.index, end: match.index + match[0].length });
+  for (const pattern of [VERSION_RE, UNPREFIXED_FCODE_VERSION_RE]) {
+    pattern.lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(line)) !== null) {
+      const tag = pattern === VERSION_RE ? match[0] : `v${match[1]}`;
+      out.push({ tag, start: match.index, end: match.index + match[0].length });
+    }
   }
+  out.sort((left, right) => left.start - right.start);
   return out;
 }
 
 function parseVersion(tag) {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(tag);
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(tag);
   if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] || ''];
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    prerelease: match[4] ? match[4].split('.') : [],
+  };
+}
+
+function compareNumericIdentifiers(left, right) {
+  const leftNormalized = left.replace(/^0+(?=\d)/, '');
+  const rightNormalized = right.replace(/^0+(?=\d)/, '');
+  if (leftNormalized.length !== rightNormalized.length) {
+    return leftNormalized.length < rightNormalized.length ? -1 : 1;
+  }
+  if (leftNormalized === rightNormalized) return 0;
+  return leftNormalized < rightNormalized ? -1 : 1;
+}
+
+function comparePrerelease(left, right) {
+  if (left.length === 0 && right.length === 0) return 0;
+  if (left.length === 0) return 1;
+  if (right.length === 0) return -1;
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    if (index >= left.length) return -1;
+    if (index >= right.length) return 1;
+    const leftIdentifier = left[index];
+    const rightIdentifier = right[index];
+    const leftNumeric = /^\d+$/.test(leftIdentifier);
+    const rightNumeric = /^\d+$/.test(rightIdentifier);
+    if (leftNumeric && rightNumeric) {
+      const numericOrder = compareNumericIdentifiers(leftIdentifier, rightIdentifier);
+      if (numericOrder !== 0) return numericOrder;
+    } else if (leftNumeric) {
+      return -1;
+    } else if (rightNumeric) {
+      return 1;
+    } else if (leftIdentifier !== rightIdentifier) {
+      return leftIdentifier < rightIdentifier ? -1 : 1;
+    }
+  }
+  return 0;
 }
 
 function isOlder(tag, base) {
@@ -99,11 +144,9 @@ function isOlder(tag, base) {
   const right = parseVersion(base);
   if (!left || !right) return false;
   for (let index = 0; index < 3; index += 1) {
-    if (left[index] !== right[index]) return left[index] < right[index];
+    if (left.core[index] !== right.core[index]) return left.core[index] < right.core[index];
   }
-  if (left[3] && !right[3]) return true;
-  if (!left[3] && right[3]) return false;
-  return left[3] < right[3];
+  return comparePrerelease(left.prerelease, right.prerelease) < 0;
 }
 
 function escapeRegExp(value) {
@@ -112,6 +155,79 @@ function escapeRegExp(value) {
 
 function insideRanges(token, ranges) {
   return ranges.some(([start, end]) => token.start >= start && token.end <= end);
+}
+
+function isHistoricalBenchmarkToken(token, line, previousLine, nextLine, flags) {
+  if (!flags.isBenchmarkPage && !flags.isComparePage && !flags.isStandardsPage && !flags.isReadme) {
+    return false;
+  }
+  const before = line.slice(0, token.start);
+  const after = line.slice(token.end);
+  const afterTrim = after.trimStart();
+
+  // Explicit evidence labels attached to the version token itself.
+  if (/^evidence(?![A-Za-z])/i.test(afterTrim) || /^kanıtı/.test(afterTrim)) return true;
+  if (/^\(?`benchmarks\/results\.json`/.test(afterTrim)) return true;
+  if (/(?:recorded on|kaydedildi)\s*$/i.test(previousLine) && before.trim() === '') return true;
+  if (/^üzerinde kaydedildi/.test(afterTrim)) return true;
+
+  // Measurement-vintage disclaimers attached to this specific token.
+  if (/has been recorded on\s+$/i.test(before) && /^yet\b/.test(afterTrim)) return true;
+  if (/\bno\s+$/.test(before) && /^benchmark run has been recorded\b/i.test(afterTrim)) return true;
+  if (/^üzerinde henüz bir kıyaslama çalıştırması kaydedilmedi/.test(afterTrim)) return true;
+  if (
+    /henüz\s+$/.test(before) &&
+    /^için bir kıyaslama çalıştırması/.test(afterTrim) &&
+    /kaydedilmedi/.test(nextLine)
+  ) {
+    return true;
+  }
+
+  // Verified benchmark runs and recorded evidence artifacts.
+  if (/(?:verified|doğrulanmış)\s+$/i.test(before) && /^(?:run|çalıştırmasında)\b/i.test(afterTrim)) return true;
+  if (/^run\b/.test(afterTrim) && /\brecorded in\b/i.test(line)) return true;
+  if (
+    /^çalıştırması/.test(afterTrim) &&
+    /kayıtlıdır/.test(line) &&
+    /benchmarks\/results\.json|harness-bench-v\d/.test(line)
+  ) {
+    return true;
+  }
+
+  // Measurement-vintage labels in benchmark chart alt text and captions.
+  if (
+    flags.isBenchmarkPage &&
+    /(?:alt=|<figcaption>|figcaption)/.test(line) &&
+    /^(?:in MiB\b|\(MiB\)|CI\b)/.test(afterTrim)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function discoverMarkdown(rootDir) {
+  const found = [];
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      throw new Error(`cannot read directory ${dir}: ${error.message}`);
+    }
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'cache') continue;
+        walk(full);
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        found.push(full);
+      }
+    }
+  }
+  walk(rootDir);
+  return found.sort();
 }
 
 function scanClaims(file, text, options = {}) {
@@ -136,11 +252,10 @@ function scanClaims(file, text, options = {}) {
     }
 
     const fileNorm = ruleFile.replace(/\\/g, '/');
-    const tokens = versionTokens(line);
-    if (tokens.length === 0) continue;
-
     const isChangelog = /(?:^|\/)changelog\.md$/.test(fileNorm);
 
+    // Section boundaries must be processed even when a heading line has no
+    // version token, so a non-release heading clears historical state.
     if (isChangelog && /^##\s/.test(line)) {
       const heading = /^##\s+.*\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s+\(\d{4}-\d{2}-\d{2}\)/.exec(line);
       if (heading) {
@@ -150,6 +265,9 @@ function scanClaims(file, text, options = {}) {
         inDatedHistoricalSection = false;
       }
     }
+
+    const tokens = versionTokens(line);
+    if (tokens.length === 0) continue;
     if (isChangelog && inDatedHistoricalSection) continue;
 
     const isBenchmarkPage = /(?:^|\/)benchmarks\.md$/.test(fileNorm);
@@ -157,6 +275,8 @@ function scanClaims(file, text, options = {}) {
     const isStandardsPage = /(?:^|\/)standards\.md$/.test(fileNorm);
     const isReadme = /(?:^|\/)README(?:\.tr)?\.md$/.test(fileNorm);
     const previousLine = index > 0 ? lines[index - 1] : '';
+    const nextLine = index + 1 < lines.length ? lines[index + 1] : '';
+    const benchmarkFlags = { isBenchmarkPage, isComparePage, isStandardsPage, isReadme };
 
     // Only explicit changelog diff links are historical metadata: the
     // "Full diff from vX" / "vX ile tam fark" label and the compare URL
@@ -193,15 +313,6 @@ function scanClaims(file, text, options = {}) {
     const isHistoricalCaptureCopy =
       /website\/\.vitepress\/theme\/locales\/(?:site|home)\.ts$/.test(fileNorm) &&
       /(?:historical|tarihsel)/i.test(line);
-    const isBenchmarkEvidenceLine =
-      (isBenchmarkPage || isComparePage || isStandardsPage || isReadme) &&
-      (
-        /benchmarks\/results\.json|harness-bench-v\d/.test(line) ||
-        /(?:evidence above|kanıtıdır|verified v\d|Doğrulanmış v\d|recorded on v\d|üzerinde kaydedildi|benchmark run has been recorded|Ham kanıt)/i.test(line) ||
-        (isBenchmarkPage &&
-          /--version/.test(line) &&
-          /(?:Peak RSS|tepe RSS|figcaption|alt=)/i.test(line))
-      );
     const isHistoricalWarningTitle =
       /^::: warning (?:What )?v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)? (?:ships|ne sunar)\b/.test(line);
 
@@ -239,21 +350,20 @@ function scanClaims(file, text, options = {}) {
         continue;
       }
 
-      if (
-        isReadme &&
-        before.trim() === '' &&
-        /^(?:evidence|kanıtı)\b/.test(after.trimStart()) &&
-        isOlder(token.tag, currentTag)
-      ) {
-        continue;
-      }
-
       if (isOlder(token.tag, currentTag)) {
-        if (isBenchmarkEvidenceLine) continue;
+        if (isHistoricalBenchmarkToken(token, line, previousLine, nextLine, benchmarkFlags)) continue;
         const isFirstPublicReleaseMention =
           /first public release was $/.test(before) ||
           /ilk genel sürümü \d{4}-\d{2}-\d{2}'de $/.test(before);
         if (isFirstPublicReleaseMention) continue;
+        const isDatedHistoricalRelease =
+          (/\band\s+$/i.test(before) &&
+            /^\s*followed on \d{4}-\d{2}-\d{2}(?:\b|[,.;])/.test(after)) ||
+          ((/\bve\s+$/i.test(before) ||
+            (before.trim() === '' && /\bve\s*$/i.test(previousLine))) &&
+            /^\s+\d{4}-\d{2}-\d{2}'(?:da|de|ta|te)\s+(?:geldi|yayımlandı|yayınlandı|çıktı)(?![A-Za-zÇĞİÖŞÜçğıöşü])/i.test(after)) ||
+          /\d{4}-\d{2}-\d{2}\s+tarihli\s+$/.test(before);
+        if (isDatedHistoricalRelease) continue;
         if (
           new RegExp(`^#{2,}\\s+${escapeRegExp(token.tag)}\\b`).test(line)
         ) {
@@ -341,7 +451,19 @@ if (mode === 'pages') {
 
 if (mode === 'claims') {
   const findings = [];
-  for (const file of args) {
+  let websiteMarkdown = [];
+  try {
+    websiteMarkdown = discoverMarkdown('website');
+  } catch (error) {
+    fail(`website markdown discovery failed: ${error.message}`);
+  }
+  if (websiteMarkdown.length === 0 && process.exitCode !== 1) {
+    fail('no website markdown pages found');
+  }
+  const seen = new Set();
+  for (const file of [...args, ...websiteMarkdown]) {
+    if (seen.has(file)) continue;
+    seen.add(file);
     const text = readRequired(file);
     if (text === null) continue;
     findings.push(...scanClaims(file, text));
@@ -483,14 +605,6 @@ if [ "$check_dist" -eq 1 ]; then
 fi
 
 echo "Checking docs and site copy for stale or mismatched current-version claims..."
-mapfile -t website_md_files < <(
-  find website -type d \( -name node_modules -o -name dist -o -name cache \) -prune \
-    -o -type f -name '*.md' -print | LC_ALL=C sort
-)
-if [ "${#website_md_files[@]}" -eq 0 ]; then
-  echo "VERSION_PARITY_FAIL: no website markdown pages found" >&2
-  fail=1
-fi
 if ! node_parity claims "$version" \
   docs/USE_CASES.md \
   README.md \
@@ -501,8 +615,7 @@ if ! node_parity claims "$version" \
   website/.vitepress/theme/SiteHeader.vue \
   website/.vitepress/pages.ts \
   website/changelog.md \
-  website/tr/changelog.md \
-  "${website_md_files[@]}"; then
+  website/tr/changelog.md; then
   fail=1
 fi
 
