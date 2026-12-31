@@ -279,6 +279,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Verify release tag matches workspace version
+        run: bash scripts/check-release-fidelity.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -322,9 +324,9 @@ jobs:
         run: |
           set -euo pipefail
           prerelease=false
-          case "$GITHUB_REF_NAME" in
-            v*-rc.*|v*-beta.*) prerelease=true ;;
-          esac
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
+            prerelease=true
+          fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
             if [ "$prerelease" = true ]; then
@@ -346,7 +348,7 @@ jobs:
             fi
           fi
       - name: Open changelog and release feed PR
-        if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
+        if: ${{ !contains(github.ref_name, '-') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -376,7 +378,7 @@ jobs:
             echo "::notice::Branch ${branch} was pushed; open the PR manually because organization policy disables Actions PR creation."
           fi
       - name: Notify org profile and docs site refresh
-        if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
+        if: ${{ !contains(github.ref_name, '-') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -398,7 +400,7 @@ jobs:
   npm-publish:
     name: Publish npm packages
     needs: [publish]
-    if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' && !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-beta.') }}
+    if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -446,12 +448,36 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          dist_tag="latest"
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
+            dist_tag="preview"
+          fi
+          echo "npm dist-tag: ${dist_tag}"
           pack_dir="$(mktemp -d)"
-          trap 'rm -rf "${pack_dir}"' EXIT
+          latest_before="$(mktemp)"
+          trap 'rm -rf "${pack_dir}" "${latest_before}"' EXIT
+          npm_latest_dist_tag() {
+            local package_name="$1" output status
+            if output="$(npm view "${package_name}" dist-tags.latest 2>&1)"; then
+              printf '%s' "${output}" | tr -d '[:space:]'
+              return 0
+            else
+              status=$?
+            fi
+            if printf '%s' "${output}" | grep -qE '(E404|404 Not Found)'; then
+              return 0
+            fi
+            printf 'npm view %s dist-tags.latest failed (exit %s): %s\n' "${package_name}" "${status}" "${output}" >&2
+            return "${status}"
+          }
           for package_dir in fcode-linux-x64 fcode-linux-arm64 fcode-darwin-x64 fcode-darwin-arm64 fcode-win32-x64 main; do
             manifest="dist/npm/${package_dir}/package.json"
             name="$(node -p "require('./${manifest}').name")"
             version="$(node -p "require('./${manifest}').version")"
+            if [ "${dist_tag}" = "preview" ]; then
+              previous_latest="$(npm_latest_dist_tag "${name}")"
+              printf '%s %s\n' "${name}" "${previous_latest}" >> "${latest_before}"
+            fi
             local_integrity="$(
               cd "dist/npm/${package_dir}"
               npm pack --json --ignore-scripts --pack-destination "${pack_dir}" |
@@ -479,8 +505,19 @@ jobs:
               echo "::error::${name}@${version} is already published with different integrity (registry: ${published_integrity}, local: ${local_integrity})" >&2
               exit 1
             fi
-            (cd "dist/npm/${package_dir}" && npm publish --access public --provenance)
+            (cd "dist/npm/${package_dir}" && npm publish --access public --provenance --tag "${dist_tag}")
           done
+          if [ "${dist_tag}" = "preview" ]; then
+            while read -r name previous; do
+              [ -n "${name}" ] || continue
+              current="$(npm_latest_dist_tag "${name}")"
+              if [ "${current}" != "${previous}" ]; then
+                echo "::error::npm latest dist-tag for ${name} changed from '${previous}' to '${current}' while publishing preview" >&2
+                exit 1
+              fi
+            done < "${latest_before}"
+            echo "npm latest dist-tags unchanged"
+          fi
 
   dispatch-benchmarks:
     name: Dispatch benchmarks

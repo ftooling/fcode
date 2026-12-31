@@ -30,13 +30,13 @@ function normalizePlugins(state: UiState): any[] {
   const seen = new Set<string>();
   const out: any[] = [];
   for (const plugin of raw) {
-    const name = String(plugin?.name ?? plugin?.id ?? "").trim();
+    const manifest = plugin?.manifest ?? {};
+    const name = String(plugin?.name ?? plugin?.id ?? manifest?.name ?? "").trim();
     if (!name || seen.has(name)) continue;
     // Built-in /swarm belongs to Skills, never to the plugin list.
     if (plugin?.builtin && (name === "swarm" || plugin?.command === "/swarm")) continue;
     seen.add(name);
     const enabled = plugin?.enabled !== undefined ? Boolean(plugin.enabled) : plugin?.status !== "disabled";
-    const manifest = plugin?.manifest ?? {};
     const capabilities = [
       ...asArray(manifest?.capabilities),
       ...asArray(plugin?.capabilities),
@@ -53,6 +53,7 @@ function normalizePlugins(state: UiState): any[] {
       path: String(plugin?.path ?? ""),
       scope: String(plugin?.scope ?? "user"),
       enabled,
+      reason: String(plugin?.reason ?? ""),
       source: String(plugin?.source ?? plugin?.scope ?? "plugin"),
       builtin: Boolean(plugin?.builtin),
       manifest,
@@ -112,8 +113,10 @@ function pluginCard(plugin: any, index: number): string {
   const id = String(plugin.id ?? name);
   const enabled = Boolean(plugin.enabled);
   const builtin = Boolean(plugin.builtin || plugin.scope === "builtin");
+  const workspace = plugin.scope === "workspace";
   const hasCommands = plugin.commands.length > 0;
   const description = plugin.description || t("plugins.descriptionEmpty");
+  const reason = String(plugin.reason ?? "");
   const statusLabel = enabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled");
   const capabilities = plugin.capabilities.length > 0
     ? plugin.capabilities.map((cap: string) => `<span class="badge">${escapeHtml(capabilityLabel(cap))}</span>`).join("")
@@ -127,13 +130,14 @@ function pluginCard(plugin: any, index: number): string {
         <span class="badge ${enabled ? "ready" : ""}">${escapeHtml(statusLabel)}</span>
       </div>
       <div class="plugin-card-actions">
-        <button type="button" class="ghost-button small" data-plugin-toggle data-plugin-name="${escapeHtml(name)}" data-enabled="${enabled ? "1" : "0"}" ${MIN}>${escapeHtml(enabled ? t("cordis.disable") : t("cordis.enable"))}</button>
-        ${!builtin ? `<button type="button" class="ghost-button small" data-plugin-reload data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.reload"))}</button>` : ""}
-        ${hasCommands ? `<button type="button" class="ghost-button small" data-plugin-execute data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.runCommand"))}</button>` : ""}
-        ${!builtin ? `<button type="button" class="ghost-button small danger" data-plugin-delete data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("common.delete"))}</button>` : ""}
+        ${!workspace ? `<button type="button" class="ghost-button small" data-plugin-toggle data-plugin-name="${escapeHtml(name)}" data-enabled="${enabled ? "1" : "0"}" ${MIN}>${escapeHtml(enabled ? t("cordis.disable") : t("cordis.enable"))}</button>` : ""}
+        ${!builtin && !workspace ? `<button type="button" class="ghost-button small" data-plugin-reload data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.reload"))}</button>` : ""}
+        ${hasCommands && !workspace ? `<button type="button" class="ghost-button small" data-plugin-execute data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.runCommand"))}</button>` : ""}
+        ${!builtin && !workspace ? `<button type="button" class="ghost-button small danger" data-plugin-delete data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("common.delete"))}</button>` : ""}
       </div>
     </div>
     <div class="meta">${escapeHtml(description)}</div>
+    ${reason ? `<div class="meta plugin-reason">${escapeHtml(reason)}</div>` : ""}
     <div class="plugin-card-meta">
       <span class="plugin-meta-label">${escapeHtml(t("cordis.permissions"))}:</span>
       ${capabilities}

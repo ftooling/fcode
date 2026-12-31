@@ -93,6 +93,45 @@ impl ModelBackend for FailingBackend {
     }
 }
 
+struct RetryingBackend;
+
+#[async_trait]
+impl ModelBackend for RetryingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(ModelReply {
+            text: "recovered".to_string(),
+            reasoning: None,
+            usage: None,
+            attempts: 2,
+        })
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        if let Some(sink) = retry {
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 1 });
+            sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 250,
+                reason: "rate limited (HTTP 429)".to_string(),
+            }));
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 2 });
+        }
+        Ok(ModelStep {
+            text: "recovered".to_string(),
+            reasoning: None,
+            usage: None,
+            calls: Vec::new(),
+            attempts: 2,
+        })
+    }
+}
+
 struct BlockingBackend {
     started: Arc<Notify>,
 }
@@ -106,6 +145,7 @@ impl ModelBackend for BlockingBackend {
             text: "never".into(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 }
@@ -120,6 +160,7 @@ fn reply(text: &str) -> ModelReply {
             reasoning_tokens: Some(1),
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -401,6 +442,50 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
 }
 
 #[tokio::test]
+async fn turn_outcome_tracks_retry_attempts_and_journals_retry_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), Arc::new(RetryingBackend));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "retry please".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.step_count, 1);
+    assert_eq!(outcome.attempts, 2);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let retry = snapshot
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            SessionEventKind::ProviderRetry {
+                turn_id,
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => Some((*turn_id, *attempt, *max_attempts, *delay_ms, reason.clone())),
+            _ => None,
+        })
+        .expect("provider retry event");
+    assert_eq!(retry.0, outcome.turn_id);
+    assert_eq!(retry.1, 2);
+    assert_eq!(retry.2, 3);
+    assert_eq!(retry.3, 250);
+    assert_eq!(retry.4, "rate limited (HTTP 429)");
+
+    let step_attempts = snapshot.events.iter().find_map(|event| match &event.kind {
+        SessionEventKind::StepCompleted { attempts, .. } => Some(*attempts),
+        _ => None,
+    });
+    assert_eq!(step_attempts, Some(2));
+}
+
+#[tokio::test]
 async fn overlapping_prompts_are_rejected_and_cancel_returns_to_idle() {
     let dir = tempfile::tempdir().expect("tempdir");
     let started_gate = Arc::new(Notify::new());
@@ -655,6 +740,7 @@ async fn oversized_backend_output_is_replaced_by_a_bounded_error_event() {
         text: "x".repeat(5 * 1024 * 1024),
         reasoning: None,
         usage: None,
+        attempts: 1,
     }]);
     let engine = engine(dir.path(), backend);
     let started = engine
@@ -719,6 +805,92 @@ async fn ending_a_session_while_a_turn_runs_keeps_session_ended_last() {
             SessionEventKind::TurnCancelled { .. }
         ),
         "a running turn must journal TurnCancelled before SessionEnded"
+    );
+}
+
+struct RetryWaitBackend {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelBackend for RetryWaitBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "retry wait backend is driven by the engine".into(),
+        ))
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        if let Some(sink) = retry {
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 1 });
+            sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 60_000,
+                reason: "rate limited (HTTP 429)".to_string(),
+            }));
+        }
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!("pending backend future never completes")
+    }
+}
+
+#[tokio::test]
+async fn ending_a_session_during_retry_wait_journals_cancellation_and_attempts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(RetryWaitBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "retrying".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts retry wait");
+    engine
+        .end_session(started.summary.id, EndReason::DaemonShutdown)
+        .expect("end");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn ends")
+        .expect("task")
+        .expect("outcome");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+    assert_eq!(
+        outcome.attempts, 1,
+        "the started attempt counts even when cancelled during the retry wait"
+    );
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert!(matches!(
+        snapshot.events.last().expect("last").kind,
+        SessionEventKind::SessionEnded { .. }
+    ));
+    let before_end = snapshot
+        .events
+        .iter()
+        .rev()
+        .nth(1)
+        .expect("event before session end");
+    assert!(
+        matches!(before_end.kind, SessionEventKind::TurnCancelled { .. }),
+        "a retry-waiting turn must journal TurnCancelled before SessionEnded"
     );
 }
 
@@ -1268,12 +1440,14 @@ async fn default_tool_timeout_returns_failed_result_without_aborting_turn() {
                         arguments: serde_json::json!({}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after timeout".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1475,12 +1649,14 @@ async fn blocking_sync_tool_timeout_fires_on_schedule_and_turn_continues() {
                         arguments: serde_json::json!({}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after blocking timeout".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1608,6 +1784,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         arguments: serde_json::json!({"path": "README.md"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "final answer".to_string(),
@@ -1619,6 +1796,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         cached_input_tokens: None,
                     }),
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1727,6 +1905,7 @@ impl ModelBackend for LimitLoopBackend {
             text: "wrapped up at the step limit".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -1743,6 +1922,7 @@ impl ModelBackend for LimitLoopBackend {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })
     }
 }
@@ -1830,6 +2010,83 @@ async fn step_budget_pauses_cleanly_with_wrap_up_and_resumes() {
         .expect("resumed turn");
     assert_eq!(resumed.stop, TurnStop::Paused);
     assert_eq!(*backend.step_calls.lock().expect("step calls"), 8);
+}
+
+struct GovernorRejectedWrapUpBackend {
+    step_calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl ModelBackend for GovernorRejectedWrapUpBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "governor-rejected wrap-up must be driven by the engine".into(),
+        ))
+    }
+
+    async fn step(&self, _request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        let mut calls = self.step_calls.lock().expect("step calls");
+        *calls += 1;
+        Ok(fcode_core::ModelStep {
+            text: format!("working step {calls}"),
+            reasoning: None,
+            usage: None,
+            calls: vec![fcode_core::ModelToolCall {
+                provider_call_id: format!("call_{calls}"),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
+            }],
+            attempts: 1,
+        })
+    }
+
+    async fn complete_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        _retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelReply, CoreError> {
+        // A governor rejection happens before admission, so no attempt starts
+        // and no AttemptStarted event is reported.
+        Err(CoreError::Backend(
+            "provider `mock-provider` is rate limited".to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn wrap_up_governor_rejection_on_first_attempt_does_not_overcount() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(GovernorRejectedWrapUpBackend {
+        step_calls: Mutex::new(0),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("wrap-governor.sqlite3"),
+        backend.clone(),
+        Some(dispatcher),
+    )
+    .expect("engine");
+    engine.set_max_agent_steps(4);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+
+    let outcome = engine
+        .submit_prompt(started.summary.id, "keep reading".into())
+        .await
+        .expect("paused outcome");
+    assert_eq!(outcome.stop, TurnStop::Paused);
+    assert_eq!(outcome.step_count, 4);
+    assert_eq!(*backend.step_calls.lock().expect("step calls"), 4);
+    assert_eq!(
+        outcome.attempts, 4,
+        "a wrap-up attempt rejected before admission must not be counted"
+    );
 }
 
 #[tokio::test]
@@ -1960,6 +2217,7 @@ async fn cancelled_turn_closes_its_claimed_tool_during_stalled_bind() {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })),
     });
     let engine = SessionEngine::open_with_dispatcher(
@@ -2044,6 +2302,7 @@ async fn cancelled_turn_closes_its_claimed_tool_exactly_once() {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })),
     });
     let engine = SessionEngine::open_with_dispatcher(
@@ -2185,12 +2444,14 @@ fn gate_engine(
                         arguments: serde_json::json!({"path": "src/lib.rs"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 fcode_core::ModelStep {
                     text: "final".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -2416,6 +2677,7 @@ fn usage_reply(text: &str, input_tokens: u64, output_tokens: u64) -> ModelReply 
             reasoning_tokens: None,
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -2445,6 +2707,7 @@ fn usage_step(
         } else {
             Vec::new()
         },
+        attempts: 1,
     }
 }
 
@@ -2728,6 +2991,7 @@ impl ModelBackend for StreamingBackend {
             text: "Hello".to_string(),
             reasoning: Some("think ".to_string()),
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -2752,6 +3016,7 @@ impl ModelBackend for StreamingBackend {
             reasoning: Some("think ".to_string()),
             usage: None,
             calls: Vec::new(),
+            attempts: 1,
         })
     }
 }
@@ -2925,6 +3190,7 @@ impl ModelBackend for AbortedStreamBackend {
             text: "never".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -3035,6 +3301,7 @@ impl ModelBackend for PartialStreamBackend {
             text: "never".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -3448,6 +3715,7 @@ fn final_step(text: &str) -> fcode_core::ModelStep {
         reasoning: None,
         usage: None,
         calls: Vec::new(),
+        attempts: 1,
     }
 }
 

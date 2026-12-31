@@ -31,6 +31,7 @@ impl ModelBackend for NoopBackend {
             text: "ok".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 }

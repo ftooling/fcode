@@ -3850,6 +3850,7 @@ message = "post reviewed"
                     text: "ok".to_string(),
                     reasoning: None,
                     usage: None,
+                    attempts: 1,
                 })
             }
         }

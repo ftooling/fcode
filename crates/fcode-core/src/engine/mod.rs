@@ -36,7 +36,8 @@ use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
 use crate::backend::{
-    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images,
+    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, RetryEvent, RetryNotice,
+    RetrySink, SharedBackend, validate_images,
 };
 use crate::error::CoreError;
 use crate::telemetry;
@@ -324,6 +325,8 @@ pub struct TurnOutcome {
     pub step_limit: Option<u32>,
     /// Number of model inference steps executed in this turn.
     pub step_count: u32,
+    /// Total provider attempts across every step, including retries.
+    pub attempts: u32,
     /// Aggregated token usage across every reported step.
     pub usage: Option<TokenUsage>,
     /// Verification state after the turn's checks ran.
@@ -1617,6 +1620,7 @@ impl SessionEngine {
                         latest.as_ref().map(|event| &event.kind),
                         Some(
                             SessionEventKind::UserMessage { .. }
+                                | SessionEventKind::ProviderRetry { .. }
                                 | SessionEventKind::ToolCallRequested { .. }
                                 | SessionEventKind::ToolCallCompleted { .. }
                         )
@@ -2337,6 +2341,7 @@ mod session_spend_tests {
                 },
                 tool_calls: 0,
                 duration_ms: 1,
+                attempts: 1,
             },
         )
     }
