@@ -1576,6 +1576,8 @@ mod tests {
                 ok: true,
                 output: "valgrind reports no heap growth".to_string(),
                 duration_ms: 12,
+                reason: None,
+                timeout_ms: None,
             },
         );
         store.append_event(&tool).expect("tool");

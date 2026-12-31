@@ -114,6 +114,8 @@ mod tests {
                 ok: true,
                 output: "no leaks found".to_string(),
                 duration_ms: 3,
+                reason: None,
+                timeout_ms: None,
             }),
             event(SessionEventKind::SessionEnded {
                 reason: fcode_protocol::EndReason::Completed,
