@@ -61,8 +61,14 @@ const version = process.argv[3];
 const currentTag = `v${version}`;
 const args = process.argv.slice(4);
 
-const VERSION_RE = /(?<![0-9A-Za-z])v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![0-9A-Za-z-]|\.[0-9A-Za-z])/g;
-const UNPREFIXED_FCODE_VERSION_RE = /(?<=\bfcode[ _-])(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![0-9A-Za-z-]|\.[0-9A-Za-z])/gi;
+const ARCHIVE_EXTENSIONS = String.raw`(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip)`;
+const VERSION_BOUNDARY = String.raw`(?![0-9A-Za-z-]|\.(?!${ARCHIVE_EXTENSIONS}(?![0-9A-Za-z]))[0-9A-Za-z])`;
+const VERSION_CORE = String.raw`\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?`;
+const VERSION_RE = new RegExp(String.raw`(?<![0-9A-Za-z])v(${VERSION_CORE})${VERSION_BOUNDARY}`, 'g');
+const UNPREFIXED_FCODE_VERSION_RE = new RegExp(
+  String.raw`(?<=\bfcode[ _-])(${VERSION_CORE})${VERSION_BOUNDARY}`,
+  'gi',
+);
 
 function fail(message) {
   console.error(`VERSION_PARITY_FAIL: ${message}`);
@@ -353,8 +359,8 @@ function scanClaims(file, text, options = {}) {
       if (isOlder(token.tag, currentTag)) {
         if (isHistoricalBenchmarkToken(token, line, previousLine, nextLine, benchmarkFlags)) continue;
         const isFirstPublicReleaseMention =
-          /first public release was $/.test(before) ||
-          /ilk genel sürümü \d{4}-\d{2}-\d{2}'de $/.test(before);
+          /first public release was (?:fcode[ _-])?$/i.test(before) ||
+          /ilk genel sürümü \d{4}-\d{2}-\d{2}'de (?:fcode[ _-])?$/i.test(before);
         if (isFirstPublicReleaseMention) continue;
         const isDatedHistoricalRelease =
           (/\band\s+$/i.test(before) &&
