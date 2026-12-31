@@ -14,7 +14,7 @@
   },
   "devDependencies": {
     "gray-matter": "4.0.3",
-    "playwright": "1.66.0",
+    "playwright": "1.66.1",
     "satori": "0.67.2",
     "sharp": "0.35.6",
     "subset-font": "2.10.0",
