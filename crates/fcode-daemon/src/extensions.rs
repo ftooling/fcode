@@ -577,6 +577,7 @@ pub(crate) fn load_skill_with_policy(
     }
     let workspace_boundary = dunce::canonicalize(workspace).ok();
     let mut file = None;
+    let mut denied_reason = None;
     for root in skill_roots(workspace) {
         let root_path = PathBuf::from(&root.path);
         let boundary = (root.scope == "workspace")
@@ -589,15 +590,18 @@ pub(crate) fn load_skill_with_policy(
             && let Ok(candidate) = resolve_skill_file(&root_canonical, name)
         {
             if let Err(error) = policy.authorize_skill_path(&candidate.path) {
-                return Err(SkillLoadError::PolicyDenied(format!(
-                    "skill `{name}` cannot be loaded: {error}"
-                )));
+                denied_reason
+                    .get_or_insert_with(|| format!("skill `{name}` cannot be loaded: {error}"));
+                continue;
             }
             file = Some(candidate);
             break;
         }
     }
     let Some(ResolvedSkillFile { file, .. }) = file else {
+        if let Some(reason) = denied_reason {
+            return Err(SkillLoadError::PolicyDenied(reason));
+        }
         return Err(SkillLoadError::Invalid(format!(
             "skill `{name}` SKILL.md is not safely readable"
         )));
@@ -3617,6 +3621,54 @@ executable = "echo"
                 .contains("[end skill catalog]"),
             "{injected}"
         );
+    }
+
+    #[test]
+    fn load_skill_skips_denied_duplicate_and_uses_allowed_candidate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("plugins.json");
+        let name = "demo-skip-denied-duplicate";
+        let denied = workspace.join(".fcode").join("skills").join(name);
+        let allowed = workspace.join(".agents").join("skills").join(name);
+        std::fs::create_dir_all(&denied).expect("mkdir denied");
+        std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+        std::fs::write(
+            denied.join("SKILL.md"),
+            "---\ndescription: Denied copy\n---\n# Denied\nsecret\n",
+        )
+        .expect("write denied");
+        std::fs::write(
+            allowed.join("SKILL.md"),
+            "---\ndescription: Allowed copy\n---\n# Allowed\nsafe body\n",
+        )
+        .expect("write allowed");
+        std::fs::create_dir_all(workspace.join(".fcode")).expect("policy dir");
+        std::fs::write(
+            workspace.join(".fcode").join("policy.toml"),
+            "[hard_deny]\npaths = [\".fcode/skills/demo-skip-denied-duplicate\"]\n",
+        )
+        .expect("write policy");
+
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        let demo = discovered
+            .iter()
+            .find(|skill| skill.name == name)
+            .expect("allowed duplicate should be discovered");
+        assert!(demo.enabled);
+        assert!(demo.path.contains(".agents"), "{}", demo.path);
+
+        let loaded = load_skill(&workspace, &plugins_json, name).expect("load allowed duplicate");
+        assert!(loaded.contains("safe body"), "{loaded}");
+        assert!(!loaded.contains("secret"), "{loaded}");
+
+        std::fs::write(
+            workspace.join(".fcode").join("policy.toml"),
+            "[hard_deny]\npaths = [\".fcode/skills/demo-skip-denied-duplicate\", \".agents/skills/demo-skip-denied-duplicate\"]\n",
+        )
+        .expect("deny both");
+        let error = load_skill(&workspace, &plugins_json, name).expect_err("all denied");
+        assert!(error.contains("protected path"), "{error}");
     }
 
     #[test]

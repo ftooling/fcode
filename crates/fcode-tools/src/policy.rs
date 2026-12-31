@@ -634,11 +634,8 @@ impl HardDenySet {
             .map(|canonical| HardCandidate::new(canonical, root));
         let workspace_skill_prefixes =
             hard_deny_skill_root_prefixes(&root.join(".fcode").join("skills"));
-        let global_skill_prefixes = home_dir()
-            .map(|home| {
-                hard_deny_skill_root_prefixes(&home.join(".config").join("fcode").join("skills"))
-            })
-            .unwrap_or_default();
+        let global_skill_prefixes =
+            hard_deny_skill_root_prefixes(&fcode_protocol::paths::config_dir().join("skills"));
         let mut budget = GlobBudget::new();
         for compiled in &self.compiled {
             let exempt_skill_root_pattern = exempt_builtin_skill_roots
@@ -649,11 +646,13 @@ impl HardDenySet {
                         candidate_canonical.as_ref(),
                         &workspace_skill_prefixes,
                     ),
-                    "~/.config/fcode" => candidate_under_any_prefix(
-                        &candidate_normalized,
-                        candidate_canonical.as_ref(),
-                        &global_skill_prefixes,
-                    ),
+                    "~/.config/fcode" | "~/.config/fcode-dev" | "~/.config/fcode-rc" => {
+                        candidate_under_any_prefix(
+                            &candidate_normalized,
+                            candidate_canonical.as_ref(),
+                            &global_skill_prefixes,
+                        )
+                    }
                     _ => false,
                 };
             if exempt_skill_root_pattern {
@@ -949,8 +948,9 @@ impl Policy {
     /// Authorize a skill file path against the hard-deny rules.
     ///
     /// Skill files under the standard workspace (`<root>/.fcode/skills`) and
-    /// global (`~/.config/fcode/skills`) skill roots are exempt from the
-    /// built-in config-directory hard-deny patterns that cover those roots.
+    /// the active profile's global (`config_dir()/skills`, by default
+    /// `~/.config/fcode/skills`) skill roots are exempt from the built-in
+    /// config-directory hard-deny patterns that cover those roots.
     /// Repository-configured hard-deny rules and every other built-in pattern
     /// still apply, so a workspace policy can deny a skill path explicitly.
     ///
@@ -2868,6 +2868,53 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
                 .authorize_path(&path, Access::Read)
                 .unwrap_or_else(|error| panic!("{relative} must remain readable: {error}"));
         }
+    }
+
+    #[test]
+    fn skill_paths_exempt_active_profile_global_skill_root_but_not_repo_hard_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_file = fcode_protocol::paths::config_dir()
+            .join("skills")
+            .join("demo")
+            .join("SKILL.md");
+
+        let policy = Policy::new(dir.path()).expect("policy");
+        policy
+            .authorize_skill_path(&skill_file)
+            .expect("active profile global skill root is exempt from built-in config deny");
+
+        // The same config dir must remain denied for non-skill reads.
+        let secret = fcode_protocol::paths::config_dir()
+            .join("skills")
+            .join("demo")
+            .join("notes.txt");
+        assert!(
+            matches!(
+                policy.authorize_path(&secret, Access::Read),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "non-skill files under the config dir must remain hard-denied"
+        );
+
+        // Repository-configured hard deny still applies.
+        write_policy_file(
+            dir.path(),
+            "[hard_deny]\npaths = [\".fcode/skills/demo\"]\n",
+        );
+        let workspace_skill = dir
+            .path()
+            .join(".fcode")
+            .join("skills")
+            .join("demo")
+            .join("SKILL.md");
+        let policy = Policy::new(dir.path()).expect("policy");
+        assert!(
+            matches!(
+                policy.authorize_skill_path(&workspace_skill),
+                Err(ToolsError::PolicyDenied(_))
+            ),
+            "explicit repo hard deny must still block skill loads"
+        );
     }
 
     #[test]

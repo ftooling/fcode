@@ -432,17 +432,19 @@ requests, so a restart cannot silently execute a privileged call.
   atomic rename, ignore hidden staging directories during discovery, and execute
   plugin commands with a 30s timeout, process-group kill, and 1 MiB output cap.
 - Skill discovery, the prompt catalog, and the `skill` tool only load real
-  directories and regular files confined to the canonical skills root, opened
-  with `O_NOFOLLOW` and rechecked by device and inode on the opened handle;
-  symlinked roots, skill dirs, or `SKILL.md` files are rejected. Loads are
-  capped at 32 KiB and require UTF-8 with closed front matter. Workspace policy
-  hard-deny rules apply to skill discovery, the catalog, and loads; the standard
-  workspace and global skill roots are exempt only from the built-in `.fcode`
-  and `~/.config/fcode` directory deny patterns, while repository-configured
-  hard-deny rules still block them. Skill prompt entries carry only sanitized,
-  length-capped metadata for enabled skills. Loaded content is fenced as
-  untrusted guidance and cannot alter policy, permissions, sandboxing, or tool
-  allowlists.
+  directories and regular files confined to the canonical skills root. On Unix,
+  `SKILL.md` is opened with `O_NOFOLLOW` and the opened handle is rechecked by
+  device and inode before reading; on non-Unix platforms the file is opened as
+  a regular path and verified as a regular file after open (no symlink-follow
+  or device/inode handle recheck). Symlinked roots, skill dirs, or `SKILL.md`
+  files are rejected. Loads are capped at 32 KiB and require UTF-8 with closed
+  front matter. Workspace policy hard-deny rules apply to skill discovery, the
+  catalog, and loads; the standard workspace and global skill roots are exempt
+  only from the built-in `.fcode` and `~/.config/fcode` directory deny
+  patterns, while repository-configured hard-deny rules still block them. Skill
+  prompt entries carry only sanitized, length-capped metadata for enabled
+  skills. Loaded content is fenced as untrusted guidance and cannot alter
+  policy, permissions, sandboxing, or tool allowlists.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked by `fcode-mcp/src/ssrf.rs`.
 - In loopback mode the daemon HTTP API parses `Host` exactly (`127.0.0.1`,
