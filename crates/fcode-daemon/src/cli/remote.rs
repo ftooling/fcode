@@ -152,7 +152,7 @@ fn cmd_pair_in(args: &[String], now_ms: u64, store_path: &Path) -> Result<String
     }
     let ttl_seconds = offer.expires_at_ms.saturating_sub(offer.created_at_ms) / 1_000;
     Ok(format!(
-        "Pairing link: {}\nPairing code: {}\nScope: {}\nLabel: {}\nExpires: {} (in {} s)\nHost confirmation: open the link on the remote device, enter the 8-digit code there, compare the 6-digit confirmation fingerprint, then confirm on the host before the device is registered. The link does not contain the code.",
+        "Pairing link: {}\nPairing code: {}\nScope: {}\nLabel: {}\nExpires: {} (in {} s)\nThis pairing offer is generated and stored locally. Live remote exchange and host confirmation are not yet wired to daemon HTTP routes in this phase. The link does not contain the code.",
         offer.link, offer.code, offer.scope, offer.label, offer.expires_at_ms, ttl_seconds
     ))
 }
@@ -295,7 +295,10 @@ mod tests {
         assert!(link_line.starts_with("Pairing link: fcode://127.0.0.1:8899?pairing="));
         assert!(!link_line.contains(code));
         assert!(output.contains("Expires: 305000"));
-        assert!(output.contains("Host confirmation:"));
+        assert!(output.contains("generated and stored locally"));
+        assert!(output.contains("not yet wired to daemon HTTP routes"));
+        assert!(output.contains("The link does not contain the code."));
+        assert!(!output.contains("Host confirmation:"));
     }
 
     #[test]

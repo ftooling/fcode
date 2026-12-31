@@ -4,7 +4,7 @@
 //! Remote access audit event types and a small JSON lines log helper.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -118,7 +118,7 @@ impl RemoteAuditLog {
         let _lock = acquire_audit_lock(&lock_path)?;
 
         let mut options = OpenOptions::new();
-        options.create(true).read(true).append(true);
+        options.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -127,13 +127,14 @@ impl RemoteAuditLog {
         let mut file = options.open(&self.path)?;
         let mut existing = Vec::new();
         file.read_to_end(&mut existing)?;
+        let analysis = analyze_existing(&existing);
+        if let Some(corrupt_start) = analysis.corrupt_start {
+            quarantine_corrupt_tail(&self.path, &existing[corrupt_start..])?;
+            file.set_len(analysis.clean_len as u64)?;
+        }
+        file.seek(SeekFrom::Start(analysis.clean_len as u64))?;
         let mut record = Vec::with_capacity(line.len() + 1);
-        if !existing.is_empty() && existing.last() != Some(&b'\n') {
-            let tail = existing
-                .rsplit(|byte| *byte == b'\n')
-                .next()
-                .unwrap_or_default();
-            serde_json::from_slice::<RemoteAuditEvent>(tail)?;
+        if analysis.needs_newline {
             record.push(b'\n');
         }
         record.extend_from_slice(&line);
@@ -157,6 +158,103 @@ impl RemoteAuditLog {
             events.push(serde_json::from_str(&line)?);
         }
         Ok(events)
+    }
+}
+
+struct ExistingAnalysis {
+    clean_len: usize,
+    needs_newline: bool,
+    corrupt_start: Option<usize>,
+}
+
+fn is_valid_audit_line(line: &[u8]) -> bool {
+    let trimmed = trim_ascii_whitespace(line);
+    trimmed.is_empty() || serde_json::from_slice::<RemoteAuditEvent>(trimmed).is_ok()
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+fn analyze_existing(existing: &[u8]) -> ExistingAnalysis {
+    let mut offset = 0usize;
+    while offset < existing.len() {
+        if let Some(relative_end) = existing[offset..].iter().position(|byte| *byte == b'\n') {
+            let line_end = offset + relative_end;
+            if is_valid_audit_line(&existing[offset..line_end]) {
+                offset = line_end + 1;
+                continue;
+            }
+            return ExistingAnalysis {
+                clean_len: offset,
+                needs_newline: false,
+                corrupt_start: Some(offset),
+            };
+        }
+        let tail = &existing[offset..];
+        if is_valid_audit_line(tail) {
+            return ExistingAnalysis {
+                clean_len: existing.len(),
+                needs_newline: true,
+                corrupt_start: None,
+            };
+        }
+        return ExistingAnalysis {
+            clean_len: offset,
+            needs_newline: false,
+            corrupt_start: Some(offset),
+        };
+    }
+    ExistingAnalysis {
+        clean_len: existing.len(),
+        needs_newline: false,
+        corrupt_start: None,
+    }
+}
+
+fn quarantine_corrupt_tail(path: &Path, bytes: &[u8]) -> Result<(), RemoteError> {
+    let mut index = 1u64;
+    loop {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(format!(".corrupt-{index}"));
+        let candidate = PathBuf::from(raw);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                let result = (|| -> Result<(), std::io::Error> {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error.into());
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                index = index.saturating_add(1);
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -295,5 +393,36 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read log");
         assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 2);
         assert_eq!(log.events().expect("events"), vec![first, second]);
+    }
+
+    #[test]
+    fn audit_log_quarantines_truncated_trailing_record_before_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-audit.jsonl");
+        let first = RemoteAuditEvent::Revoked {
+            device_id: "dev-1".to_string(),
+            at_ms: 10,
+        };
+        let truncated = b"{\"event\":\"authenticated\",\"device_id\":\"dev-1\",\"at_ms\":";
+        let mut seeded = serde_json::to_vec(&first).expect("serialize first event");
+        seeded.push(b'\n');
+        seeded.extend_from_slice(truncated);
+        std::fs::write(&path, &seeded).expect("seed log with truncated tail");
+
+        let log = RemoteAuditLog::new(&path);
+        let second = RemoteAuditEvent::Authenticated {
+            device_id: "dev-1".to_string(),
+            at_ms: 20,
+        };
+        log.append(&second)
+            .expect("append after truncated trailing record");
+        assert_eq!(log.events().expect("events"), vec![first, second]);
+        let bytes = std::fs::read(&path).expect("read repaired log");
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 2);
+
+        let mut corrupt_path = path.as_os_str().to_os_string();
+        corrupt_path.push(".corrupt-1");
+        let preserved = std::fs::read(PathBuf::from(corrupt_path)).expect("corrupt tail preserved");
+        assert_eq!(preserved, truncated);
     }
 }

@@ -4,12 +4,14 @@
 //! One-time SPAKE2 pairing challenges, links, and host confirmation.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use fs2::FileExt;
 use ring::hkdf::{self, HKDF_SHA256};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -35,6 +37,46 @@ const BACKOFF_MAX_MS: u64 = 30_000;
 const CONFIRM_DOMAIN: &[u8] = b"fcode-remote-confirm-v1";
 const PAIRING_HKDF_SALT: &[u8] = b"fcode-remote-pairing-v1";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PAIRING_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+enum PairingSaveFailure {
+    BeforeRename(RemoteError),
+    #[cfg(unix)]
+    AfterRename(RemoteError),
+}
+
+impl PairingSaveFailure {
+    fn replaced_file(&self) -> bool {
+        match self {
+            Self::BeforeRename(_) => false,
+            #[cfg(unix)]
+            Self::AfterRename(_) => true,
+        }
+    }
+
+    fn into_error(self) -> RemoteError {
+        match self {
+            Self::BeforeRename(error) => error,
+            #[cfg(unix)]
+            Self::AfterRename(error) => error,
+        }
+    }
+}
+
+struct PairingLock {
+    file: File,
+}
+
+impl Drop for PairingLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+struct PairingMutationGuard {
+    _process: std::sync::MutexGuard<'static, ()>,
+    _file: PairingLock,
+}
 
 /// Path of the persistent pending-pairing store under the shared config folder.
 #[must_use]
@@ -134,6 +176,9 @@ enum PairingStatus {
         host_message: Vec<u8>,
     },
     Verified,
+    VerifiedPending {
+        verification: HostVerification,
+    },
 }
 
 /// One pending pairing record owned by the host daemon.
@@ -388,6 +433,48 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(".lock");
+    PathBuf::from(raw)
+}
+
+fn acquire_pairing_lock(path: &Path) -> Result<PairingLock, RemoteError> {
+    let lock_path = lock_path_for(path);
+    std::fs::create_dir_all(parent_dir(&lock_path))?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    FileExt::lock_exclusive(&file)?;
+    Ok(PairingLock { file })
+}
+
+fn load_pairing_document(path: &Path) -> Result<PairingDocument, RemoteError> {
+    if !path.exists() {
+        return Ok(PairingDocument {
+            records: BTreeMap::new(),
+            max_attempts: DEFAULT_MAX_PAIRING_ATTEMPTS,
+        });
+    }
+    let text = std::fs::read_to_string(path)?;
+    if text.trim().is_empty() {
+        return Ok(PairingDocument {
+            records: BTreeMap::new(),
+            max_attempts: DEFAULT_MAX_PAIRING_ATTEMPTS,
+        });
+    }
+    let mut document: PairingDocument = serde_json::from_str(&text)?;
+    if document.max_attempts == 0 {
+        document.max_attempts = DEFAULT_MAX_PAIRING_ATTEMPTS;
+    }
+    Ok(document)
+}
+
 /// Pending one-time pairing records, optionally persisted to disk so a later
 /// daemon process can complete the exchange and host confirmation.
 pub struct PairingStore {
@@ -416,36 +503,71 @@ impl PairingStore {
     /// Open a store backed by `path`, loading any pending records.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, RemoteError> {
         let path = path.into();
-        let mut store = Self {
-            records: BTreeMap::new(),
-            max_attempts: DEFAULT_MAX_PAIRING_ATTEMPTS,
-            path: Some(path.clone()),
-        };
-        if path.exists() {
-            let text = std::fs::read_to_string(&path)?;
-            if !text.trim().is_empty() {
-                let document: PairingDocument = serde_json::from_str(&text)?;
-                store.max_attempts = if document.max_attempts == 0 {
-                    DEFAULT_MAX_PAIRING_ATTEMPTS
-                } else {
-                    document.max_attempts
-                };
-                store.records = document
-                    .records
-                    .into_iter()
-                    .map(|(pairing_id, record)| (pairing_id, record.into()))
-                    .collect();
-            }
-        }
-        Ok(store)
+        let document = load_pairing_document(&path)?;
+        let PairingDocument {
+            records,
+            max_attempts,
+        } = document;
+        Ok(Self {
+            records: records
+                .into_iter()
+                .map(|(pairing_id, record)| (pairing_id, record.into()))
+                .collect(),
+            max_attempts,
+            path: Some(path),
+        })
     }
 
-    fn persist(&self) -> Result<(), RemoteError> {
+    fn lock_and_reload(&mut self) -> Result<Option<PairingMutationGuard>, RemoteError> {
+        let Some(path) = self.path.clone() else {
+            return Ok(None);
+        };
+        let process_guard = PAIRING_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file_lock = acquire_pairing_lock(&path)?;
+        let guard = PairingMutationGuard {
+            _process: process_guard,
+            _file: file_lock,
+        };
+        self.reload_from_disk_preserving_transient()?;
+        Ok(Some(guard))
+    }
+
+    fn reload_from_disk_preserving_transient(&mut self) -> Result<(), RemoteError> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let document = load_pairing_document(&path)?;
+        let max_attempts = document.max_attempts;
+        let mut records: BTreeMap<String, PairingChallenge> = document
+            .records
+            .into_iter()
+            .map(|(pairing_id, record)| (pairing_id, record.into()))
+            .collect();
+        for (pairing_id, local) in std::mem::take(&mut self.records) {
+            if let Some(disk) = records.get_mut(&pairing_id) {
+                let preserve = matches!(
+                    &local.status,
+                    PairingStatus::HostStarted { .. } | PairingStatus::VerifiedPending { .. }
+                );
+                if preserve && !disk.locked_out && !matches!(disk.status, PairingStatus::Verified) {
+                    disk.status = local.status;
+                }
+            }
+        }
+        self.records = records;
+        self.max_attempts = max_attempts;
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<(), PairingSaveFailure> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let parent = parent_dir(path);
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| PairingSaveFailure::BeforeRename(error.into()))?;
         let document = PairingDocument {
             records: self
                 .records
@@ -454,14 +576,15 @@ impl PairingStore {
                 .collect(),
             max_attempts: self.max_attempts,
         };
-        let mut bytes = serde_json::to_vec_pretty(&document)?;
+        let mut bytes = serde_json::to_vec_pretty(&document)
+            .map_err(|error| PairingSaveFailure::BeforeRename(error.into()))?;
         bytes.push(b'\n');
         let temp_path = parent.join(format!(
             ".remote-pairings.tmp-{}-{}",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let result = (|| -> Result<(), RemoteError> {
+        let write_result = (|| -> Result<(), RemoteError> {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -476,14 +599,17 @@ impl PairingStore {
             std::fs::rename(&temp_path, path)?;
             Ok(())
         })();
-        if result.is_err() {
+        if let Err(error) = write_result {
             let _ = std::fs::remove_file(&temp_path);
+            return Err(PairingSaveFailure::BeforeRename(error));
         }
-        result?;
         #[cfg(unix)]
         {
-            let directory = std::fs::File::open(parent)?;
-            directory.sync_all()?;
+            let directory = File::open(parent)
+                .map_err(|error| PairingSaveFailure::AfterRename(error.into()))?;
+            directory
+                .sync_all()
+                .map_err(|error| PairingSaveFailure::AfterRename(error.into()))?;
         }
         Ok(())
     }
@@ -504,6 +630,7 @@ impl PairingStore {
         let label = crate::registry::normalize_label(label.unwrap_or(""))?;
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        let _guard = self.lock_and_reload()?;
 
         for _ in 0..4 {
             let pairing_id = random_pairing_id()?;
@@ -527,8 +654,10 @@ impl PairingStore {
             };
             self.records.insert(pairing_id.clone(), challenge);
             if let Err(error) = self.persist() {
-                self.records.remove(&pairing_id);
-                return Err(error);
+                if !error.replaced_file() {
+                    self.records.remove(&pairing_id);
+                }
+                return Err(error.into_error());
             }
             return Ok(PairingOffer {
                 pairing_id,
@@ -577,8 +706,15 @@ impl PairingStore {
             }
         };
         if expired {
-            self.records.remove(pairing_id);
-            self.persist()?;
+            let removed = self.records.remove(pairing_id);
+            if let Err(error) = self.persist() {
+                if !error.replaced_file()
+                    && let Some(record) = removed
+                {
+                    self.records.insert(pairing_id.to_string(), record);
+                }
+                return Err(error.into_error());
+            }
             return Err(RemoteError::PairingExpired);
         }
         Ok(())
@@ -586,6 +722,7 @@ impl PairingStore {
 
     /// Start the host side of the SPAKE2 exchange for a pending pairing.
     pub fn start_host(&mut self, pairing_id: &str, now_ms: u64) -> Result<Vec<u8>, RemoteError> {
+        let _guard = self.lock_and_reload()?;
         self.prepare(pairing_id, now_ms)?;
         let record = self
             .records
@@ -614,7 +751,38 @@ impl PairingStore {
         remote_confirm_tag: &[u8],
         now_ms: u64,
     ) -> Result<HostVerification, RemoteError> {
+        let _guard = self.lock_and_reload()?;
         self.prepare(pairing_id, now_ms)?;
+        let pending = {
+            let record = self
+                .records
+                .get_mut(pairing_id)
+                .ok_or(RemoteError::PairingNotFound)?;
+            match std::mem::replace(&mut record.status, PairingStatus::AwaitingRemote) {
+                PairingStatus::VerifiedPending { verification } => {
+                    record.status = PairingStatus::Verified;
+                    Some(verification)
+                }
+                other => {
+                    record.status = other;
+                    None
+                }
+            }
+        };
+        if let Some(verification) = pending {
+            return match self.persist() {
+                Ok(()) => Ok(verification),
+                Err(error) => {
+                    if !error.replaced_file()
+                        && let Some(record) = self.records.get_mut(pairing_id)
+                    {
+                        record.status = PairingStatus::VerifiedPending { verification };
+                    }
+                    Err(error.into_error())
+                }
+            };
+        }
+
         let record = self
             .records
             .get_mut(pairing_id)
@@ -634,7 +802,7 @@ impl PairingStore {
             Ok(key) => key,
             Err(error) => {
                 record.register_failure(now_ms);
-                self.persist()?;
+                self.persist().map_err(PairingSaveFailure::into_error)?;
                 return Err(RemoteError::Spake2(error.to_string()));
             }
         };
@@ -644,7 +812,7 @@ impl PairingStore {
         let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &pairing_key);
         if hmac::verify(&hmac_key, &transcript, remote_confirm_tag).is_err() {
             record.register_failure(now_ms);
-            self.persist()?;
+            self.persist().map_err(PairingSaveFailure::into_error)?;
             return Err(RemoteError::PairingConfirmationFailed);
         }
         record.status = PairingStatus::Verified;
@@ -655,8 +823,17 @@ impl PairingStore {
             scope: record.scope,
             label: record.label.clone(),
         };
-        self.persist()?;
-        Ok(verification)
+        match self.persist() {
+            Ok(()) => Ok(verification),
+            Err(error) => {
+                if !error.replaced_file()
+                    && let Some(record) = self.records.get_mut(pairing_id)
+                {
+                    record.status = PairingStatus::VerifiedPending { verification };
+                }
+                Err(error.into_error())
+            }
+        }
     }
 
     /// Host confirmation gate. The device public key is persisted only after
@@ -670,6 +847,7 @@ impl PairingStore {
         registry: &mut DeviceRegistry,
         now_ms: u64,
     ) -> Result<RemoteDeviceRecord, RemoteError> {
+        let _guard = self.lock_and_reload()?;
         self.prepare(pairing_id, now_ms)?;
         let record = self
             .records
@@ -679,8 +857,15 @@ impl PairingStore {
             return Err(RemoteError::PairingNotVerified);
         }
         if !host_confirmed {
-            self.records.remove(pairing_id);
-            self.persist()?;
+            let removed = self.records.remove(pairing_id);
+            if let Err(error) = self.persist() {
+                if !error.replaced_file()
+                    && let Some(record) = removed
+                {
+                    self.records.insert(pairing_id.to_string(), record);
+                }
+                return Err(error.into_error());
+            }
             return Err(RemoteError::PairingRejected);
         }
         let scope = record.scope;
@@ -692,11 +877,26 @@ impl PairingStore {
         };
         let device_id = enrollment.device_id;
         let public_key_hex = enrollment.public_key_hex;
-        let registered =
-            registry.register_device(&device_id, &label, &public_key_hex, scope, now_ms)?;
-        self.records.remove(pairing_id);
-        self.persist()?;
-        Ok(registered)
+        let consumed = self
+            .records
+            .remove(pairing_id)
+            .ok_or(RemoteError::PairingNotFound)?;
+        if let Err(error) = self.persist()
+            && !error.replaced_file()
+        {
+            self.records.insert(pairing_id.to_string(), consumed);
+            return Err(error.into_error());
+        }
+        match registry.register_device(&device_id, &label, &public_key_hex, scope, now_ms) {
+            Ok(registered) => Ok(registered),
+            Err(error) => {
+                self.records.insert(pairing_id.to_string(), consumed);
+                // Best effort restore: registration failed, so keep the verified
+                // pairing recoverable for a retry instead of dropping it.
+                let _ = self.persist();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1037,6 +1237,192 @@ mod tests {
         assert!(matches!(error, RemoteError::PairingNotVerified));
         assert!(registry.is_empty());
         assert!(store.contains(&offer.pairing_id));
+    }
+
+    #[cfg(unix)]
+    struct PermissionGuard {
+        path: PathBuf,
+        original_mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl PermissionGuard {
+        fn set(path: &Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let original_mode = std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+            Self {
+                path: path.to_path_buf(),
+                original_mode,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PermissionGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = std::fs::set_permissions(
+                &self.path,
+                std::fs::Permissions::from_mode(self.original_mode),
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_create_pairing_persists_every_offer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-pairings.json");
+        let writers = 8usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
+        let mut handles = Vec::new();
+        for index in 0..writers {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut store = PairingStore::open(&path).expect("open store");
+                barrier.wait();
+                store
+                    .create_pairing(
+                        "127.0.0.1:8899",
+                        RemoteScope::Read,
+                        Some("device"),
+                        DEFAULT_PAIRING_TTL,
+                        1_000 + index as u64,
+                    )
+                    .expect("create pairing")
+                    .pairing_id
+            }));
+        }
+        let mut ids = Vec::new();
+        for handle in handles {
+            ids.push(handle.join().expect("join creator"));
+        }
+        let reopened = PairingStore::open(&path).expect("reopen store");
+        assert_eq!(reopened.pending_count(), ids.len());
+        for id in ids {
+            assert!(reopened.contains(&id), "missing pairing {id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_host_retries_after_before_rename_persist_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-pairings.json");
+        let mut store = PairingStore::open(&path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Read,
+                None,
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (remote, remote_message) =
+            start_remote(&offer.pairing_id, &offer.code).expect("start remote");
+        let host_message = store
+            .start_host(&offer.pairing_id, 2_000)
+            .expect("start host");
+        let remote_done = remote.finish(&host_message).expect("remote finish");
+
+        let permissions = PermissionGuard::set(dir.path(), 0o500);
+        let error = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                2_000,
+            )
+            .expect_err("persist must fail");
+        assert!(
+            matches!(&error, RemoteError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(store.contains(&offer.pairing_id));
+        drop(permissions);
+
+        let retried = store
+            .finish_host(
+                &offer.pairing_id,
+                &remote_message,
+                &remote_done.confirm_tag,
+                2_000,
+            )
+            .expect("retry finish host");
+        assert_eq!(retried.sas, remote_done.sas);
+        assert_eq!(retried.pairing_key, remote_done.pairing_key);
+        assert_eq!(retried.scope, RemoteScope::Read);
+        let reopened = PairingStore::open(&path).expect("reopen store");
+        assert!(reopened.contains(&offer.pairing_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_pairing_is_one_time_after_persist_failure_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairing_path = dir.path().join("remote-pairings.json");
+        let registry_path = dir.path().join("remote-devices.json");
+        let mut store = PairingStore::open(&pairing_path).expect("open store");
+        let offer = store
+            .create_pairing(
+                "127.0.0.1:8899",
+                RemoteScope::Prompt,
+                Some("laptop"),
+                DEFAULT_PAIRING_TTL,
+                1_000,
+            )
+            .expect("offer");
+        let (_, _) = complete_successful_exchange(&mut store, &offer, 2_000);
+
+        let first_key = generate_device_keypair().expect("keypair").public_key_hex();
+        let first = DeviceEnrollment::new("device-1", "laptop", first_key);
+        let mut registry = DeviceRegistry::load(&registry_path).expect("registry");
+        let permissions = PermissionGuard::set(dir.path(), 0o500);
+        let error = store
+            .confirm_pairing(&offer.pairing_id, true, first.clone(), &mut registry, 3_000)
+            .expect_err("pairing persist must fail before enrollment");
+        assert!(
+            matches!(&error, RemoteError::Io(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(registry.is_empty());
+        assert!(store.contains(&offer.pairing_id));
+        drop(permissions);
+
+        let registered = store
+            .confirm_pairing(&offer.pairing_id, true, first, &mut registry, 3_000)
+            .expect("retry confirm");
+        assert_eq!(registered.device_id, "device-1");
+        assert_eq!(registered.scope, RemoteScope::Prompt);
+        assert_eq!(registry.len(), 1);
+
+        let mut reopened_store = PairingStore::open(&pairing_path).expect("reopen pairing store");
+        assert!(!reopened_store.contains(&offer.pairing_id));
+        let mut reopened_registry = DeviceRegistry::load(&registry_path).expect("reopen registry");
+        let second_key = generate_device_keypair()
+            .expect("second keypair")
+            .public_key_hex();
+        let second = DeviceEnrollment::new("device-2", "laptop", second_key);
+        let error = reopened_store
+            .confirm_pairing(
+                &offer.pairing_id,
+                true,
+                second,
+                &mut reopened_registry,
+                3_100,
+            )
+            .expect_err("reused pairing must fail");
+        assert!(matches!(error, RemoteError::PairingNotFound));
+        assert_eq!(reopened_registry.len(), 1);
     }
 
     #[test]

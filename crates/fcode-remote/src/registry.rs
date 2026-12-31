@@ -427,13 +427,22 @@ impl DeviceRegistry {
         Ok(required)
     }
 
+    fn load_latest_under_lock(&self) -> Result<Self, RemoteError> {
+        let _process_guard = REGISTRY_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_registry_lock(&self.path)?;
+        Self::load(&self.path)
+    }
+
     /// Authorize a required scope for an active device.
     pub fn authorize_scope(
         &self,
         device_id: &str,
         required: RemoteScope,
     ) -> Result<RemoteScope, RemoteError> {
-        let record = self
+        let latest = self.load_latest_under_lock()?;
+        let record = latest
             .devices
             .get(device_id)
             .ok_or_else(|| RemoteError::DeviceNotFound(device_id.to_string()))?;
@@ -683,6 +692,35 @@ mod tests {
                 "{device_id} must remain revoked"
             );
         }
+    }
+
+    #[test]
+    fn stale_registry_instances_see_revocation_on_authorization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-devices.json");
+        let keypair = generate_device_keypair().expect("keypair");
+        let mut first = DeviceRegistry::load(&path).expect("load first");
+        first
+            .register_device(
+                "dev-1",
+                "phone",
+                &keypair.public_key_hex(),
+                RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        let second = DeviceRegistry::load(&path).expect("load stale snapshot");
+
+        first.revoke_device("dev-1").expect("revoke through first");
+
+        assert!(matches!(
+            second.authorize_scope("dev-1", RemoteScope::Read),
+            Err(RemoteError::DeviceRevoked(_))
+        ));
+        assert!(matches!(
+            second.authorize_action("dev-1", "sessions.list"),
+            Err(RemoteError::DeviceRevoked(_))
+        ));
     }
 
     #[test]
