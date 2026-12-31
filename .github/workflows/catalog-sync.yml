@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+name: Catalog sync
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "stable"
+
+jobs:
+  sync:
+    name: Sync models.dev catalog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Download models.dev snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --proto '=https' --tlsv1.2 \
+            https://models.dev/api.json \
+            --output "${RUNNER_TEMP}/models-dev.json"
+          test -s "${RUNNER_TEMP}/models-dev.json"
+
+      - name: Sync catalog from models.dev
+        run: node scripts/sync-models-dev.mjs --input "${RUNNER_TEMP}/models-dev.json"
+
+      - name: Verify generated catalog
+        run: node scripts/sync-models-dev.mjs --check --input "${RUNNER_TEMP}/models-dev.json"
+
+      - name: Run catalog tests
+        run: cargo test -p fcode-provider full_catalog
+
+      - name: Create or update pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- crates/fcode-provider/src/catalog_data.json; then
+            echo "catalog_data.json is already up to date"
+            exit 0
+          fi
+          branch="chore/catalog-sync-${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          git config user.name "Furkan Köykıran"
+          git config user.email "furkankoykiran@gmail.com"
+          git checkout -b "$branch"
+          git add crates/fcode-provider/src/catalog_data.json
+          git commit -m "chore(catalog): sync models.dev provider catalog"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/${branch}"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "chore(catalog): sync models.dev provider catalog" \
+            --body "Weekly models.dev catalog refresh. node scripts/sync-models-dev.mjs --check and cargo test -p fcode-provider full_catalog pass on this branch."
+          gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName == "chore/catalog-sync" or (.headRefName | startswith("chore/catalog-sync-"))) | "\(.number) \(.headRefName)"' |
+            while read -r pr head; do
+              if [ "$head" = "$branch" ]; then
+                continue
+              fi
+              gh pr close "$pr" --comment "Superseded by a fresh catalog sync run."
+            done

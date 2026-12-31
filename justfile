@@ -41,6 +41,7 @@ desktop-e2e:
 docs-check:
     scripts/check-bench-claims.sh
     node --test scripts/generate-release-notes.test.mjs
+    node --test scripts/sync-models-dev.test.mjs
 
 brand-check:
     scripts/check-brand-assets.sh

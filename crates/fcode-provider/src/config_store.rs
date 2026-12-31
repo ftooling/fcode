@@ -402,7 +402,7 @@ fn io_error(context: &str, err: &std::io::Error) -> ProviderError {
 
 /// Write `contents` to `path` atomically via a same-directory temporary file.
 /// On Unix the file is created and finalized with mode `0600`.
-fn write_atomic(path: &Path, contents: &str) -> Result<(), ProviderError> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), ProviderError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -446,8 +446,10 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), ProviderError> {
     })();
 
     if result.is_ok() {
-        fs::rename(&tmp, path)
-            .map_err(|e| io_error(&format!("rename to {}", path.display()), &e))?;
+        if let Err(error) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_error(&format!("rename to {}", path.display()), &error));
+        }
         Ok(())
     } else {
         let _ = fs::remove_file(&tmp);

@@ -46,7 +46,7 @@ USAGE:
                                  Start the ACP server or provider setup
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload, sync
     fcode sessions               List sessions
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
@@ -258,6 +258,9 @@ COMMANDS:
                                      (--wire default: openai_chat; key alias: --key)
     delete <PROVIDER_ID>             Remove a provider (aliases: remove, disconnect)
     reload                           Ask the daemon to reload provider state
+    sync [--url <URL>] [--reset] [--json]
+                                     Fetch and cache the models.dev catalog
+                                     (--reset removes the runtime cache)
 
 OPTIONS:
     -h, --help                       Show this help
