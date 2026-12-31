@@ -316,6 +316,8 @@ pub(super) fn dispatch_slash(
             let cwd = state.workspace.clone();
             let packs = state.vertical_packs.clone();
             let active_vertical = state.active_vertical_id.clone();
+            let display_vertical = active_vertical.clone();
+            let scope = SelectionScope::new(state.session.clone(), state.selection_generation);
             runtime.spawn(async move {
                 let rows = match active_vertical {
                     Some(vertical_id) => {
@@ -323,9 +325,11 @@ pub(super) fn dispatch_slash(
                             .iter()
                             .find(|pack| pack["id"].as_str() == Some(vertical_id.as_str()))
                         else {
-                            let _ = tx.send(UiEvent::Panels(vec![format!(
-                                "vertical `{vertical_id}` is not loaded"
-                            )]));
+                            let _ = tx.send(UiEvent::Panels {
+                                rows: vec![format!("vertical `{vertical_id}` is not loaded")],
+                                scope,
+                                vertical: Some(vertical_id),
+                            });
                             return;
                         };
                         let mut rows = Vec::new();
@@ -345,6 +349,7 @@ pub(super) fn dispatch_slash(
                                 Ok(value) => {
                                     rows.push(format!("◆ {title} [{kind}]"));
                                     rows.extend(format_panel_rows(
+                                        panel_id,
                                         kind,
                                         &value["data"],
                                     ));
@@ -357,6 +362,33 @@ pub(super) fn dispatch_slash(
                         }
                         if rows.is_empty() {
                             rows.push("active vertical declares no panels".to_string());
+                        }
+                        match client.pack_settings(&vertical_id).await {
+                            Ok(value) => {
+                                let settings_rows = match fcode_tui::app::extensions::parse_pack_settings_payload(&value) {
+                                    Ok(settings) => {
+                                        let formatted = fcode_tui::app::extensions::format_pack_settings_rows(&settings);
+                                        if formatted.is_empty() {
+                                            vec!["  no pack settings declared".to_string()]
+                                        } else {
+                                            formatted
+                                        }
+                                    }
+                                    Err(error) => {
+                                        vec![format!("  invalid settings payload: {error}")]
+                                    }
+                                };
+                                let _ = tx.send(UiEvent::PackSettings {
+                                    scope: scope.clone(),
+                                    vertical: vertical_id.clone(),
+                                    value,
+                                });
+                                rows.push("◆ Settings".to_string());
+                                rows.extend(settings_rows);
+                            }
+                            Err(error) => {
+                                rows.push(format!("◆ Settings · error: {error}"));
+                            }
                         }
                         rows
                     }
@@ -390,7 +422,11 @@ pub(super) fn dispatch_slash(
                         rows
                     }
                 };
-                let _ = tx.send(UiEvent::Panels(rows));
+                let _ = tx.send(UiEvent::Panels {
+                    rows,
+                    scope,
+                    vertical: display_vertical,
+                });
             });
         }
         "/vertical" => {
@@ -433,6 +469,8 @@ pub(super) fn dispatch_slash(
                         };
                         let client = client.clone();
                         let tx = tx.clone();
+                        let scope =
+                            SelectionScope::new(state.session.clone(), state.selection_generation);
                         runtime.spawn(async move {
                             match client.set_session_vertical(&session, body).await {
                                 Ok(value) => {
@@ -440,7 +478,7 @@ pub(super) fn dispatch_slash(
                                         .as_str()
                                         .unwrap_or("cleared")
                                         .to_string();
-                                    let _ = tx.send(UiEvent::SessionVertical(value));
+                                    let _ = tx.send(UiEvent::SessionVertical { scope, value });
                                     let _ = tx.send(UiEvent::ActionDone {
                                         message: format!("vertical · {label}"),
                                         session: None,
@@ -456,6 +494,206 @@ pub(super) fn dispatch_slash(
                     }
                     Ok(None) => state.set_status("no active session for vertical activation"),
                     Err(error) => state.set_status(format!("vertical failed: {error}")),
+                }
+            }
+        }
+        "/setting" => {
+            match state.active_vertical_id.clone() {
+                None => state.set_status("no active vertical · activate a pack with /vertical <id>"),
+                Some(vertical_id) if rest.is_empty() => {
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    let scope =
+                        SelectionScope::new(state.session.clone(), state.selection_generation);
+                    runtime.spawn(async move {
+                        match client.pack_settings(&vertical_id).await {
+                            Ok(value) => {
+                                let mut rows = vec!["◆ Settings".to_string()];
+                                match fcode_tui::app::extensions::parse_pack_settings_payload(&value)
+                                {
+                                    Ok(settings) => {
+                                        let formatted = fcode_tui::app::extensions::format_pack_settings_rows(&settings);
+                                        if formatted.is_empty() {
+                                            rows.push("  no pack settings declared".to_string());
+                                        } else {
+                                            rows.extend(formatted);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        rows.push(format!("  invalid settings payload: {error}"));
+                                    }
+                                }
+                                let _ = tx.send(UiEvent::PackSettings {
+                                    scope: scope.clone(),
+                                    vertical: vertical_id.clone(),
+                                    value,
+                                });
+                                let _ = tx.send(UiEvent::Panels {
+                                    rows,
+                                    scope,
+                                    vertical: Some(vertical_id),
+                                });
+                            }
+                            Err(error) => {
+                                let _ = tx.send(UiEvent::Error(format!(
+                                    "settings failed: {error}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                Some(vertical_id) => {
+                    match fcode_tui::app::extensions::parse_setting_arguments(rest) {
+                        Ok(values) => {
+                            let client = client.clone();
+                            let tx = tx.clone();
+                            let scope = SelectionScope::new(
+                                state.session.clone(),
+                                state.selection_generation,
+                            );
+                            runtime.spawn(async move {
+                                match client.patch_pack_settings(&vertical_id, values).await {
+                                    Ok(value) => {
+                                        let _ = tx.send(UiEvent::PackSettings {
+                                            scope,
+                                            vertical: vertical_id.clone(),
+                                            value,
+                                        });
+                                        let _ = tx.send(UiEvent::ActionDone {
+                                            message: format!("settings saved · {vertical_id}"),
+                                            session: None,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = tx.send(UiEvent::Error(format!(
+                                            "settings failed: {error}"
+                                        )));
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => state.set_status(error),
+                    }
+                }
+            }
+        }
+        "/action" => {
+            match state.active_vertical_id.clone() {
+                None => state.set_status("no active vertical · activate a pack with /vertical <id>"),
+                Some(vertical_id) => {
+                    match fcode_tui::app::extensions::parse_guided_action_request(rest) {
+                        Err(error) => state.set_status(error),
+                        Ok(request) => {
+                            if let Some(slash_command) =
+                                find_panel_action_mode_command(state, &vertical_id, &request)
+                            {
+                                match ensure_live_session(
+                                    state,
+                                    runtime,
+                                    client,
+                                    active_session,
+                                ) {
+                                    Ok(Some(session)) => {
+                                        let client = client.clone();
+                                        let tx = tx.clone();
+                                        let scope = SelectionScope::new(
+                                            state.session.clone(),
+                                            state.selection_generation,
+                                        );
+                                        let body = json!({"slash_command": slash_command});
+                                        runtime.spawn(async move {
+                                            match client.set_session_vertical(&session, body).await
+                                            {
+                                                Ok(value) => {
+                                                    let label = value["mode"]["label"]
+                                                        .as_str()
+                                                        .or_else(|| {
+                                                            value["vertical"]["display_name"]
+                                                                .as_str()
+                                                        })
+                                                        .unwrap_or("mode active")
+                                                        .to_string();
+                                                    let _ = tx.send(UiEvent::SessionVertical {
+                                                        scope,
+                                                        value,
+                                                    });
+                                                    let _ = tx.send(UiEvent::ActionDone {
+                                                        message: format!(
+                                                            "vertical mode · {label}"
+                                                        ),
+                                                        session: None,
+                                                    });
+                                                }
+                                                Err(error) => {
+                                                    let _ = tx.send(UiEvent::Error(format!(
+                                                        "mode failed: {error}"
+                                                    )));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Ok(None) => {
+                                        state.set_status("no active session for vertical mode")
+                                    }
+                                    Err(error) => state.set_status(format!("mode failed: {error}")),
+                                }
+                                return Ok(None);
+                            }
+                            let plugin = state
+                                .vertical_packs
+                                .iter()
+                                .find(|pack| pack["id"].as_str() == Some(vertical_id.as_str()))
+                                .and_then(|pack| pack["plugin"].as_str())
+                                .map(str::to_string);
+                            let Some(plugin) = plugin else {
+                                state.set_status(format!(
+                                    "vertical `{vertical_id}` is not loaded"
+                                ));
+                                return Ok(None);
+                            };
+                            let action_id = request.action_id;
+                            let panel_hint = request.panel.clone();
+                            let mut body = json!({
+                                "action": action_id,
+                                "fields": request.fields,
+                                "vertical": vertical_id,
+                                "cwd": state.workspace.clone(),
+                            });
+                            if let Some(panel) = request.panel {
+                                body["panel"] = json!(panel);
+                            }
+                            let client = client.clone();
+                            let tx = tx.clone();
+                            runtime.spawn(async move {
+                                match client.execute_guided_action(&plugin, body).await {
+                                    Ok(value) => {
+                                        let output = value["output"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .replace('\n', " ");
+                                        let preview: String = output.trim().chars().take(80).collect();
+                                        let shown = panel_hint
+                                            .map(|panel| format!("{panel}/{action_id}"))
+                                            .unwrap_or_else(|| action_id.clone());
+                                        let message = if preview.is_empty() {
+                                            format!("action `{shown}` ok")
+                                        } else {
+                                            format!("action `{shown}` ok · {preview}")
+                                        };
+                                        let _ = tx.send(UiEvent::ActionDone {
+                                            message,
+                                            session: None,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = tx.send(UiEvent::Error(format!(
+                                            "action failed: {error}"
+                                        )));
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1230,6 +1468,8 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
                     Ok(Some(session)) => {
                         let client = client.clone();
                         let tx = tx.clone();
+                        let scope =
+                            SelectionScope::new(state.session.clone(), state.selection_generation);
                         let body = json!({"vertical": vertical_id, "mode": mode_id});
                         runtime.spawn(async move {
                             match client.set_session_vertical(&session, body).await {
@@ -1239,7 +1479,7 @@ materializes it on first `GET /api/v1/config/raw?kind=mcp`)"
                                         .or_else(|| value["vertical"]["display_name"].as_str())
                                         .unwrap_or("mode active")
                                         .to_string();
-                                    let _ = tx.send(UiEvent::SessionVertical(value));
+                                    let _ = tx.send(UiEvent::SessionVertical { scope, value });
                                     let _ = tx.send(UiEvent::ActionDone {
                                         message: format!("vertical mode · {label}"),
                                         session: None,
@@ -2148,6 +2388,48 @@ fn open_folder_in_os(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn find_panel_action_mode_command(
+    state: &AppState,
+    vertical_id: &str,
+    request: &fcode_tui::app::extensions::GuidedActionRequest,
+) -> Option<String> {
+    let pack = state
+        .vertical_packs
+        .iter()
+        .find(|pack| pack["id"].as_str() == Some(vertical_id))?;
+    let panels = pack["panels"].as_array()?;
+    let mut action = None;
+    for panel in panels {
+        if request
+            .panel
+            .as_deref()
+            .is_some_and(|wanted| panel["id"].as_str() != Some(wanted))
+        {
+            continue;
+        }
+        for candidate in panel["actions"].as_array().into_iter().flatten() {
+            let id = candidate["id"].as_str().unwrap_or("");
+            if id.eq_ignore_ascii_case(&request.action_id) {
+                if action.is_some() {
+                    return None;
+                }
+                action = Some(candidate);
+            }
+        }
+    }
+    let command = action?["command"].as_str()?.trim().trim_start_matches('/');
+    let modes = pack["modes"].as_array()?;
+    modes.iter().find_map(|mode| {
+        let slash = mode["slash_command"].as_str()?;
+        let normalized = slash.trim().trim_start_matches('/');
+        if !normalized.is_empty() && normalized.eq_ignore_ascii_case(command) {
+            Some(slash.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 fn find_vertical_mode_command(state: &AppState, command: &str) -> Option<(String, String)> {
     for pack in &state.vertical_packs {
         let Some(vertical_id) = pack["id"].as_str() else {
@@ -2166,7 +2448,7 @@ fn find_vertical_mode_command(state: &AppState, command: &str) -> Option<(String
     None
 }
 
-fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
+fn format_panel_rows(panel_id: &str, kind: &str, data: &Value) -> Vec<String> {
     let mut rows = Vec::new();
     match kind {
         "status_ledger" => {
@@ -2234,8 +2516,25 @@ fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
         }
         "action_bar" => {
             for action in data["actions"].as_array().into_iter().flatten() {
+                let id = action["id"].as_str().unwrap_or("");
+                let action_ref = if panel_id.is_empty() {
+                    id.to_string()
+                } else {
+                    format!("{panel_id}/{id}")
+                };
+                let fields = match fcode_tui::app::extensions::parse_guided_action_fields(
+                    action.get("fields"),
+                ) {
+                    Ok(fields) => fcode_tui::app::extensions::format_guided_fields_summary(&fields),
+                    Err(error) => format!("invalid fields: {error}"),
+                };
+                let hint = if fields.is_empty() {
+                    format!("run from Desktop or plugin command · /action {action_ref}")
+                } else {
+                    format!("fields: {fields} · /action {action_ref} key=value")
+                };
                 rows.push(format!(
-                    "  {} -> {} {} (run from Desktop or plugin command)",
+                    "  {} -> {} {} · {}",
                     action["label"].as_str().unwrap_or(""),
                     action["command"].as_str().unwrap_or(""),
                     action["args"]
@@ -2244,7 +2543,8 @@ fn format_panel_rows(kind: &str, data: &Value) -> Vec<String> {
                         .flatten()
                         .filter_map(|value| value.as_str())
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(" "),
+                    hint
                 ));
             }
         }
@@ -2524,6 +2824,7 @@ pub(super) mod tests {
         );
         assert_eq!(find_vertical_mode_command(&state, "/missing"), None);
         let rows = format_panel_rows(
+            "status",
             "status_ledger",
             &json!({
                 "schema_version": 1,
@@ -2536,10 +2837,280 @@ pub(super) mod tests {
         assert!(rendered.contains("Pipeline: 3/3"));
         assert!(rendered.contains("<b>ready</b>"));
         let table = format_panel_rows(
+            "status",
             "table",
             &json!({"columns": ["A", "B"], "rows": [["1", "2"]]}),
         );
         assert_eq!(table.join("\n"), "  | A | B |\n  | 1 | 2 |");
+        let actions = format_panel_rows(
+            "status",
+            "action_bar",
+            &json!({
+                "schema_version": 1,
+                "kind": "action_bar",
+                "actions": [{
+                    "id": "run",
+                    "label": "Run",
+                    "command": "run",
+                    "args": [],
+                    "fields": [
+                        {"key": "target", "label": "Target", "kind": "string", "required": true}
+                    ]
+                }]
+            }),
+        );
+        let rendered_actions = actions.join("\n");
+        assert!(
+            rendered_actions.contains("fields: target:string*"),
+            "{rendered_actions}"
+        );
+        assert!(
+            rendered_actions.contains("/action status/run"),
+            "{rendered_actions}"
+        );
+    }
+
+    #[test]
+    fn action_selector_sends_panel_and_keeps_short_form() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut content_length = 0usize;
+                let mut request_line = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if request_line.is_empty() {
+                        request_line = line.trim().to_string();
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader
+                    .read_exact(&mut body)
+                    .expect("read full request body");
+                log.lock()
+                    .expect("body log")
+                    .push((request_line, String::from_utf8_lossy(&body).to_string()));
+                let response = json!({"ok": true, "output": "ran"}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+            }
+        });
+        let client = DaemonClient::new(format!("http://{address}")).expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let active = Arc::new(Mutex::new(Some("session-1".to_string())));
+        let mut state = AppState {
+            session: Some("session-1".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            vertical_packs: vec![json!({
+                "id": "pack-a",
+                "plugin": "demo",
+                "panels": [
+                    {"id": "status", "title": "Status", "kind": "status_ledger"},
+                    {"id": "ops", "title": "Ops", "kind": "action_bar"}
+                ]
+            })],
+            ..AppState::default()
+        };
+        dispatch_slash(
+            "/action ops/run target=abc",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("panel slash action");
+        dispatch_slash(
+            "/action run target=abc panel=left",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("panel field action");
+        dispatch_slash(
+            "/action run target=abc",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("short action");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if bodies.lock().expect("body log").len() >= 3 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "action requests stalled: {:?}",
+                *bodies.lock().expect("body log")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recorded = bodies.lock().expect("body log").clone();
+        let parsed: Vec<Value> = recorded
+            .iter()
+            .map(|(_, body)| serde_json::from_str(body).expect("json body"))
+            .collect();
+        let by_panel = |panel: &str| {
+            parsed
+                .iter()
+                .find(|body| body["panel"] == json!(panel))
+                .unwrap_or_else(|| panic!("missing panel {panel}: {parsed:?}"))
+        };
+        assert_eq!(by_panel("ops")["action"], json!("run"));
+        assert_eq!(by_panel("ops")["fields"]["target"], json!("abc"));
+        assert!(by_panel("ops")["fields"].get("panel").is_none());
+        let panel_field = parsed
+            .iter()
+            .find(|body| body["fields"]["panel"] == json!("left"))
+            .expect("panel= stays a declared field");
+        assert!(panel_field.get("panel").is_none());
+        assert_eq!(panel_field["action"], json!("run"));
+        assert_eq!(panel_field["fields"]["target"], json!("abc"));
+        let short = parsed
+            .iter()
+            .find(|body| {
+                body.get("panel").is_none()
+                    && body["fields"].get("panel").is_none()
+                    && body["action"] == json!("run")
+                    && body["fields"]["target"] == json!("abc")
+            })
+            .expect("short form omits panel instead of hardcoding one");
+        assert_eq!(short["action"], json!("run"));
+        for (line, _) in &recorded {
+            assert!(
+                line.starts_with("POST /api/v1/plugins/demo/execute "),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_backed_panel_action_activates_session_vertical() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut content_length = 0usize;
+                let mut request_line = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if request_line.is_empty() {
+                        request_line = line.trim().to_string();
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader
+                    .read_exact(&mut body)
+                    .expect("read full request body");
+                log.lock()
+                    .expect("body log")
+                    .push((request_line, String::from_utf8_lossy(&body).to_string()));
+                let response = json!({
+                    "ok": true,
+                    "vertical": {"id": "pack-a", "display_name": "Pack A"},
+                    "mode": {"id": "prove", "label": "Prove"},
+                    "permission_mode": "plan"
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+            }
+        });
+        let client = DaemonClient::new(format!("http://{address}")).expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let active = Arc::new(Mutex::new(Some("session-1".to_string())));
+        let mut state = AppState {
+            session: Some("session-1".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            vertical_packs: vec![json!({
+                "id": "pack-a",
+                "plugin": "demo",
+                "modes": [{"id": "prove", "slash_command": "/prove", "label": "Prove"}],
+                "panels": [{
+                    "id": "actions",
+                    "title": "Actions",
+                    "kind": "action_bar",
+                    "actions": [{"id": "prove", "label": "Prove", "command": "/prove"}]
+                }]
+            })],
+            ..AppState::default()
+        };
+        dispatch_slash(
+            "/action actions/prove",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("mode action");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if !bodies.lock().expect("body log").is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mode activation stalled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recorded = bodies.lock().expect("body log").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].0,
+            "POST /api/v1/sessions/session-1/vertical HTTP/1.1"
+        );
+        let body: Value = serde_json::from_str(&recorded[0].1).expect("json body");
+        assert_eq!(body, json!({"slash_command": "/prove"}));
     }
 
     #[test]
@@ -2725,6 +3296,65 @@ pub(super) mod tests {
         assert_eq!(state.status, format!("attached · {OTHER_SESSION}"));
         assert_eq!(
             requests,
+            [format!("GET /api/v1/sessions/{OTHER_SESSION} HTTP/1.1")]
+        );
+    }
+
+    #[test]
+    fn attach_clears_previous_vertical_before_setting_or_action() {
+        let (runtime, _, tx, active) = fixture();
+        let (client, requests) = attach_daemon();
+        *active.lock().expect("active session") = Some(CURRENT_SESSION.to_string());
+        let mut state = AppState {
+            session: Some(CURRENT_SESSION.to_string()),
+            active_vertical: Some("Pack A".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            active_vertical_accent: Some("#E5484D".to_string()),
+            active_mode: Some("focus".to_string()),
+            ..AppState::default()
+        };
+        dispatch_slash(
+            &format!("/attach {OTHER_SESSION}"),
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("attach");
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_vertical, None);
+        assert_eq!(state.active_mode, None);
+        dispatch_slash(
+            "/setting endpoint=https://new.test",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("setting");
+        assert!(
+            state.status.contains("no active vertical"),
+            "{}",
+            state.status
+        );
+        dispatch_slash(
+            "/action run target=abc",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("action");
+        assert!(
+            state.status.contains("no active vertical"),
+            "{}",
+            state.status
+        );
+        assert_eq!(
+            *requests.lock().expect("request log"),
             [format!("GET /api/v1/sessions/{OTHER_SESSION} HTTP/1.1")]
         );
     }
