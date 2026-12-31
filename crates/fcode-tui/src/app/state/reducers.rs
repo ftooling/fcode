@@ -25,13 +25,26 @@ impl AppState {
             self.session_status = status.to_string();
             if status == "active" {
                 self.pending = true;
-            } else if status == "idle"
-                && (!self.local_pending || self.animation.elapsed().as_secs() > 5)
-            {
-                // If a terminal PromptDone frame was dropped under
-                // backpressure, the daemon's idle projection eventually wins.
-                self.pending = false;
-                self.local_pending = false;
+                if let Some(text) = self.deferred_retry_status.take() {
+                    self.status = text.clone();
+                    self.live_retry_status = Some(text);
+                }
+            } else {
+                // A summary that says idle while this client's own turn just
+                // started can be older than the local turn; retain both
+                // pending flags and the live retry footer until it settles.
+                let stale_idle = status == "idle"
+                    && self.local_pending
+                    && self.animation.elapsed().as_secs() <= 5;
+                if !stale_idle {
+                    self.clear_live_retry_status();
+                    if status == "idle" {
+                        // If a terminal PromptDone frame was dropped under
+                        // backpressure, the daemon's idle projection eventually wins.
+                        self.pending = false;
+                        self.local_pending = false;
+                    }
+                }
             }
         }
     }
@@ -123,6 +136,8 @@ impl AppState {
         // Error suppression is scoped to one transcript: a pending note from
         // the previous session must never silence a matching error elsewhere.
         self.last_prompt_error = None;
+        self.live_retry_status = None;
+        self.deferred_retry_status = None;
     }
 
     /// Append one live assistant delta to the provisional assistant message.
@@ -145,6 +160,7 @@ impl AppState {
         {
             return;
         }
+        self.clear_live_retry_status();
         let last_is_assistant = self
             .messages
             .last()
@@ -211,6 +227,7 @@ impl AppState {
                     }
                 }
                 Some("user_message") => {
+                    self.clear_live_retry_status();
                     // A new user message closes the provisional stream of the
                     // previous turn. A stream that belongs to this same turn
                     // (deltas raced ahead of the durable event) must keep
@@ -256,6 +273,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("assistant_message") => {
+                    self.clear_live_retry_status();
                     let usage = data.get("usage").filter(|value| !value.is_null());
                     let usage = usage.map(|usage| {
                         format!(
@@ -342,6 +360,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("tool_call_requested") => {
+                    self.clear_live_retry_status();
                     let call_id = data["call_id"].as_str().unwrap_or("").to_string();
                     let tool = data["tool"].as_str().unwrap_or("tool").to_string();
                     let target = tool_target(&data["arguments"]);
@@ -366,6 +385,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("tool_call_completed") => {
+                    self.clear_live_retry_status();
                     let call_id = data["call_id"].as_str().unwrap_or("");
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let output = data["output"].as_str().unwrap_or("").to_string();
@@ -386,6 +406,9 @@ impl AppState {
                         }
                     }
                     self.follow = true;
+                }
+                Some("step_completed") => {
+                    self.clear_live_retry_status();
                 }
                 Some("model_changed") => {
                     if let Some(to) = data["to"].as_str() {
@@ -418,6 +441,7 @@ impl AppState {
                     });
                 }
                 Some("turn_cancelled") => {
+                    self.clear_live_retry_status();
                     if let Some(turn_id) = data["turn_id"].as_str() {
                         self.finalize_turn(turn_id);
                     }
@@ -441,7 +465,35 @@ impl AppState {
                     });
                     self.follow = true;
                 }
+                Some("provider_retry") => {
+                    let attempt = data["attempt"].as_u64().unwrap_or(1);
+                    let max_attempts = data["max_attempts"].as_u64().unwrap_or(attempt);
+                    let delay_ms = data["delay_ms"].as_u64().unwrap_or(0);
+                    let reason = data["reason"].as_str().unwrap_or("provider error");
+                    let turn_id = data["turn_id"].as_str();
+                    let text = format!(
+                        "retrying in {:.1}s (attempt {attempt}/{max_attempts}): {reason}",
+                        delay_ms as f64 / 1000.0
+                    );
+                    // The retry note is historical transcript data, but the
+                    // footer wait status belongs only to the turn still in
+                    // flight; replaying an old notice must not resurrect it.
+                    if self.retry_event_is_live(turn_id) {
+                        self.deferred_retry_status = None;
+                        self.status = text.clone();
+                        self.live_retry_status = Some(text.clone());
+                    } else if !self.streaming_provisional {
+                        // The selected session's summary may still be on its
+                        // way; keep the newest replayed notice so an active
+                        // summary can promote it, while an idle summary drops it.
+                        // A retry from another turn must not be deferred while a
+                        // live stream is already open.
+                        self.deferred_retry_status = Some(text.clone());
+                    }
+                    self.push_retry_note(text);
+                }
                 Some("turn_paused") => {
+                    self.clear_live_retry_status();
                     if let Some(turn_id) = data["turn_id"].as_str() {
                         self.finalize_turn(turn_id);
                     }
@@ -472,6 +524,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("error") => {
+                    self.clear_live_retry_status();
                     // An error has no turn id, so the turn that was streaming
                     // is the one this error terminated: closing it stops a
                     // straggler delta from reopening a bubble for a finished
@@ -533,6 +586,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("approval_requested") => {
+                    self.clear_live_retry_status();
                     self.approval = Some(ApprovalCard {
                         approval_id: data["approval_id"].as_str().unwrap_or("").to_string(),
                         kind: data["kind"].as_str().unwrap_or("other").to_string(),
@@ -546,6 +600,7 @@ impl AppState {
                             .to_string();
                 }
                 Some("approval_resolved") => {
+                    self.clear_live_retry_status();
                     let id = data["approval_id"].as_str().unwrap_or("");
                     if self
                         .approval
@@ -577,6 +632,7 @@ impl AppState {
                     }
                 }
                 Some("session_ended") => {
+                    self.clear_live_retry_status();
                     self.close_streaming_turn();
                     self.session_status = "ended".to_string();
                 }
@@ -735,6 +791,59 @@ impl AppState {
         swarm.files.sort();
         swarm.files.dedup();
         self.swarm = Some(swarm);
+    }
+
+    /// Clear the footer wait line once progress, completion or idle supersedes
+    /// it. A newer status written by another UI path is left untouched.
+    fn clear_live_retry_status(&mut self) {
+        self.deferred_retry_status = None;
+        if let Some(text) = self.live_retry_status.take()
+            && self.status == text
+        {
+            self.status.clear();
+        }
+    }
+
+    /// Whether a retry event belongs to a turn this client is actively
+    /// following rather than to historical journal replay.
+    fn retry_event_is_live(&self, turn_id: Option<&str>) -> bool {
+        if self.streaming_provisional {
+            return match (self.streaming_turn.as_deref(), turn_id) {
+                (Some(current), Some(incoming)) => current == incoming,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+        }
+        self.pending || self.local_pending || self.session_status == "active"
+    }
+
+    /// Push a provider retry note before an open provisional bubble so the
+    /// live answer stays the transcript tail and late deltas bind to it.
+    fn push_retry_note(&mut self, text: String) {
+        let message = Message {
+            role: Role::System,
+            text,
+            reasoning: None,
+            reasoning_open: false,
+            tools: Vec::new(),
+            model: None,
+            usage: None,
+        };
+        if self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|last| last.role == Role::Assistant)
+        {
+            let bubble = self.messages.pop();
+            self.messages.push(message);
+            if let Some(bubble) = bubble {
+                self.messages.push(bubble);
+            }
+        } else {
+            self.messages.push(message);
+        }
+        self.follow = true;
     }
 
     /// Push a local system note.
@@ -1406,6 +1515,327 @@ mod tests {
                 .count(),
             1,
             "the durable error is still deduped against the shown note"
+        );
+    }
+
+    #[test]
+    fn provider_retry_event_formats_wait_attempt_and_reason() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        let note = state.messages.last().expect("retry note");
+        assert_eq!(note.role, Role::System);
+        assert_eq!(
+            note.text,
+            "retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)"
+        );
+        assert_eq!(state.status, note.text);
+        assert!(
+            state.pending,
+            "retry status must not settle the active turn"
+        );
+    }
+
+    #[test]
+    fn historical_provider_retry_replay_does_not_restore_footer_wait_status() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "idle".to_string(),
+            ..AppState::default()
+        };
+        let initial_status = state.status.clone();
+        state.apply_session_events(&[
+            serde_json::json!({
+                "seq": 1,
+                "kind": {
+                    "type": "provider_retry",
+                    "data": {
+                        "turn_id": "t1",
+                        "attempt": 2,
+                        "max_attempts": 3,
+                        "delay_ms": 1300,
+                        "reason": "rate limited (HTTP 429)"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "seq": 2,
+                "kind": {
+                    "type": "assistant_message",
+                    "data": { "turn_id": "t1", "text": "done", "model": "mock/model" }
+                }
+            }),
+        ]);
+        state.apply_summary(&serde_json::json!({ "status": "idle" }));
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.role == Role::System
+                    && message.text.starts_with("retrying in 1.3s")),
+            "historical retry notes remain in the transcript"
+        );
+        assert_eq!(
+            state.status, initial_status,
+            "replaying history must not show a live retrying footer"
+        );
+    }
+
+    #[test]
+    fn stale_idle_summary_preserves_live_retry_status() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "active".to_string(),
+            pending: true,
+            local_pending: true,
+            ..AppState::default()
+        };
+        state.animation.turn_started = Some(std::time::Instant::now());
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert_eq!(
+            state.live_retry_status.as_deref(),
+            Some("retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)")
+        );
+        state.apply_summary(&serde_json::json!({ "status": "idle" }));
+        assert!(state.pending, "stale idle summary must keep the local turn");
+        assert!(state.local_pending);
+        assert_eq!(
+            state.live_retry_status.as_deref(),
+            Some("retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)"),
+            "stale idle summary must keep the live retry footer"
+        );
+        assert!(state.status.starts_with("retrying in 1.3s"));
+    }
+
+    #[test]
+    fn stale_retry_for_an_old_turn_is_not_deferred_while_another_turn_streams() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        assert!(state.streaming_provisional);
+        let initial_status = state.status.clone();
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert_eq!(state.deferred_retry_status, None);
+        assert_eq!(state.live_retry_status, None);
+        assert_eq!(state.status, initial_status);
+        state.apply_summary(&serde_json::json!({ "status": "active" }));
+        assert_eq!(state.deferred_retry_status, None);
+        assert_eq!(state.live_retry_status, None);
+        assert_eq!(
+            state.status, initial_status,
+            "a stale retry from t1 must not surface while t2 is streaming"
+        );
+    }
+
+    #[test]
+    fn replayed_active_summary_surfaces_live_retry_but_idle_does_not() {
+        let mut active = AppState::default();
+        active.switch_session("s1".to_string());
+        active.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert!(
+            !active.status.contains("retrying"),
+            "loading session defers the replayed wait status"
+        );
+        active.apply_summary(&serde_json::json!({ "status": "active" }));
+        assert!(active.pending);
+        assert_eq!(
+            active.live_retry_status.as_deref(),
+            Some("retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)")
+        );
+        assert!(active.status.starts_with("retrying in 1.3s"));
+
+        let mut completed = AppState::default();
+        completed.switch_session("s2".to_string());
+        completed.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        let initial_status = completed.status.clone();
+        completed.apply_summary(&serde_json::json!({ "status": "idle" }));
+        assert_eq!(completed.live_retry_status, None);
+        assert_eq!(completed.status, initial_status);
+        assert!(
+            completed
+                .messages
+                .iter()
+                .any(|message| message.role == Role::System
+                    && message.text.starts_with("retrying in 1.3s")),
+            "historical retry note remains in the transcript"
+        );
+    }
+
+    #[test]
+    fn live_retry_status_clears_on_progress_and_completion() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "active".to_string(),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 500,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert!(state.status.starts_with("retrying in 0.5s"));
+        state.apply_assistant_delta(Some("t1"), "partial", None);
+        assert!(
+            !state.status.contains("retrying"),
+            "a live delta supersedes the wait status: {:?}",
+            state.status
+        );
+
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 3,
+                    "max_attempts": 3,
+                    "delay_ms": 500,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert!(state.status.starts_with("retrying in 0.5s"));
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 3,
+            "kind": {
+                "type": "assistant_message",
+                "data": { "turn_id": "t1", "text": "final", "model": "mock/model" }
+            }
+        })]);
+        assert!(
+            !state.status.contains("retrying"),
+            "completion must clear the wait status: {:?}",
+            state.status
+        );
+    }
+
+    #[test]
+    fn retry_note_is_inserted_before_an_open_provisional_bubble() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "active".to_string(),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "first partial", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 500,
+                    "reason": "transport"
+                }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.starts_with("retrying in 0.5s"));
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "first partial");
+
+        state.apply_assistant_delta(Some("t1"), " continued", None);
+        assert_eq!(state.messages.len(), 2, "no second partial bubble");
+        assert_eq!(state.messages[1].text, "first partial continued");
+        assert!(state.streaming_provisional);
+
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "assistant_message",
+                "data": { "turn_id": "t1", "text": "first partial continued", "model": "mock/model" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 2, "retry note plus one final bubble");
+        assert_eq!(state.messages[0].role, Role::System);
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "first partial continued");
+        assert!(!state.streaming_provisional);
+        assert!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .count()
+                == 1,
+            "the provisional bubble must not be stranded"
         );
     }
 }

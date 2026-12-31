@@ -66,6 +66,7 @@ async fn malformed_skill_file_is_a_non_fatal_tool_error() {
                         }),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after malformed skill".to_string(),
@@ -77,6 +78,7 @@ async fn malformed_skill_file_is_a_non_fatal_tool_error() {
                         cached_input_tokens: None,
                     }),
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),

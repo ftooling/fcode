@@ -78,7 +78,8 @@ append_readme() {
 
 run_gate() {
   local dir="$1"
-  if bash "$dir/scripts/check-version-parity.sh" >"$dir/gate.out" 2>"$dir/gate.err"; then
+  shift
+  if bash "$dir/scripts/check-version-parity.sh" "$@" >"$dir/gate.out" 2>"$dir/gate.err"; then
     return 0
   fi
   return 1
@@ -87,7 +88,8 @@ run_gate() {
 expect_pass() {
   local label="$1"
   local dir="$2"
-  if run_gate "$dir"; then
+  shift 2
+  if run_gate "$dir" "$@"; then
     echo "ok: $label"
     return 0
   fi
@@ -163,5 +165,40 @@ dir="$tmp/fcode-requirement-stale"
 write_fixture "$dir" "1.2.0"
 append_readme "$dir" "Requires fcode v1.0.6."
 expect_fail "stale fcode requirement claim is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A prerelease workspace keeps public current-release references and generated
+# llms output on the latest stable release while website/package.json follows
+# the workspace version.
+dir="$tmp/prerelease-public-stable"
+write_fixture "$dir" "1.1.0"
+sed -i.bak 's/^version = "1\.1\.0"$/version = "1.2.0-rc.1"/' "$dir/Cargo.toml" && rm -f "$dir/Cargo.toml.bak"
+sed -i.bak 's/"version": "1\.1\.0"/"version": "1.2.0-rc.1"/' "$dir/website/package.json" && rm -f "$dir/website/package.json.bak"
+mkdir -p "$dir/website/.vitepress/dist"
+cat >"$dir/website/.vitepress/dist/llms.txt" <<'EOF'
+# fcode
+
+- [Changelog](https://ftooling.dev/fcode/changelog): Release notes for fcode v1.1.0.
+EOF
+cat >"$dir/website/.vitepress/dist/llms-full.txt" <<'EOF'
+# fcode full documentation
+
+> Summary
+
+> Release v1.1.0. License: AGPL-3.0-or-later. Publisher: ftooling.
+> Source: https://github.com/ftooling/fcode
+EOF
+expect_pass "prerelease workspace accepts stable public release references" "$dir" --dist
+
+dir="$tmp/prerelease-package-mismatch"
+cp -R "$tmp/prerelease-public-stable" "$dir"
+sed -i.bak 's/"version": "1\.2\.0-rc\.1"/"version": "1.1.0"/' "$dir/website/package.json" && rm -f "$dir/website/package.json.bak"
+expect_fail "prerelease workspace requires website/package.json to match workspace" "$dir" \
+  "website/package.json .version is '1.1.0', expected '1.2.0-rc.1'"
+
+dir="$tmp/prerelease-public-mismatch"
+write_fixture "$dir" "1.2.0-rc.1"
+sed -i.bak 's/1\.2\.0-rc\.1/1.1.0-rc.1/g' "$dir/website/public/releases.json" && rm -f "$dir/website/public/releases.json.bak"
+expect_fail "prerelease workspace rejects mismatched prerelease public release" "$dir" \
+  "prerelease workspace must keep website/public/releases.json on a stable release or the workspace version (found '1.1.0-rc.1')"
 
 echo "VERSION_PARITY_TESTS_OK"

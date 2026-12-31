@@ -1305,7 +1305,8 @@ export function bindModalInteractions(ctx: {
         }
         openSettingsHubDialog();
       } else if (target.matches("[data-update-channel]")) {
-        const value = (target as HTMLSelectElement).value === "rc" ? "rc" : "stable";
+        const raw = (target as HTMLSelectElement).value;
+        const value = raw === "preview" || raw === "rc" ? raw : "stable";
         state.updateChannel = value;
         await patchSettings({ update_channel: value });
         await fetchUpdateStatus(true);

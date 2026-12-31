@@ -779,6 +779,7 @@ fn map_engine_event(
             usage,
             tool_calls,
             duration_ms,
+            ..
         } if *event_turn == turn_id => Some(ExecutorEvent::StepCompleted {
             turn_id: turn_id.to_string(),
             step: *step,
