@@ -2787,12 +2787,16 @@ pub(super) mod tests {
                     if line == "\r\n" || line == "\n" {
                         break;
                     }
-                    if let Some(value) = line.strip_prefix("Content-Length:") {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
                         content_length = value.trim().parse().unwrap_or(0);
                     }
                 }
                 let mut body = vec![0u8; content_length];
-                let _ = reader.read_exact(&mut body);
+                reader
+                    .read_exact(&mut body)
+                    .expect("read full request body");
                 log.lock()
                     .expect("body log")
                     .push((request_line, String::from_utf8_lossy(&body).to_string()));
