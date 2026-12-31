@@ -314,7 +314,14 @@ async fn toggle_plugin(
     save: impl FnOnce() -> Result<(), String>,
 ) -> Result<PluginToggleOutcome, String> {
     if local_scope == Some("workspace") {
-        return Err(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
+        if enabled {
+            return Err(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string());
+        }
+        // A disable clears a stored user name even when only a same-named
+        // workspace plugin is left; the save path enforces the refusal when
+        // there is no stored user name to clear.
+        save()?;
+        return Ok(PluginToggleOutcome::File);
     }
     if api.health().await {
         if local_scope == Some("user") {
@@ -1571,28 +1578,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn toggle_refuses_workspace_only_target_before_calling_the_daemon() {
+    async fn toggle_refuses_workspace_enable_before_calling_the_daemon() {
         let (api, server) = spawn_plugin_daemon(None).await;
-        for enabled in [true, false] {
-            let saved = std::cell::Cell::new(false);
-            let error = toggle_plugin(
-                &api,
-                "custom-statusline-plugin",
-                enabled,
-                Some("workspace"),
-                || {
-                    saved.set(true);
-                    Ok(())
-                },
-            )
-            .await
-            .expect_err("workspace plugins cannot be toggled");
-            assert_eq!(error, extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
-            assert!(
-                !saved.get(),
-                "a refused workspace toggle must not write state"
-            );
-        }
+        let saved = std::cell::Cell::new(false);
+        let error = toggle_plugin(
+            &api,
+            "custom-statusline-plugin",
+            true,
+            Some("workspace"),
+            || {
+                saved.set(true);
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("workspace plugins cannot be enabled");
+        assert_eq!(error, extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
+        assert!(
+            !saved.get(),
+            "a refused workspace enable must not write state"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_workspace_disable_delegates_to_save_to_clear_a_stored_user_name() {
+        let (api, server) = spawn_plugin_daemon(None).await;
+        let saved = std::cell::Cell::new(false);
+        let outcome = toggle_plugin(
+            &api,
+            "custom-statusline-plugin",
+            false,
+            Some("workspace"),
+            || {
+                saved.set(true);
+                Ok(())
+            },
+        )
+        .await
+        .expect("a stored user name can be cleared through the save path");
+        assert_eq!(outcome, PluginToggleOutcome::File);
+        assert!(saved.get());
+
+        let error = toggle_plugin(
+            &api,
+            "custom-statusline-plugin",
+            false,
+            Some("workspace"),
+            || Err(extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON.to_string()),
+        )
+        .await
+        .expect_err("with no stored user name the save path refuses the workspace toggle");
+        assert_eq!(error, extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
         server.abort();
     }
 

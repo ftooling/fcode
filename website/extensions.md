@@ -102,9 +102,12 @@ hints, not a broken-manifest listing.
   `[a-z0-9_-]` and fit in 1..=48 bytes
 - `capabilities` must be one of: `process`, `files`, `network`,
   `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
-  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`, and each
-  contributed extension (tools, commands, panels, modes, bridges, triggers,
-  middleware) must declare its capability
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`
+- each contributed extension must declare its capability: `[[commands]]`
+  works with `commands.register` or `process` alone, while tools, middleware,
+  triggers, bridges, modes, panels and settings UI require `tools.register`,
+  `middleware.tool`, `automation.trigger`, `mcp.bridge`, `vertical.mode`,
+  `ui.panels` and `ui.settings` respectively
 - command names must match `[a-zA-Z0-9_-]`
 - executables must be bare program names: a path separator or `..` is rejected
 - manifest is capped at 256 KiB, and each manifest declares bounded numbers of
