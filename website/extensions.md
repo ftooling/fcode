@@ -38,12 +38,19 @@ exposes the same list with `/skills`.
 
 The agent system prompt includes a concise catalog of enabled skills: each entry
 shows the name, scope, and a sanitized, length-capped description. Disabled
-skills are omitted. When a task matches a listed skill, the model calls the
-`skill` tool with its `name` to load the bounded `SKILL.md` content. The loader
-rejects unknown or disabled names, rejects symlinked or escaping paths, and
-reports malformed, oversized, or non-UTF-8 files as normal tool errors without
-ending the session. Skill text is fenced as untrusted guidance only: it can
-suggest a workflow, but it never changes permissions, sandboxing, tool
+skills are omitted. The catalog stops at 64 skills or a 6 KiB byte budget,
+whichever comes first, so enabled skills after that limit are omitted from the
+prompt. When a task matches a listed skill, the model calls the `skill` tool
+with its `name`: for a file-based skill it loads the bounded `SKILL.md`
+content, while the built-in `swarm` skill returns `/swarm <goal>` command
+guidance rather than loading a `SKILL.md`. The loader rejects unknown or
+disabled names, symlinked skill roots, skill directories, or `SKILL.md` files,
+and workspace skill roots or paths that resolve outside the canonicalized
+workspace; it does not reject every symlinked path component, such as a
+`.fcode` directory that points to another directory inside the workspace.
+Malformed, oversized, or non-UTF-8 files are reported as normal tool errors
+without ending the session. Skill text is fenced as untrusted guidance only:
+it can suggest a workflow, but it never changes permissions, sandboxing, tool
 allowlists, approval policy, or trust boundaries.
 
 ```bash

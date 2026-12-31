@@ -37,12 +37,19 @@ field, falling back to the first `# ` heading within the first 40 lines.
 
 The agent system prompt includes a concise catalog of enabled skills (name,
 scope, and a sanitized, length-capped description); disabled skills are left
-out. The `skill` tool takes a `name` argument and loads that skill's bounded
-`SKILL.md`, rejecting unknown or disabled names, symlinked or escaping paths,
-and malformed, oversized, or non-UTF-8 files as clear non-fatal tool errors.
-Loaded skill text is fenced as untrusted guidance only and never grants
-permissions or changes policy. The TUI and Desktop surface `skill` calls with
-dedicated grouping and target names.
+out. The catalog stops at 64 skills or a 6 KiB byte budget, whichever comes
+first, so enabled skills after that limit are omitted from the prompt. The
+`skill` tool takes a `name` argument: for a file-based skill it loads that
+skill's bounded `SKILL.md`, while the built-in `swarm` skill returns `/swarm
+<goal>` command guidance rather than loading a `SKILL.md`. The loader rejects
+unknown or disabled names, symlinked skill roots, skill directories, or
+`SKILL.md` files, and workspace skill roots or paths that resolve outside the
+canonicalized workspace; it does not reject every symlinked path component,
+such as a `.fcode` directory that points to another directory inside the
+workspace. Malformed, oversized, or non-UTF-8 files are reported as clear
+non-fatal tool errors. Loaded skill text is fenced as untrusted guidance only
+and never grants permissions or changes policy. The TUI and Desktop surface
+`skill` calls with dedicated grouping and target names.
 
 ```bash
 fcode skills list                # discovered skills with scope and path

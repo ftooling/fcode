@@ -473,6 +473,17 @@ test("toolGroupSummary covers every category", () => {
   assert.equal(toolGroupSummary([tool("run_shell", 0)]), "Called run_shell 1 times");
 });
 
+test("skill group summary counts only successful loads", () => {
+  const tools = [
+    toolWithOk("skill", 0, true),
+    toolWithOk("skill", 1, false),
+    toolWithOk("skill", 2, undefined),
+  ];
+  assert.equal(toolGroupSummary(tools), "Loaded 1 skills");
+  const html = renderToolsMarkup(tools);
+  assert.match(html, /Loaded 1 skills/);
+});
+
 // --- Message hover actions ---------------------------------------------------
 test("messageActionsMarkup offers Copy for assistants and Copy + Edit for users", () => {
   const assistant = messageActionsMarkup({ role: "assistant", text: "**done**", tools: [] });

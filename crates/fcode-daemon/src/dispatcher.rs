@@ -1789,7 +1789,9 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     .plugins_json
                     .clone()
                     .unwrap_or_else(crate::extensions::plugins_json_path);
-                crate::extensions::load_skill(&effective_cwd, &plugins_json, name)
+                // Skills are discovered relative to the session workspace used
+                // by the system-prompt catalog, not a selected child repository.
+                crate::extensions::load_skill(&invocation.cwd, &plugins_json, name)
                     .map_err(CoreError::InvalidRequest)
             }
             "search" => {
@@ -3734,6 +3736,60 @@ message = "post reviewed"
             .dispatch(invocation("skill", serde_json::json!({"name": name})))
             .await
             .expect("read-only sessions may load enabled skills");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_loads_from_session_workspace_not_selected_child_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let child = workspace.join("child");
+        let plugins_json = dir.path().join("plugins.json");
+        let name = "workspace-root-skill-test119";
+        let root_skill = workspace.join(".fcode").join("skills").join(name);
+        std::fs::create_dir_all(&root_skill).expect("mkdir");
+        std::fs::write(
+            root_skill.join("SKILL.md"),
+            "---\ndescription: Workspace root skill\n---\n# Root\nRoot guidance.\n",
+        )
+        .expect("write root skill");
+        let child_skill = child.join(".fcode").join("skills").join(name);
+        std::fs::create_dir_all(&child_skill).expect("mkdir");
+        std::fs::write(
+            child_skill.join("SKILL.md"),
+            "---\ndescription: Child skill\n---\n# Child\nChild guidance.\n",
+        )
+        .expect("write child skill");
+
+        let session = SessionId::new();
+        let active = Arc::new(crate::active_repo::ActiveRepoRegistry::new());
+        active.set(
+            session,
+            dunce::canonicalize(&child)
+                .expect("canonical child")
+                .display()
+                .to_string(),
+        );
+        let dispatcher = WorkspaceDispatcher::new()
+            .with_plugins_json(plugins_json)
+            .with_active_repos(active);
+        let output = dispatcher
+            .dispatch(ToolInvocation {
+                session_id: session,
+                cwd: workspace,
+                bound_cwd: None,
+                turn_id: TurnId::new(),
+                call_id: fcode_protocol::ToolCallId::new(),
+                tool: "skill".to_string(),
+                arguments: serde_json::json!({"name": name}),
+                approved_by_user: false,
+            })
+            .await
+            .expect("workspace-root skill loads while child repository is selected");
+        assert!(output.contains("Root guidance."), "{output}");
+        assert!(
+            !output.contains("Child guidance."),
+            "selected child skill must not shadow the catalog workspace root: {output}"
+        );
     }
 }
 

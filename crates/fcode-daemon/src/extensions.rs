@@ -467,7 +467,7 @@ pub fn load_skill(workspace: &Path, plugins_json: &Path, name: &str) -> Result<S
     };
     if !skill.enabled {
         return Err(format!(
-            "skill `{name}` is disabled; enable it in the Skills page or with `fcode skills enable {name}`"
+            "skill `{name}` is disabled; enable it on the desktop Skills page, in the TUI `/skills` view, or via `POST /api/v1/skills/{name}/toggle`"
         ));
     }
     if skill.builtin {
@@ -635,21 +635,73 @@ pub fn scaffold_skill(
 }
 
 fn skill_description(text: &str) -> String {
+    let lines = text.lines().take(40).collect::<Vec<_>>();
     let mut in_front_matter = false;
-    for line in text.lines().take(40) {
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
         let trimmed = line.trim();
         if trimmed == "---" {
             in_front_matter = !in_front_matter;
+            index += 1;
             continue;
         }
-        if in_front_matter && let Some(value) = trimmed.strip_prefix("description:") {
-            return value.trim().trim_matches('"').to_string();
+        if in_front_matter && let Some(value) = line.trim_start().strip_prefix("description:") {
+            let value = value.trim();
+            if value.starts_with('>') || value.starts_with('|') {
+                return block_skill_description(&lines, index + 1, value.starts_with('>'));
+            }
+            return value.trim_matches('"').to_string();
         }
         if !in_front_matter && let Some(value) = trimmed.strip_prefix("# ") {
             return value.trim().to_string();
         }
+        index += 1;
     }
     String::new()
+}
+
+fn block_skill_description(lines: &[&str], start: usize, folded: bool) -> String {
+    let mut collected = Vec::new();
+    for line in lines.iter().skip(start) {
+        if line.trim() == "---" {
+            break;
+        }
+        if line.trim().is_empty() {
+            collected.push("");
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            break;
+        }
+        collected.push(line.trim_end());
+    }
+    let indent = collected
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let stripped = collected
+        .iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                ""
+            } else {
+                line.get(indent..).unwrap_or("").trim_end()
+            }
+        })
+        .collect::<Vec<_>>();
+    if folded {
+        stripped
+            .iter()
+            .filter(|line| !line.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        stripped.join("\n").trim_matches('\n').to_string()
+    }
 }
 
 fn source_url_allowed(url: &str, allow_local: bool) -> bool {
@@ -3138,6 +3190,20 @@ executable = "echo"
         assert_eq!(
             skill_description("# Release checklist"),
             "Release checklist"
+        );
+    }
+
+    #[test]
+    fn skill_description_parses_folded_and_literal_front_matter() {
+        let folded =
+            skill_description("---\ndescription: >\n  Folded review\n  workflow\n---\n# Ignored");
+        assert_eq!(folded, "Folded review workflow");
+        let literal =
+            skill_description("---\ndescription: |\n  Literal review\n  workflow\n---\n# Ignored");
+        assert_eq!(literal, "Literal review\nworkflow");
+        assert_eq!(
+            sanitize_skill_description(&literal),
+            "Literal review workflow"
         );
     }
 

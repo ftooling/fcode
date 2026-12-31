@@ -102,7 +102,9 @@ export function toolGroupSummary(tools: ToolView[]): string {
       return t("chat.exploredSummary", { files: tools.length - searches, searches });
     }
     case "skill":
-      return t("chat.loadedSkillsSummary", { count: tools.length });
+      return t("chat.loadedSkillsSummary", {
+        count: tools.filter((tool) => tool.ok === true).length,
+      });
     case "web":
       return t("chat.fetchedSummary", { count: tools.length });
     case "command":
