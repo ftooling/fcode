@@ -483,7 +483,11 @@ fn clone_pinned(url: &str, pin: &str, destination: &Path, allow_local: bool) -> 
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let clone = Command::new("git")
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .arg("clone")
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .arg("--quiet")
         .arg("--no-checkout")
         .arg(url)
@@ -496,6 +500,8 @@ fn clone_pinned(url: &str, pin: &str, destination: &Path, allow_local: bool) -> 
     let checkout = Command::new("git")
         .arg("-C")
         .arg(destination)
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .arg("checkout")
         .arg("--quiet")
         .arg(pin)

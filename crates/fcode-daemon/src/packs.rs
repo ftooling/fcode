@@ -1181,6 +1181,8 @@ mod tests {
 
     fn run_git(cwd: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
+            .arg("-c")
+            .arg("core.autocrlf=false")
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1206,6 +1208,7 @@ mod tests {
             std::fs::create_dir_all(&work).expect("create work");
             run_git(root, &["init", "--bare", bare.to_str().expect("utf8")]);
             run_git(&work, &["init", "-b", "main"]);
+            run_git(&work, &["config", "core.autocrlf", "false"]);
             run_git(&work, &["config", "user.name", "Fcode Test"]);
             run_git(&work, &["config", "user.email", "test@example.invalid"]);
             run_git(
@@ -1458,6 +1461,35 @@ mod tests {
         assert_eq!(security_only.len(), 1);
         assert_eq!(security_only[0].name, "fsecurity");
         assert_eq!(catalog.search(None, None).len(), 2);
+    }
+
+    #[test]
+    fn pinned_install_preserves_lf_bytes_when_repo_sets_autocrlf_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = PackPaths::from_config_dir(&config);
+
+        let repo = FixtureRepo::new(dir.path());
+        run_git(&repo.work, &["config", "core.autocrlf", "true"]);
+        run_git(&repo.work, &["config", "core.eol", "crlf"]);
+        let (commit, sha) = repo.publish("0.1.0");
+        let manifest = manifest_text("0.1.0");
+        assert!(!manifest.contains('\r'));
+        assert_eq!(sha, extensions::sha256_hex(manifest.as_bytes()));
+
+        let blob = run_git(&repo.work, &["cat-file", "-p", "HEAD:fcode-plugin.toml"]);
+        assert_eq!(blob, manifest.trim_end_matches('\n'));
+
+        let entry = fixture_entry(&repo, &commit, &sha);
+        let catalog = strict_catalog(vec![entry]);
+        let installed = install_pack_local(&catalog, &paths, &workspace, "demo-pack", false)
+            .expect("install pinned fixture pack");
+        let installed_manifest =
+            std::fs::read(installed.path.join("fcode-plugin.toml")).expect("read manifest");
+        assert_eq!(installed_manifest, manifest.as_bytes());
+        assert!(!installed_manifest.contains(&b'\r'));
     }
 
     #[test]
