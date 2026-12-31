@@ -1171,8 +1171,13 @@ async fn snapshot_session(
     let instructions_enabled =
         state.engine.session_options(id).workspace_instructions != Some(false);
     let remote = state.session_uses_remote_workspace(id);
-    let instructions =
-        crate::api_extra::instructions_payload(&snapshot.summary.cwd, instructions_enabled, remote);
+    let working_dir = state.session_instruction_working_dir(id);
+    let instructions = crate::api_extra::instructions_payload(
+        &snapshot.summary.cwd,
+        working_dir.as_deref(),
+        instructions_enabled,
+        remote,
+    );
     Ok(Json(json!({
         "summary": snapshot.summary,
         "events": snapshot.events,

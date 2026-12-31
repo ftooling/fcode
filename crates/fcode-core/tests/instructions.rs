@@ -199,6 +199,33 @@ async fn oversized_repository_instructions_reach_engine_with_warnings() {
     );
 }
 
+async fn assert_remote_turn_skips_daemon_host_instructions(
+    engine: &SessionEngine,
+    backend: &RecordingBackend,
+    session_id: fcode_protocol::SessionId,
+) {
+    assert!(engine.session_is_remote(session_id));
+    engine
+        .submit_prompt(session_id, "hello".into())
+        .await
+        .expect("turn");
+
+    let requests = backend.requests();
+    assert!(
+        requests[0].workspace_instructions.is_none(),
+        "remote sessions must never load daemon-host AGENTS.md/CLAUDE.md"
+    );
+    let snapshot = engine.snapshot(session_id).expect("snapshot");
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .all(|event| !matches!(event.kind, SessionEventKind::Notice { .. })),
+        "remote sessions must not emit daemon-host instruction notices"
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn remote_session_does_not_load_daemon_host_instructions() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -215,23 +242,24 @@ async fn remote_session_does_not_load_daemon_host_instructions() {
         .start_session_remote(request(dir.path(), SessionOptions::default()))
         .await
         .expect("start remote");
-    assert!(engine.session_is_remote(started.summary.id));
-    engine
-        .submit_prompt(started.summary.id, "hello".into())
-        .await
-        .expect("turn");
+    assert_remote_turn_skips_daemon_host_instructions(&engine, &backend, started.summary.id).await;
+}
 
-    let requests = backend.requests();
-    assert!(
-        requests[0].workspace_instructions.is_none(),
-        "remote sessions must never load daemon-host AGENTS.md/CLAUDE.md"
-    );
-    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
-    assert!(
-        snapshot
-            .events
-            .iter()
-            .all(|event| !matches!(event.kind, SessionEventKind::Notice { .. })),
-        "remote sessions must not emit daemon-host instruction notices"
-    );
+#[cfg(not(unix))]
+#[tokio::test]
+async fn remote_session_does_not_load_daemon_host_instructions() {
+    let backend = RecordingBackend::new();
+    let (engine, _data) = engine(backend.clone());
+    let remote = StartSessionRequest {
+        cwd: "/remote/repo".to_string(),
+        model: "mock-alpha/model-fast".to_string(),
+        title: Some("instructions".to_string()),
+        prompt: None,
+        options: SessionOptions::default(),
+    };
+    let started = engine
+        .start_session_remote(remote)
+        .await
+        .expect("start remote");
+    assert_remote_turn_skips_daemon_host_instructions(&engine, &backend, started.summary.id).await;
 }

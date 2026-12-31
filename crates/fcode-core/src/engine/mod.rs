@@ -117,6 +117,7 @@ struct TurnRequest {
     model_override: Option<String>,
     max_turn_cost_usd: Option<f64>,
     max_session_cost_usd: Option<f64>,
+    instruction_working_dir: Option<PathBuf>,
 }
 
 /// Per-session runtime options applied to every prompt in the session.
@@ -306,6 +307,7 @@ pub struct PromptTicket {
     model: Option<String>,
     max_turn_cost_usd: Option<f64>,
     max_session_cost_usd: Option<f64>,
+    instruction_working_dir: Option<PathBuf>,
 }
 
 impl PromptTicket {
@@ -338,6 +340,12 @@ impl PromptTicket {
     /// Override the per-session estimated USD spend cap for this turn.
     pub fn set_max_session_cost_usd(&mut self, value: f64) {
         self.max_session_cost_usd = Some(value);
+    }
+    /// Override the working directory used to discover repository instructions
+    /// for this turn. The session workspace remains the discovery root, so
+    /// instructions are loaded from the workspace root down to this directory.
+    pub fn set_instruction_working_dir(&mut self, working_dir: impl Into<PathBuf>) {
+        self.instruction_working_dir = Some(working_dir.into());
     }
 }
 
@@ -1420,6 +1428,7 @@ impl SessionEngine {
             model: None,
             max_turn_cost_usd: None,
             max_session_cost_usd: None,
+            instruction_working_dir: None,
         })
     }
 
@@ -1460,6 +1469,7 @@ impl SessionEngine {
         let model_override = ticket.model;
         let max_turn_cost_usd = ticket.max_turn_cost_usd;
         let max_session_cost_usd = ticket.max_session_cost_usd;
+        let instruction_working_dir = ticket.instruction_working_dir;
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
@@ -1475,6 +1485,7 @@ impl SessionEngine {
                     model_override,
                     max_turn_cost_usd,
                     max_session_cost_usd,
+                    instruction_working_dir,
                 })
                 .await
         });

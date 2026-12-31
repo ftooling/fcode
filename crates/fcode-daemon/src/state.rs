@@ -375,6 +375,28 @@ impl DaemonState {
         self.engine.session_is_remote(session_id)
     }
 
+    /// Effective local sub-repository selected for repository instruction
+    /// discovery, or `None` when the session is remote or the selection points
+    /// at the workspace root itself.
+    ///
+    /// Multi-repo sessions keep the parent workspace as `summary.cwd` while
+    /// `/api/v1/sessions/{id}/cwd` stores the active child repository in
+    /// [`Self::active_repos`]. Repository instructions must be discovered from
+    /// the parent workspace root down to that selected child so both status
+    /// payloads and turns agree.
+    #[must_use]
+    pub fn session_instruction_working_dir(
+        &self,
+        session_id: fcode_protocol::SessionId,
+    ) -> Option<String> {
+        if self.session_uses_remote_workspace(session_id) {
+            return None;
+        }
+        let selected = self.active_repos.get(session_id)?;
+        let workspace_cwd = self.engine.snapshot(session_id).ok()?.summary.cwd;
+        (selected != workspace_cwd).then_some(selected)
+    }
+
     /// Attach the shared session policy registry.
     #[must_use]
     pub fn with_policies(mut self, policies: Arc<SessionPolicyRegistry>) -> Self {

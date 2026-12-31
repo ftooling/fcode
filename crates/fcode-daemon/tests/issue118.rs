@@ -203,6 +203,119 @@ async fn instructions_are_visible_toggleable_and_never_change_permissions() {
 }
 
 #[tokio::test]
+async fn selected_child_repository_instructions_reach_status_and_prompt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    let child = workspace.join("child");
+    std::fs::create_dir_all(&child).expect("child workspace");
+    std::fs::write(workspace.join("AGENTS.md"), "parent workspace guidance\n")
+        .expect("write parent agents");
+    std::fs::write(child.join("AGENTS.md"), "child repository guidance\n")
+        .expect("write child agents");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(RecordingBackend {
+        requests: Arc::clone(&requests),
+    });
+    let (app, state) = test_app(dir.path(), backend);
+
+    let (status, created) = create_http_session(
+        &app,
+        json!({
+            "cwd": workspace,
+            "model": "mock-provider/mock-model-fast",
+            "permission": "ask"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = SessionId::from_str(created["session"]["id"].as_str().expect("session id"))
+        .expect("session id");
+
+    let bound = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/cwd"))
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"cwd": child}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("bind cwd");
+    assert_eq!(bound.status(), StatusCode::OK);
+    let canonical_child = dunce::canonicalize(&child).expect("canonical child");
+    assert_eq!(
+        state.active_repos.get(id),
+        Some(canonical_child.display().to_string())
+    );
+
+    let instructions = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{id}/instructions"))
+                .header("host", "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("instructions");
+    assert_eq!(instructions.status(), StatusCode::OK);
+    let instructions = read_json(instructions).await;
+    let paths: Vec<&str> = instructions["workspace_instructions"]["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["AGENTS.md", "child/AGENTS.md"]);
+    assert_eq!(instructions["workspace_instructions"]["in_use"], true);
+
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sessions/{id}"))
+                .header("host", "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("snapshot");
+    let snapshot = read_json(snapshot).await;
+    let snapshot_paths: Vec<&str> = snapshot["workspace_instructions"]["files"]
+        .as_array()
+        .expect("snapshot files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(snapshot_paths, vec!["AGENTS.md", "child/AGENTS.md"]);
+
+    let prompted = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/prompt"))
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"text": "hello"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    assert_eq!(prompted.status(), StatusCode::OK);
+    let recorded = requests.lock().expect("requests");
+    let instructions = recorded[0]
+        .workspace_instructions
+        .as_ref()
+        .expect("instructions sent");
+    assert_eq!(
+        instructions.file_paths(),
+        vec!["AGENTS.md", "child/AGENTS.md"]
+    );
+    let block = instructions.prompt_block().expect("prompt block");
+    assert!(block.contains("parent workspace guidance"));
+    assert!(block.contains("child repository guidance"));
+}
+
+#[tokio::test]
 async fn instruction_warnings_are_journaled_as_visible_notices() {
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().join("workspace");

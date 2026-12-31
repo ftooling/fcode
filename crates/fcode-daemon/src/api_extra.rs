@@ -252,7 +252,8 @@ async fn extensions_list(
     let workspace_instructions_enabled =
         crate::extensions::workspace_instructions_enabled(&roots_for_paths.plugins_file);
     let remote = env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
-    let instructions = instructions_payload(&cwd_text, workspace_instructions_enabled, remote);
+    let instructions =
+        instructions_payload(&cwd_text, None, workspace_instructions_enabled, remote);
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {
@@ -286,8 +287,15 @@ async fn extensions_list(
 ///
 /// Remote sessions and non-local environments never read daemon-host
 /// instruction files, so their payload is empty even if the same absolute
-/// path exists on the host.
-pub(crate) fn instructions_payload(cwd: &str, enabled: bool, remote: bool) -> Value {
+/// path exists on the host. `working_dir` is the selected child repository for
+/// local multi-repo sessions; discovery then walks from `cwd` (the session
+/// workspace root) down to that directory.
+pub(crate) fn instructions_payload(
+    cwd: &str,
+    working_dir: Option<&str>,
+    enabled: bool,
+    remote: bool,
+) -> Value {
     let limits = json!({
         "per_file_bytes": fcode_core::MAX_INSTRUCTION_FILE_BYTES,
         "total_bytes": fcode_core::MAX_INSTRUCTION_TOTAL_BYTES,
@@ -306,7 +314,16 @@ pub(crate) fn instructions_payload(cwd: &str, enabled: bool, remote: bool) -> Va
             "limits": limits,
         });
     }
-    let discovered = fcode_core::discover_workspace_instructions(std::path::Path::new(cwd));
+    let root = std::path::Path::new(cwd);
+    let discovered = match working_dir {
+        Some(selected) if std::path::Path::new(selected) != root => {
+            fcode_core::discover_workspace_instructions_from_root(
+                root,
+                std::path::Path::new(selected),
+            )
+        }
+        _ => fcode_core::discover_workspace_instructions(root),
+    };
     let in_use = enabled && discovered.files.iter().any(|file| !file.skipped);
     let files = discovered
         .files
@@ -366,10 +383,12 @@ async fn session_instructions(
         .workspace_instructions
         != Some(false);
     let remote = state.session_uses_remote_workspace(session_id);
+    let working_dir = state.session_instruction_working_dir(session_id);
     Ok(Json(json!({
         "session_id": session_id.to_string(),
         "workspace_instructions": instructions_payload(
             &snapshot.summary.cwd,
+            working_dir.as_deref(),
             enabled,
             remote,
         ),
@@ -402,11 +421,13 @@ async fn set_session_instructions(
         })
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, "session", error.to_string()))?;
     let remote = state.session_uses_remote_workspace(session_id);
+    let working_dir = state.session_instruction_working_dir(session_id);
     Ok(Json(json!({
         "ok": true,
         "session_id": session_id.to_string(),
         "workspace_instructions": instructions_payload(
             &snapshot.summary.cwd,
+            working_dir.as_deref(),
             body.enabled,
             remote,
         ),

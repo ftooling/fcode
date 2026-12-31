@@ -105,6 +105,7 @@ impl SessionEngine {
             model_override,
             max_turn_cost_usd,
             max_session_cost_usd,
+            instruction_working_dir,
         } = request;
         let session_options = self.session_options(session_id);
         let (summary, history) = {
@@ -122,8 +123,16 @@ impl SessionEngine {
         {
             None
         } else {
-            let found =
-                crate::instructions::discover_workspace_instructions(Path::new(&summary.cwd));
+            let root = Path::new(&summary.cwd);
+            let found = match instruction_working_dir.as_deref() {
+                Some(working_dir) if working_dir != root => {
+                    crate::instructions::discover_workspace_instructions_from_root(
+                        root,
+                        working_dir,
+                    )
+                }
+                _ => crate::instructions::discover_workspace_instructions(root),
+            };
             for warning in &found.warnings {
                 tracing::warn!(%session_id, "{warning}");
             }

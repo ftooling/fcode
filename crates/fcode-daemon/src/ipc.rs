@@ -87,7 +87,11 @@ async fn handle_request(
                 ServerResponse::Error(core_error(error))
             } else {
                 match state.engine.begin_prompt(session_id, turn_id, &text) {
-                    Ok(ticket) => {
+                    Ok(mut ticket) => {
+                        if let Some(working_dir) = state.session_instruction_working_dir(session_id)
+                        {
+                            ticket.set_instruction_working_dir(working_dir);
+                        }
                         let engine = Arc::clone(&state.engine);
                         tokio::spawn(async move {
                             if let Err(error) = engine.run_ticket(ticket, text).await {
