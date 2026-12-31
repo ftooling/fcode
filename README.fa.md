@@ -5,37 +5,35 @@
   </picture>
 </p>
 
-<h1 align="center">fcode</h1>
-
-<p align="center">
-  <a href="README.md">English</a> | <a href="README.tr.md">Türkçe</a> | <strong>فارسی</strong>
-</p>
+[English](README.md) | [Türkçe](README.tr.md) | **فارسی**
 
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="آخرین نسخه" src="https://img.shields.io/github/v/release/ftooling/fcode?label=release" /></a>
   <a href="LICENSE"><img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg" /></a>
 </p>
 
-fcode یک ایجنت کدنویسی متن‌باز و محلی‌محور (local-first) است که با Rust نوشته شده است. از آن در ترمینال، به‌عنوان برنامهٔ دسکتاپ، یا از طریق ACP در ادیتور خود استفاده کنید. هر سه رابط به یک دیمن محلی و یک ژورنال نشست SQLite مشترک متصل‌اند، پس کاری را که در ترمینال شروع می‌کنید می‌توانید روی دسکتاپ ادامه دهید.
+fcode یک ایجنت کدنویسی متن‌باز و محلی‌محور (local-first) است که با Rust نوشته شده است. از آن در ترمینال، به‌عنوان برنامهٔ دسکتاپ، یا از طریق ACP در ادیتور خود استفاده کنید. نشست‌ها روی دستگاه خودتان ذخیره می‌شوند و مدل‌های محلی از طریق Ollama و LM Studio پشتیبانی می‌شوند.
 
-<p align="center">
-  <a href="https://ftooling.dev/fcode/">مستندات</a> · <a href="#نصب">نصب</a> · <a href="#گام‌های-نخست">گام‌های نخست</a> · <a href="#چه-کاری-می‌تواند-انجام-دهد">قابلیت‌ها</a> · <a href="#ارائه‌دهنده‌ها">ارائه‌دهنده‌ها</a> · <a href="#مستندات-و-امنیت">مستندات و امنیت</a>
-</p>
-
-![نمایش fcode](assets/demo.gif)
+![نشست دسکتاپ fcode](assets/screenshots/desktop-session.webp)
 
 ## نصب
 
-**macOS و Linux**
+**پیشنهادی (macOS و Linux):**
 
 ```bash
-curl -fsSL https://ftooling.dev/fcode/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.sh | bash
 ```
 
-**Windows (PowerShell)**
+**Windows (PowerShell):**
 
 ```powershell
-irm https://ftooling.dev/fcode/install.ps1 | iex
+irm https://raw.githubusercontent.com/ftooling/fcode/main/scripts/install.ps1 | iex
+```
+
+**npm:**
+
+```bash
+npm install -g @ftooling/fcode
 ```
 
 <details>
@@ -104,55 +102,24 @@ fcode run "..."  # اجرای یک‌باره و بدون رابط تعاملی
 شواهد نسخهٔ v1.0.6 ([اجرا 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)، [results.json](benchmarks/results.json)): راه‌اندازی گرم `fcode --version` در ۱٫۲۷ میلی‌ثانیه روی Ubuntu (و ۳۰٫۹۲ میلی‌ثانیه روی Windows)، اوج RSS برابر ۴٫۱ MiB برای همان دستور، ۴۶٬۲۶۹ ویرایش `LINE#HASH` در ثانیه و ۷ از ۷ (۱۰۰٪) در Hermes Harness-Bench. جدول‌های کامل: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
-<summary>مقایسه با ایجنت‌های دیگر (مقادیر اندازه‌گیری‌شده و بررسی‌شده در سپتامبر ۲۰۲۶)</summary>
+<summary>مقایسهٔ fcode با دیگران (مستندات بالادستی بررسی‌شده در ۲۰۲۶-۱۲-۲۳؛ نسخه‌های CLI اندازه‌گیری‌شده از اجرای 51396888809 و results.json)</summary>
 
-مقادیر اندازه‌گیری‌شده از اجرای [51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) و [results.json](benchmarks/results.json) می‌آیند. خانه‌های خالی یعنی چیزی اندازه‌گیری نشده است، نه اینکه قابلیت وجود ندارد. خانه‌های «پشتیبانی نمی‌شود» فقط پس از بررسی مستندات یا صفحهٔ ارائه‌دهندهٔ آن محصول ثبت شده‌اند. ارقام راه‌اندازی و RSS، گرم و روی Ubuntu هستند.
-
-| ایجنت | راه‌اندازی `--version` | اوج RSS | ‏`LINE#HASH` در ثانیه | Hermes Harness-Bench |
-| --- | ---: | ---: | ---: | ---: |
-| **fcode** | **۱٫۲۷ میلی‌ثانیه** | **۴٫۱ MiB** | **۴۶٬۲۶۹** | **۷/۷ (۱۰۰٪)** |
-| opencode | ۷۸۵٫۲۱ میلی‌ثانیه | ۴۹۳٫۸ MiB |  |  |
-| Codex CLI | ۲۹٫۸۳ میلی‌ثانیه | ۴۰٫۴ MiB |  |  |
-| Claude Code |  |  |  |  |
-| Gemini CLI |  |  |  |  |
-| Aider |  |  |  |  |
-| goose |  |  |  |  |
-| Continue |  |  |  |  |
-| Zed Agent |  |  |  |  |
-
-| ایجنت | استک | رابط‌ها | ارائه‌دهنده‌ها | نکات |
-| --- | --- | --- | --- | --- |
-| **fcode** | Rust (بومی) | CLI، ‏TUI، دسکتاپ، سرور ACP | Anthropic، ‏OpenAI، ‏Gemini، ‏OpenRouter، محلی (Ollama/LM Studio/llama.cpp/vLLM) و موارد دیگر | سندباکس سیستم‌عامل؛ ویرایش `LINE#HASH` با `/undo`؛ ‏`/swarm`؛ ‏MCP و ACP |
-| **opencode** | TypeScript | TUI، دسکتاپ، وب | بیش از ۷۵ ارائه‌دهنده از طریق Models.dev، به‌علاوهٔ محلی | LSP؛ ایجنت‌های build/plan؛ اشتراک نشست |
-| **Codex CLI** | Rust + TypeScript | CLI، ‏IDE، ابری | مدل‌های OpenAI + کلید خودتان | سندباکس؛ ایجنت ابری Codex؛ مهارت‌ها |
-| **Claude Code** | TypeScript | CLI، ‏IDE، وب، دسکتاپ | مدل‌های Anthropic + Bedrock/Vertex | زیرایجنت‌ها؛ هوک‌ها؛ مهارت‌ها؛ MCP |
-| **goose** | هستهٔ Rust + دسکتاپ Electron | CLI، دسکتاپ، سرور ACP | بیش از ۸۵ ارائه‌دهنده، از جمله Vertex AI + Ollama محلی/درون‌فرایندی | حالت‌های تأیید + مجوز ابزار؛ زیرایجنت‌ها + دستورالعمل‌ها (recipes)؛ ‏`.goosehints`؛ بومیِ MCP؛ ‏ACP |
-| **Continue** | TypeScript (مخزن فقط‌خواندنی، نسخهٔ نهایی 2.0.0) | VS Code، ‏JetBrains، ‏CLI | ارائه‌دهندگان `config.yaml` | تکمیل خودکار + اعمال؛ حالت ایجنت IDE + CLI؛ ارائه‌دهندگان زمینه (context providers)؛ ‏MCP |
-| **Zed Agent** | Rust بومی | Zed IDE | Zed / کلید خودتان / محلی | بازبینی بافر ادیتور؛ رشته‌های ایجنت؛ ‏ACP؛ ‏MCP |
-| **Gemini CLI** | Node.js / TypeScript | CLI ترمینال، ‏ACP | Google Gemini + Vertex AI (ADC/کلید) | ویرایش و شل مبتنی بر ابزار؛ ‏MCP؛ ‏ACP |
-| **Aider** | Python CLI | CLI ترمینال | LiteLLM | جست‌وجو/جایگزینی + کامیت خودکار؛ معمار/ویرایشگر + نقشهٔ مخزن؛ فقط نقشهٔ مخزن (بدون MCP/ACP) |
+| ابزار | ران‌تایم | رابط‌ها | ارائه‌دهنده‌ها | ویرایش و چندایجنتـی | پروتکل‌ها |
+| --- | --- | --- | --- | --- | --- |
+| **fcode** | Rust بومی | CLI، ‏TUI، دسکتاپ Tauri v2 | بیش از ۳۳۰ (`/connect`)، کاوش محلی، Vertex AI ADC، فهرست مجاز صریح | لنگرهای `LINE#HASH` + قفل فایل `/swarm` | کلاینت/سرور MCP، ‏ACP v1/v2، ‏OTLP |
+| **Claude Code** | باینری بومی (نصب‌کنندهٔ npm؛ بدون ران‌تایم Node) | CLI، افزونه‌های IDE، برنامهٔ دسکتاپ | Anthropic، ‏Bedrock، ‏Vertex AI (ADC)، ‏Foundry | جایگزینی رشته + چک‌پوینت بازگشت؛ زیرایجنت‌ها / Agent Teams | ‏CLAUDE.md، ‏MCP، ‏Agent SDK (‏ACP از طریق آداپتور) |
+| **OpenAI Codex** | Rust (باینری بومی؛ پوشش npm) | CLI، برنامهٔ دسکتاپ، افزونهٔ IDE | OpenAI، ‏Vertex AI (ADC)، ‏Bedrock، ارائه‌دهندگان سفارشی Responses، ‏Ollama/LM Studio محلی | اعمال پچ + ‏git diff + سندباکس؛ زیرایجنت‌ها | ‏AGENTS.md، ‏MCP (‏ACP از طریق آداپتور) |
+| **OpenCode** | TypeScript (‏Bun) + دسکتاپ Rust | TUI، دسکتاپ، CLI، ‏IDE/ACP | ‏`models.dev` (`/connect`)، ‏Ollama/LM Studio/vLLM محلی، Vertex AI ADC | خواندن/ویرایش + دیف؛ ایجنت‌های build/plan + زیرایجنت‌ها | ‏AGENTS.md، ‏LSP، ‏MCP، ‏ACP v1 |
+| **Cline** | TypeScript (‏Node/Bun) | VS Code، ‏JetBrains، ‏CLI، دسکتاپ Tauri | ابرهای اصلی از جمله Vertex AI + ‏Ollama/LM Studio محلی | دیف‌ها + چک‌پوینت‌ها؛ زیرکارها + تیم‌های چندایجنتـی | ‏`.muserules`، مهارت‌ها، MCP، ‏ACP |
+| **Goose** | هستهٔ Rust + دسکتاپ Electron | CLI، دسکتاپ، سرور ACP | بیش از ۸۵ ارائه‌دهنده از جمله Vertex AI + ‏Ollama محلی/درون‌فرایندی | حالت‌های تأیید + مجوز ابزار؛ زیرایجنت‌ها + دستورالعمل‌ها (recipes) | ‏`.goosehints`، بومیِ MCP، ‏ACP |
+| **Continue** | TypeScript (مخزن فقط‌خواندنی، نسخهٔ نهایی 2.0.0) | VS Code، ‏JetBrains، ‏CLI | ارائه‌دهندگان `config.yaml` | تکمیل خودکار + اعمال؛ حالت ایجنت IDE + ‏CLI | ارائه‌دهندگان زمینه (context providers)، ‏MCP |
+| **Zed Agent** | Rust بومی | Zed IDE | Zed / کلید خودتان / محلی | بازبینی بافر ادیتور؛ رشته‌های ایجنت | ‏ACP، ‏MCP |
+| **Gemini CLI** | Node.js / TypeScript | CLI ترمینال، ‏ACP | Google Gemini + ‏Vertex AI (ADC/کلید) | ویرایش و شل مبتنی بر ابزار | ‏MCP، ‏ACP |
+| **Aider** | Python CLI | CLI ترمینال | LiteLLM | جست‌وجو/جایگزینی + کامیت خودکار؛ معمار/ویرایشگر + نقشهٔ مخزن | فقط نقشهٔ مخزن (بدون MCP/ACP) |
 
 نسخه‌های CLI اندازه‌گیری‌شده از اجرای [51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) و [results.json](benchmarks/results.json) می‌آیند.
 
 </details>
-
-## ارائه‌دهنده‌ها
-
-در TUI دستور `/connect` را اجرا کنید، یا یک کلید محیطی (environment key) تنظیم کنید:
-
-| ارائه‌دهنده | متغیر محیطی |
-| --- | --- |
-| Anthropic | `ANTHROPIC_API_KEY` |
-| OpenAI | `OPENAI_API_KEY` |
-| OpenRouter | `OPENROUTER_API_KEY` |
-| Gemini | `GEMINI_API_KEY` |
-| xAI | `XAI_API_KEY` |
-| DeepSeek | `DEEPSEEK_API_KEY` |
-| Groq | `GROQ_API_KEY` |
-| Ollama (محلی) | `OLLAMA_HOST` |
-| LM Studio (محلی) | `LMSTUDIO_HOST` |
-
-همهٔ ارائه‌دهنده‌ها، از جمله نقاط پایانی سازگار با OpenAI و احراز هویت اشتراکی: [راهنمای ارائه‌دهنده‌ها](https://ftooling.dev/fcode/providers).
 
 ## مستندات و امنیت
 
