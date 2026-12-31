@@ -28,7 +28,6 @@ if [ -z "$version" ]; then
   exit 1
 fi
 echo "canonical version: $version"
-version_re="${version//./\\.}"
 
 check_eq() {
   local label="$1" actual="$2" expected="$3"
@@ -42,11 +41,366 @@ check_eq() {
 
 json_string_field() {
   local file="$1" expr="$2" label="$3"
-  if [ ! -f "$file" ]; then
-    echo "VERSION_PARITY_FAIL: missing $label file: $file" >&2
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "VERSION_PARITY_FAIL: missing or unreadable $label file: $file" >&2
     return 1
   fi
   node -e "const fs=require('node:fs'); const data=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); const value=(${expr})(data); if (typeof value !== 'string' || value.length === 0) { console.error('VERSION_PARITY_FAIL: missing or non-string ' + process.argv[2] + ' in ' + process.argv[1]); process.exit(2); } process.stdout.write(value);" "$file" "$label"
+}
+
+# Shared Node scanner for every current-release check. It extracts each
+# semantic-version claim independently so a line mentioning the current
+# version cannot hide a stale claim next to it.
+node_parity() {
+  node - "$@" <<'NODE'
+const fs = require('node:fs');
+
+const mode = process.argv[2];
+const version = process.argv[3];
+const currentTag = `v${version}`;
+const args = process.argv.slice(4);
+
+const VERSION_RE = /(?<![0-9A-Za-z])v(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)(?![0-9A-Za-z])/g;
+
+function fail(message) {
+  console.error(`VERSION_PARITY_FAIL: ${message}`);
+  process.exitCode = 1;
+}
+
+function readRequired(file) {
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new Error('not a regular file');
+    return fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    fail(`required input is missing or unreadable: ${file} (${error.message})`);
+    return null;
+  }
+}
+
+function versionTokens(line) {
+  const out = [];
+  VERSION_RE.lastIndex = 0;
+  let match;
+  while ((match = VERSION_RE.exec(line)) !== null) {
+    out.push({ tag: match[0], start: match.index, end: match.index + match[0].length });
+  }
+  return out;
+}
+
+function parseVersion(tag) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(tag);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] || ''];
+}
+
+function isOlder(tag, base) {
+  const left = parseVersion(tag);
+  const right = parseVersion(base);
+  if (!left || !right) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] < right[index];
+  }
+  if (left[3] && !right[3]) return true;
+  if (!left[3] && right[3]) return false;
+  return left[3] < right[3];
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function insideRanges(token, ranges) {
+  return ranges.some(([start, end]) => token.start >= start && token.end <= end);
+}
+
+function scanClaims(file, text, options = {}) {
+  const findings = [];
+  const lines = text.split(/\r?\n/);
+  let inDatedHistoricalSection = false;
+  let currentPage = file;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const lineNo = index + 1;
+    let ruleFile = file;
+
+    if (options.llmsFull) {
+      const marker = /^<!-- page: .*\/fcode\/(.+\.md) -->$/.exec(line.trim());
+      if (marker) {
+        currentPage = `website/${marker[1]}`;
+        inDatedHistoricalSection = false;
+        continue;
+      }
+      ruleFile = currentPage;
+    }
+
+    const fileNorm = ruleFile.replace(/\\/g, '/');
+    const tokens = versionTokens(line);
+    if (tokens.length === 0) continue;
+
+    const isChangelog = /(?:^|\/)changelog\.md$/.test(fileNorm);
+
+    if (isChangelog && /^##\s/.test(line)) {
+      const heading = /^##\s+.*\bv(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s+\(\d{4}-\d{2}-\d{2}\)/.exec(line);
+      if (heading) {
+        const headingTag = `v${heading[1]}`;
+        inDatedHistoricalSection = headingTag !== currentTag && isOlder(headingTag, currentTag);
+      } else {
+        inDatedHistoricalSection = false;
+      }
+    }
+    if (isChangelog && inDatedHistoricalSection) continue;
+
+    const isBenchmarkPage = /(?:^|\/)benchmarks\.md$/.test(fileNorm);
+    const isComparePage = /(?:^|\/)compare\.md$/.test(fileNorm);
+    const isStandardsPage = /(?:^|\/)standards\.md$/.test(fileNorm);
+    const isReadme = /(?:^|\/)README(?:\.tr)?\.md$/.test(fileNorm);
+    const previousLine = index > 0 ? lines[index - 1] : '';
+
+    // Only explicit changelog diff links are historical metadata: the
+    // "Full diff from vX" / "vX ile tam fark" label and the compare URL
+    // target itself. Every other version token on the line is still checked.
+    const isChangelogSurface = isChangelog || Boolean(options.llmsPlain) || Boolean(options.llmsFull);
+    const exemptRanges = [];
+    if (isChangelogSurface) {
+      const diffLinkPatterns = [
+        /\[Full diff from v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\]\(https:\/\/github\.com\/ftooling\/fcode\/compare\/v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.\.\.v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\)/g,
+        /\[v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)? ile tam fark\]\(https:\/\/github\.com\/ftooling\/fcode\/compare\/v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.\.\.v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\)/g,
+      ];
+      for (const pattern of diffLinkPatterns) {
+        for (const match of line.matchAll(pattern)) {
+          exemptRanges.push([match.index, match.index + match[0].length]);
+        }
+      }
+      for (const match of line.matchAll(/https:\/\/github\.com\/ftooling\/fcode\/compare\/[^\s)"']+/g)) {
+        exemptRanges.push([match.index, match.index + match[0].length]);
+      }
+    }
+
+    const firstTag = tokens[0].tag;
+    const isChangelogMetadata =
+      (isChangelog && /^(?:description|tagline):/.test(line)) ||
+      (options.llmsPlain &&
+        /\[(?:Changelog|Sürüm Notları)\]\(/.test(line) &&
+        /(?:Release notes for fcode|: fcode v)/.test(line) &&
+        !/\bRelease v\d/.test(line));
+    const isChangelogTableRow =
+      isChangelog &&
+      /^\|\s*v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\s*\|/.test(line) &&
+      /\|\s*\d{4}-\d{2}-\d{2}\s*\|/.test(line) &&
+      /\/releases\/tag\//.test(line);
+    const isHistoricalCaptureCopy =
+      /website\/\.vitepress\/theme\/locales\/(?:site|home)\.ts$/.test(fileNorm) &&
+      /(?:historical|tarihsel)/i.test(line);
+    const isBenchmarkEvidenceLine =
+      (isBenchmarkPage || isComparePage || isStandardsPage || isReadme) &&
+      (
+        /benchmarks\/results\.json|harness-bench-v\d/.test(line) ||
+        /(?:evidence above|kanıtıdır|verified v\d|Doğrulanmış v\d|recorded on v\d|üzerinde kaydedildi|benchmark run has been recorded|Ham kanıt)/i.test(line) ||
+        (isBenchmarkPage &&
+          /--version/.test(line) &&
+          /(?:Peak RSS|tepe RSS|figcaption|alt=)/i.test(line))
+      );
+    const isHistoricalWarningTitle =
+      /^::: warning (?:What )?v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)? (?:ships|ne sunar)\b/.test(line);
+
+    for (const token of tokens) {
+      if (token.tag === currentTag) continue;
+
+      const before = line.slice(0, token.start);
+      const after = line.slice(token.end);
+
+      if (insideRanges(token, exemptRanges)) continue;
+
+      if (isChangelogMetadata && token.tag !== firstTag && isOlder(token.tag, currentTag)) continue;
+
+      if (isChangelogTableRow && isOlder(token.tag, currentTag)) continue;
+
+      if (isHistoricalCaptureCopy && isOlder(token.tag, currentTag)) continue;
+
+      if (before.endsWith('harness-bench-')) continue;
+
+      const immediatePrefix = before;
+      if (
+        /(?:opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue)`?\s*\(?\s*$/i.test(
+          immediatePrefix,
+        )
+      ) {
+        continue;
+      }
+
+      if (
+        isBenchmarkPage &&
+        before.trim() === '' &&
+        /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[.,)]|\s)/.test(line.trim()) &&
+        /(?:opencode|sqlite-vec)/i.test(previousLine)
+      ) {
+        continue;
+      }
+
+      if (
+        isReadme &&
+        before.trim() === '' &&
+        /^(?:evidence|kanıtı)\b/.test(after.trimStart()) &&
+        isOlder(token.tag, currentTag)
+      ) {
+        continue;
+      }
+
+      if (isOlder(token.tag, currentTag)) {
+        if (isBenchmarkEvidenceLine) continue;
+        const isFirstPublicReleaseMention =
+          /first public release was $/.test(before) ||
+          /ilk genel sürümü \d{4}-\d{2}-\d{2}'de $/.test(before);
+        if (isFirstPublicReleaseMention) continue;
+        if (
+          new RegExp(`^#{2,}\\s+${escapeRegExp(token.tag)}\\b`).test(line)
+        ) {
+          continue;
+        }
+        if (isHistoricalWarningTitle) continue;
+      }
+
+      findings.push({ file, lineNo, tag: token.tag, line: line.trim() });
+    }
+  }
+  return findings;
+}
+
+function reportFindings(header, findings) {
+  if (findings.length === 0) return;
+  fail(header);
+  for (const finding of findings) {
+    console.error(
+      `  ${finding.file}:${finding.lineNo}: '${finding.tag}' does not match ${currentTag}: ${finding.line}`,
+    );
+  }
+}
+
+if (mode === 'components') {
+  for (const file of args) {
+    const text = readRequired(file);
+    if (text === null) continue;
+    const findings = [];
+    let hrefLinkForCurrent = false;
+    let badgeForCurrent = false;
+    const lines = text.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      const hrefRanges = [];
+      for (const match of line.matchAll(/href="[^"]*"/g)) {
+        hrefRanges.push([match.index, match.index + match[0].length]);
+        if (match[0].includes(`releases/tag/${currentTag}`)) hrefLinkForCurrent = true;
+      }
+      for (const token of versionTokens(line)) {
+        const insideHref = insideRanges(token, hrefRanges);
+        if (!insideHref) badgeForCurrent = true;
+        if (token.tag !== currentTag) {
+          findings.push({ file, lineNo: index + 1, tag: token.tag, line: line.trim() });
+        }
+      }
+    }
+    reportFindings(`${file} contains stale badge or release-link version(s):`, findings);
+    if (!hrefLinkForCurrent) {
+      fail(`${file} is missing a release link to https://github.com/ftooling/fcode/releases/tag/${currentTag}`);
+    }
+    if (!badgeForCurrent) {
+      fail(`${file} is missing a current-release badge label for ${currentTag}`);
+    }
+    if (findings.length === 0 && hrefLinkForCurrent && badgeForCurrent) {
+      console.log(`ok: ${file} badges and release links match ${currentTag}`);
+    }
+  }
+}
+
+if (mode === 'pages') {
+  const file = args[0];
+  const text = readRequired(file);
+  if (text !== null) {
+    const findings = [];
+    const lines = text.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (/HISTORICAL_RELEASES|historical release/.test(line)) continue;
+      for (const token of versionTokens(line)) {
+        if (token.tag !== currentTag) {
+          findings.push({ file, lineNo: index + 1, tag: token.tag, line: line.trim() });
+        }
+      }
+    }
+    reportFindings(
+      `${file} contains stale version reference(s) (mark intentional historical lists with HISTORICAL_RELEASES):`,
+      findings,
+    );
+    if (findings.length === 0) {
+      console.log(`ok: ${file} has no stale version references`);
+    }
+  }
+}
+
+if (mode === 'claims') {
+  const findings = [];
+  for (const file of args) {
+    const text = readRequired(file);
+    if (text === null) continue;
+    findings.push(...scanClaims(file, text));
+  }
+  reportFindings(
+    'stale or mismatched current-version claim(s) found (keep explicit historical evidence/capture labels and dated changelog sections only):',
+    findings,
+  );
+  if (findings.length === 0 && process.exitCode !== 1) {
+    console.log(`ok: documentation and site copy version claims align with ${currentTag}`);
+  }
+}
+
+if (mode === 'llms') {
+  const kind = args[0];
+  const file = args[1];
+  const text = readRequired(file);
+  if (text !== null) {
+    const findings = [];
+    if (!text.includes(currentTag)) {
+      fail(`${file} does not mention current version ${currentTag}`);
+    }
+    const header = /^> Release (v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\./m.exec(text);
+    if (header) {
+      if (header[1] !== currentTag) {
+        fail(`${file} release header is '${header[1]}', expected '${currentTag}'`);
+      }
+    } else if (kind === 'full') {
+      fail(`missing '> Release v...' header in ${file}`);
+    } else {
+      console.log(`ok: ${file} has no release header (not required)`);
+    }
+    findings.push(...scanClaims(file, text, { llmsPlain: kind === 'plain', llmsFull: kind === 'full' }));
+    reportFindings(`generated ${file} contains current-release reference(s) that do not match ${currentTag}:`, findings);
+    if (findings.length === 0 && text.includes(currentTag) && (header ? header[1] === currentTag : kind !== 'full')) {
+      console.log(`ok: generated ${file} current-release references align with ${currentTag} (historical changelog entries/links allowed)`);
+    }
+  }
+}
+
+if (mode === 'status') {
+  const file = args[0];
+  const text = readRequired(file);
+  if (text !== null) {
+    const drift = [];
+    const lines = text.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const match = /^Workflows the (v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(lines[index]);
+      if (match && match[1] !== currentTag) {
+        drift.push(`${file}:${index + 1}: ${lines[index].trim()}`);
+      }
+    }
+    if (drift.length > 0) {
+      fail(`${file} status line does not match ${currentTag}:`);
+      for (const entry of drift) console.error(`  ${entry}`);
+    }
+  }
+}
+NODE
 }
 
 echo "Checking website/package.json version..."
@@ -77,44 +431,37 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-echo "Checking website/.vitepress/pages.ts current-release references..."
-pages_file="website/.vitepress/pages.ts"
-if [ ! -f "$pages_file" ]; then
-  echo "VERSION_PARITY_FAIL: missing $pages_file" >&2
+echo "Checking website components and pages for current-release references..."
+if ! node_parity components "$version" \
+  website/.vitepress/theme/HomePage.vue \
+  website/.vitepress/theme/SiteHeader.vue; then
   fail=1
-else
-  # Reject stale release-version references in page metadata/source descriptions.
-  # A dedicated historical-release list may keep older versions when the line is
-  # explicitly marked as historical.
-  bad_pages="$(
-    grep -nE "v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?" "$pages_file" \
-      | grep -vE "v${version_re}(\\.[[:space:]]|\\.$|[^0-9A-Za-z.-]|$)" \
-      | grep -vE "HISTORICAL_RELEASES|historical release" || true
-  )"
-  if [ -n "$bad_pages" ]; then
-    echo "VERSION_PARITY_FAIL: $pages_file contains stale version reference(s) (mark intentional historical lists with HISTORICAL_RELEASES):" >&2
-    printf '%s\n' "$bad_pages" >&2
-    fail=1
-  else
-    echo "ok: $pages_file has no stale version references"
-  fi
+fi
+if ! node_parity pages "$version" website/.vitepress/pages.ts; then
+  fail=1
 fi
 
 check_changelog_heading() {
   local file="$1"
   echo "Checking $file top release heading..."
-  if [ ! -f "$file" ]; then
-    echo "VERSION_PARITY_FAIL: missing $file" >&2
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "VERSION_PARITY_FAIL: missing or unreadable $file" >&2
     fail=1
     return
   fi
-  local heading
-  heading="$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$file" | head -n 1 | sed -E 's/^## v//')"
-  if [ -z "$heading" ]; then
+  local heading="" status=0
+  heading="$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$file")" || status=$?
+  if [ "$status" -gt 1 ]; then
+    echo "VERSION_PARITY_FAIL: could not read top release heading in $file" >&2
+    fail=1
+    return
+  fi
+  if [ "$status" -ne 0 ] || [ -z "$heading" ]; then
     echo "VERSION_PARITY_FAIL: could not find top release heading in $file" >&2
     fail=1
     return
   fi
+  heading="${heading#\#\# v}"
   check_eq "$file top release heading" "$heading" "$version"
 }
 
@@ -123,78 +470,45 @@ check_changelog_heading website/tr/changelog.md
 
 check_dist_llms_file() {
   local file="$1"
-  local require_header="$2"
+  local kind="$2"
   echo "Checking generated $file current-release references..."
-  if [ ! -f "$file" ]; then
-    echo "VERSION_PARITY_FAIL: missing generated llms file: $file (run website build first)" >&2
+  if ! node_parity llms "$version" "$kind" "$file"; then
     fail=1
-    return
-  fi
-  if ! grep -qF "v$version" "$file"; then
-    echo "VERSION_PARITY_FAIL: $file does not mention current version v$version" >&2
-    fail=1
-  fi
-  if grep -qE '^> Release v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\.' "$file"; then
-    local header
-    header="$(grep -oE '^> Release v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\.' "$file" | head -n 1 | sed -E 's/^> Release v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)\.$/\1/')"
-    check_eq "$file release header" "$header" "$version"
-  elif [ "$require_header" = "1" ]; then
-    echo "VERSION_PARITY_FAIL: missing '> Release v...' header in $file" >&2
-    fail=1
-  else
-    echo "ok: $file has no release header (not required)"
-  fi
-  # Generated llms files include full changelog/docs content. Dated historical
-  # changelog sections and historical /releases/tag/ links are allowed when they
-  # name their own version. Flag current-release style claims that point at a
-  # different version.
-  local bad
-  bad="$(
-    grep -nE "(^> Release v[0-9]+\\.[0-9]+\\.[0-9]+|Release v[0-9]+\\.[0-9]+\\.[0-9]+|changelog: v[0-9]+\\.[0-9]+\\.[0-9]+)" "$file" \
-      | grep -vE "v${version_re}(\\.[[:space:]]|\\.$|[^0-9A-Za-z.-]|$)" \
-      | grep -vE '^([0-9]+:## .*v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)? \([0-9]{4}-[0-9]{2}-[0-9]{2}\).*)$' || true
-  )"
-  if [ -n "$bad" ]; then
-    echo "VERSION_PARITY_FAIL: $file contains current-release reference(s) that do not match v$version:" >&2
-    printf '%s\n' "$bad" >&2
-    fail=1
-  else
-    echo "ok: $file current-release references align with v$version (historical changelog entries/links allowed)"
   fi
 }
 
 if [ "$check_dist" -eq 1 ]; then
-  check_dist_llms_file website/.vitepress/dist/llms.txt 0
-  check_dist_llms_file website/.vitepress/dist/llms-full.txt 1
+  check_dist_llms_file website/.vitepress/dist/llms.txt plain
+  check_dist_llms_file website/.vitepress/dist/llms-full.txt full
 fi
 
-echo "Checking docs and site copy for stale unlabelled current-version claims..."
-stale_hits="$(
-  grep -nE 'v1\.0\.7-rc\.2|v1\.0\.6' \
-    docs/USE_CASES.md README.md README.tr.md website/.vitepress/theme/locales/site.ts \
-    2>/dev/null \
-  | grep -vE 'README(\.tr)?\.md:[0-9]+:v1\.0\.6 (evidence|kanıtı) ' \
-  | grep -vE 'benchmark|Benchmark|run 51396888809|results\.json|harness-bench-v1\.0\.6\.json' \
-  | grep -vE "website/\\.vitepress/theme/locales/site\\.ts:[0-9]+:.*(historical capture|[Rr]ecorded .*from v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?|v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)? kayd(ı|i|ır|ir)|kaydı? v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?|welcome capture \\(v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\\)|Ratatui TUI \\(v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?\\))" \
-  || true
-)"
-if [ -n "$stale_hits" ]; then
-  echo "VERSION_PARITY_FAIL: stale unlabelled version claim(s) found (keep explicit historical benchmark/evidence labels only):" >&2
-  printf '%s\n' "$stale_hits" >&2
+echo "Checking docs and site copy for stale or mismatched current-version claims..."
+mapfile -t website_md_files < <(
+  find website -type d \( -name node_modules -o -name dist -o -name cache \) -prune \
+    -o -type f -name '*.md' -print | LC_ALL=C sort
+)
+if [ "${#website_md_files[@]}" -eq 0 ]; then
+  echo "VERSION_PARITY_FAIL: no website markdown pages found" >&2
   fail=1
-else
-  echo "ok: no stale unlabelled v1.0.6/v1.0.7-rc.2 claims in current-version docs/site copy"
+fi
+if ! node_parity claims "$version" \
+  docs/USE_CASES.md \
+  README.md \
+  README.tr.md \
+  website/.vitepress/theme/locales/site.ts \
+  website/.vitepress/theme/locales/home.ts \
+  website/.vitepress/theme/HomePage.vue \
+  website/.vitepress/theme/SiteHeader.vue \
+  website/.vitepress/pages.ts \
+  website/changelog.md \
+  website/tr/changelog.md \
+  "${website_md_files[@]}"; then
+  fail=1
 fi
 
-# Guard against a common drift: a docs status line that names an old release as
-# the current one without marking it as historical evidence.
-status_drift="$(
-  grep -nE '^Workflows the v1\.[0-9]+\.[0-9]+' docs/USE_CASES.md 2>/dev/null \
-  | grep -vE "v${version_re}(\\.[[:space:]]|\\.$|[^0-9A-Za-z.-]|$)" || true
-)"
-if [ -n "$status_drift" ]; then
-  echo "VERSION_PARITY_FAIL: docs/USE_CASES.md status line does not match v$version:" >&2
-  printf '%s\n' "$status_drift" >&2
+# Guard against a common drift: a docs status line that names another release
+# as the current one without marking it as historical evidence.
+if ! node_parity status "$version" docs/USE_CASES.md; then
   fail=1
 fi
 

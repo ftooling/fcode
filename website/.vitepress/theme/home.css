@@ -1223,6 +1223,12 @@ html:not(.dark) .btn-primary:hover {
   border-color: var(--ft-border-strong);
 }
 
+.hero-media-label {
+  margin-top: 0.55rem;
+  line-height: 1.4;
+  text-align: right;
+}
+
 .hero-video,
 .hero-video-still {
   display: block;
