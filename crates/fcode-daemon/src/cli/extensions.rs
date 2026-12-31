@@ -131,7 +131,9 @@ fn plugin_list_lines_with_pending(
             plugin.manifest.version,
             plugin.manifest.description
         );
-        if let Some(configured_enabled) = pending.get(&plugin.manifest.name) {
+        if plugin.scope == "user"
+            && let Some(configured_enabled) = pending.get(&plugin.manifest.name)
+        {
             line.push_str(&format!(
                 "  · pending restart (configured {})",
                 if *configured_enabled { "on" } else { "off" }
@@ -1215,6 +1217,41 @@ mod tests {
         assert_eq!(loud_json["enabled"], json!(false));
         assert_eq!(loud_json["configured_enabled"], json!(true));
         assert_eq!(loud_json["pending_restart"], json!(true));
+    }
+
+    #[test]
+    fn workspace_plugin_never_gets_a_same_named_user_plugins_pending_annotation() {
+        let mut discovery = extensions::PluginDiscovery {
+            plugins: vec![listed_workspace("twin"), listed("twin", false)],
+            broken: Vec::new(),
+        };
+        let configured = configured_user_plugin_state(&discovery);
+        let overview = json!({
+            "snapshot": { "plugins": [
+                { "name": "twin", "scope": "user", "enabled": true }
+            ] }
+        });
+        apply_daemon_plugin_state(&mut discovery, &overview);
+        let pending = pending_plugin_changes(&discovery, &configured);
+        assert_eq!(pending.get("twin"), Some(&false));
+
+        let lines = plugin_list_lines_with_pending(&discovery, &pending);
+        let workspace = lines
+            .iter()
+            .find(|line| line.starts_with("twin  workspace"))
+            .expect("workspace line");
+        assert!(
+            !workspace.contains("pending restart"),
+            "a workspace plugin must never inherit a same-named user plugin's pending state: {workspace}"
+        );
+        let user = lines
+            .iter()
+            .find(|line| line.starts_with("twin  user"))
+            .expect("user line");
+        assert!(
+            user.contains("pending restart") && user.contains("configured off"),
+            "the user plugin must still show its pending restart: {user}"
+        );
     }
 
     #[test]
