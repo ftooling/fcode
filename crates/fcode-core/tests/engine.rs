@@ -1336,12 +1336,14 @@ async fn default_tool_timeout_returns_failed_result_without_aborting_turn() {
                         arguments: serde_json::json!({}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after timeout".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1543,12 +1545,14 @@ async fn blocking_sync_tool_timeout_fires_on_schedule_and_turn_continues() {
                         arguments: serde_json::json!({}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after blocking timeout".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),

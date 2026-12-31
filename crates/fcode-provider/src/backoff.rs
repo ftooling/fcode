@@ -16,6 +16,10 @@ pub const DEFAULT_BASE_DELAY_MS: u64 = 500;
 pub const DEFAULT_MAX_DELAY_MS: u64 = 15_000;
 /// Default relative jitter applied around the exponential delay.
 pub const DEFAULT_JITTER_RATIO: f64 = 0.2;
+/// Absolute upper bound for a provider `Retry-After` delay in milliseconds.
+pub const MAX_RETRY_AFTER_MS: u64 = 60_000;
+/// Absolute upper bound for a provider `Retry-After` delay in seconds.
+pub const MAX_RETRY_AFTER_SECS: u64 = MAX_RETRY_AFTER_MS / 1_000;
 
 /// Policy for bounded exponential retry delays.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,13 +58,14 @@ impl BackoffPolicy {
     ///
     /// `retry` is one-based: `1` is the wait before the second attempt. A
     /// provider `Retry-After` value always wins and is returned without
-    /// jitter. Otherwise the exponential delay `base * 2^(retry - 1)` is
-    /// capped at `max_delay_ms` and moved by up to `jitter_ratio` around that
-    /// cap, never exceeding `max_delay_ms`.
+    /// jitter, capped at [`MAX_RETRY_AFTER_MS`] so a hostile or buggy upstream
+    /// cannot stall a turn indefinitely. Otherwise the exponential delay
+    /// `base * 2^(retry - 1)` is capped at `max_delay_ms` and moved by up to
+    /// `jitter_ratio` around that cap, never exceeding `max_delay_ms`.
     #[must_use]
     pub fn delay_ms(&self, retry: u32, retry_after_secs: Option<u64>, jitter_sample: f64) -> u64 {
         if let Some(seconds) = retry_after_secs {
-            return seconds.saturating_mul(1_000);
+            return seconds.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS);
         }
         let retry = retry.max(1);
         let exponential = if retry >= 64 {
@@ -173,7 +178,20 @@ mod tests {
         assert_eq!(policy.delay_ms(1, Some(7), 0.0), 7_000);
         assert_eq!(policy.delay_ms(4, Some(7), 1.0), 7_000);
         assert_eq!(policy.delay_ms(1, Some(0), 0.5), 0);
-        assert_eq!(policy.delay_ms(1, Some(u64::MAX), 0.5), u64::MAX);
+        assert_eq!(policy.delay_ms(1, Some(u64::MAX), 0.5), MAX_RETRY_AFTER_MS);
+    }
+
+    #[test]
+    fn hostile_retry_after_is_capped() {
+        let policy = BackoffPolicy::default();
+        assert_eq!(policy.delay_ms(1, Some(60), 0.5), MAX_RETRY_AFTER_MS);
+        assert_eq!(policy.delay_ms(1, Some(61), 0.5), MAX_RETRY_AFTER_MS);
+        assert_eq!(
+            policy.delay_ms(1, Some(86_400), 0.5),
+            MAX_RETRY_AFTER_MS,
+            "a day-long Retry-After must not stall a turn"
+        );
+        assert_eq!(MAX_RETRY_AFTER_SECS, 60);
     }
 
     #[test]

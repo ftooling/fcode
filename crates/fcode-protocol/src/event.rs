@@ -423,4 +423,79 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
     }
+
+    #[test]
+    fn step_completed_accepts_legacy_payload_without_attempts() {
+        let mut value = serde_json::to_value(SessionEventKind::StepCompleted {
+            turn_id: TurnId::new(),
+            step: 2,
+            model: "vultr/test".to_string(),
+            usage: TokenUsage::default(),
+            tool_calls: 1,
+            duration_ms: 99,
+            attempts: 3,
+        })
+        .expect("serialize");
+        let data = value
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("event data");
+        data.remove("attempts");
+
+        let legacy: SessionEventKind = serde_json::from_value(value).expect("legacy payload");
+        match legacy {
+            SessionEventKind::StepCompleted {
+                step,
+                duration_ms,
+                attempts,
+                ..
+            } => {
+                assert_eq!(step, 2);
+                assert_eq!(duration_ms, 99);
+                assert_eq!(attempts, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_retry_round_trips_and_defaults_missing_fields() {
+        let event = SessionEventKind::ProviderRetry {
+            turn_id: TurnId::new(),
+            attempt: 2,
+            max_attempts: 3,
+            delay_ms: 1_500,
+            reason: "rate limited (HTTP 429)".to_string(),
+        };
+        let encoded = serde_json::to_value(&event).expect("serialize");
+        let decoded: SessionEventKind =
+            serde_json::from_value(encoded.clone()).expect("round trip");
+        assert_eq!(decoded, event);
+
+        let mut data = encoded;
+        let object = data
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("event data");
+        object.remove("attempt");
+        object.remove("max_attempts");
+        object.remove("delay_ms");
+        object.remove("reason");
+        let defaults: SessionEventKind = serde_json::from_value(data).expect("defaulted payload");
+        match defaults {
+            SessionEventKind::ProviderRetry {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+                ..
+            } => {
+                assert_eq!(attempt, 0);
+                assert_eq!(max_attempts, 0);
+                assert_eq!(delay_ms, 0);
+                assert!(reason.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

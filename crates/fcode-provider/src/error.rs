@@ -60,7 +60,11 @@ impl ProviderError {
             Self::Http { status: 429, .. } => "rate limited (HTTP 429)".to_string(),
             Self::Http { status, .. } => format!("HTTP {status}"),
             Self::Transport(_) => "transport error".to_string(),
-            other => other.to_string(),
+            Self::ModelNotAllowed { .. } => "model not allowed".to_string(),
+            Self::ModelMismatch { .. } => "model mismatch".to_string(),
+            Self::InvalidResponse(_) => "invalid response".to_string(),
+            Self::MissingCredential(_) => "missing credential".to_string(),
+            Self::InvalidConfig(_) => "invalid configuration".to_string(),
         }
     }
 
@@ -109,6 +113,33 @@ mod tests {
                 model: "other".to_string()
             }
             .is_retryable()
+        );
+    }
+
+    #[test]
+    fn retry_reason_never_echoes_upstream_detail() {
+        let unlikely = "super-secret-upstream-detail";
+        assert_eq!(
+            ProviderError::InvalidResponse(unlikely.to_string()).retry_reason(),
+            "invalid response"
+        );
+        assert_eq!(
+            ProviderError::Transport(unlikely.to_string()).retry_reason(),
+            "transport error"
+        );
+        assert_eq!(
+            ProviderError::InvalidConfig(unlikely.to_string()).retry_reason(),
+            "invalid configuration"
+        );
+        assert_eq!(
+            ProviderError::Http {
+                provider: ProviderId::Vultr,
+                status: 503,
+                message: unlikely.to_string(),
+                retry_after_secs: None,
+            }
+            .retry_reason(),
+            "HTTP 503"
         );
     }
 }

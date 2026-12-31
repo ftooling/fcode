@@ -31,7 +31,9 @@ pub mod vertex;
 pub mod wire;
 
 pub use auth::ApiKey;
-pub use backoff::{BackoffPolicy, RetryNotice, RetryObserver};
+pub use backoff::{
+    BackoffPolicy, MAX_RETRY_AFTER_MS, MAX_RETRY_AFTER_SECS, RetryNotice, RetryObserver,
+};
 pub use capabilities::{ModelCapabilityProfile, SwarmRole, all_profiles, profile_for};
 pub use catalog::{CatalogEntry, HealthProbe, ModelHealth, ModelStatus, ProviderCatalog};
 pub use config::ProviderConfig;

@@ -25,9 +25,9 @@ use fcode_provider::key_pool::SelectedKey;
 use fcode_provider::wire::ImageAttachment;
 use fcode_provider::{
     ApiKey, BackoffPolicy, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver,
-    FunctionCall, HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
-    ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL, VertexAuth, WireKind,
-    model_output_limit,
+    FunctionCall, HttpRequest, HttpResponse, HttpTransport, MAX_RETRY_AFTER_SECS, ModelPolicy,
+    OpenAiChatDriver, PRESETS, ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL,
+    VertexAuth, WireKind, model_output_limit,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -1049,7 +1049,7 @@ impl ProviderBackend {
                     let retry_after = match &err {
                         ProviderError::Http {
                             retry_after_secs, ..
-                        } => *retry_after_secs,
+                        } => retry_after_secs.map(|secs| secs.min(MAX_RETRY_AFTER_SECS)),
                         _ => None,
                     };
                     let transient = matches!(err, ProviderError::Transport(_))
