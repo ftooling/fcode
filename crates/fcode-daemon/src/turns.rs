@@ -429,6 +429,7 @@ impl TurnRuntime {
         permission: PermissionMode,
         provider: Option<String>,
     ) -> Result<TurnWaiter, CoreError> {
+        state.ensure_prompt_environment_ready(session_id)?;
         fcode_core::validate_images(&images)?;
         let mut ticket = state
             .engine

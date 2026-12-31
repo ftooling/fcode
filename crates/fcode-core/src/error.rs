@@ -47,6 +47,9 @@ pub enum CoreError {
     /// Filesystem resolution failed.
     #[error("workspace error: {0}")]
     Workspace(String),
+    /// A restored remote session has no explicit environment binding.
+    #[error("session `{0}` requires environment rebind before prompts can run")]
+    EnvironmentRebindRequired(SessionId),
 }
 
 /// Structured, actionable policy denial metadata.
@@ -174,6 +177,13 @@ impl CoreError {
             Self::SessionBusy(session) => {
                 details = Some(serde_json::json!({ "session_id": session.to_string() }));
                 ErrorCode::SessionBusy
+            }
+            Self::EnvironmentRebindRequired(session) => {
+                details = Some(serde_json::json!({
+                    "session_id": session.to_string(),
+                    "code": "environment_rebind_required",
+                }));
+                ErrorCode::Conflict
             }
             Self::SessionClosed(_) | Self::DuplicateTurn(_) => ErrorCode::Conflict,
             Self::ToolPolicyDenied(denial) => {

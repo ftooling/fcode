@@ -265,7 +265,8 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         CoreError::Store(fcode_memory::MemoryError::InvalidNote(_)) => StatusCode::BAD_REQUEST,
         CoreError::Store(fcode_memory::MemoryError::EventConflict(_))
         | CoreError::SessionClosed(_)
-        | CoreError::DuplicateTurn(_) => StatusCode::CONFLICT,
+        | CoreError::DuplicateTurn(_)
+        | CoreError::EnvironmentRebindRequired(_) => StatusCode::CONFLICT,
         CoreError::SessionBusy(_) => StatusCode::CONFLICT,
         CoreError::ToolPolicyDenied(_) => StatusCode::FORBIDDEN,
         CoreError::InvalidRequest(_) | CoreError::Workspace(_) => StatusCode::BAD_REQUEST,
@@ -280,17 +281,25 @@ fn api_error(error: &CoreError) -> (StatusCode, Json<ApiError>) {
         CoreError::SessionBusy(session) => {
             Some(Box::new(json!({ "sessionId": session.to_string() })))
         }
+        CoreError::EnvironmentRebindRequired(session) => Some(Box::new(json!({
+            "session_id": session.to_string(),
+            "code": "environment_rebind_required",
+        }))),
         CoreError::ToolPolicyDenied(denial) => Some(Box::new(denial.details())),
         _ => None,
+    };
+    let code = match error {
+        CoreError::EnvironmentRebindRequired(_) => "environment_rebind_required".to_string(),
+        _ => format!("{error:?}")
+            .split('(')
+            .next()
+            .unwrap_or("error")
+            .to_string(),
     };
     (
         status,
         Json(ApiError {
-            code: format!("{error:?}")
-                .split('(')
-                .next()
-                .unwrap_or("error")
-                .to_string(),
+            code,
             message: error.to_string(),
             retryable,
             details,
@@ -1272,7 +1281,6 @@ async fn branch_session(
     if !parent_local_only
         && state.engine.session_is_remote(id)
         && state.environments.explicit_for_session(id).is_none()
-        && parent_env_id == crate::environments::DEFAULT_ENVIRONMENT_ID
     {
         return Err((
             StatusCode::CONFLICT,
@@ -1404,7 +1412,6 @@ async fn handoff_session(
     if !parent_local_only
         && state.engine.session_is_remote(parent_id)
         && state.environments.explicit_for_session(parent_id).is_none()
-        && parent_env_id == crate::environments::DEFAULT_ENVIRONMENT_ID
     {
         return Err((
             StatusCode::CONFLICT,

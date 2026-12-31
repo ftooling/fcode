@@ -2558,3 +2558,118 @@ async fn branch_and_handoff_reject_remote_marker_without_binding_after_restart()
             .all(|s| s.id == parent)
     );
 }
+
+#[tokio::test]
+async fn restarted_remote_session_without_binding_rejects_prompt_branch_handoff_until_rebound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let db = dir.path().join("daemon.sqlite3");
+    let engine = SessionEngine::open(&db, Arc::new(TestBackend)).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+
+    let parent = state
+        .engine
+        .start_session_remote(fcode_core::StartSessionRequest {
+            cwd: workspace.display().to_string(),
+            model: "mock-provider/mock-model-fast".to_string(),
+            title: Some("remote parent".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("start remote parent")
+        .summary
+        .id;
+
+    // Simulate an explicit remote binding that is lost on restart.
+    state.environments.bind_session(parent, "ssh:B");
+    state.environments.unbind_session(parent);
+    state.environments.set_active("ssh:B");
+    assert!(state.engine.session_is_remote(parent));
+    assert_eq!(state.environments.explicit_for_session(parent), None);
+
+    let prompt = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "text": "hello" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    assert_eq!(prompt.status(), StatusCode::CONFLICT);
+    let prompt_json = body_json(prompt).await;
+    assert_eq!(prompt_json["code"], "environment_rebind_required");
+    assert_eq!(
+        prompt_json["details"]["session_id"].as_str(),
+        Some(parent.to_string().as_str())
+    );
+
+    let branched = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/branch"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "child" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("branch");
+    assert_eq!(branched.status(), StatusCode::CONFLICT);
+    let branched_json = body_json(branched).await;
+    assert_eq!(branched_json["code"], "environment_rebind_required");
+
+    let handoff = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/handoff"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "handoff" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("handoff");
+    assert_eq!(handoff.status(), StatusCode::CONFLICT);
+    let handoff_json = body_json(handoff).await;
+    assert_eq!(handoff_json["code"], "environment_rebind_required");
+
+    let rebound = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rebind");
+    assert_eq!(rebound.status(), StatusCode::OK);
+    let rebound_json = body_json(rebound).await;
+    assert_eq!(rebound_json["remote_workspace"], false);
+    assert_eq!(
+        state.environments.explicit_for_session(parent),
+        Some("local".to_string())
+    );
+    assert!(!state.engine.session_is_remote(parent));
+
+    let prompt_after = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "text": "hello after rebind", "async": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt after rebind");
+    assert_eq!(prompt_after.status(), StatusCode::OK);
+    let prompt_after_json = body_json(prompt_after).await;
+    assert_eq!(prompt_after_json["accepted"], true);
+    let turn_id = prompt_after_json["turnId"].as_str().expect("turn id");
+    assert!(!turn_id.is_empty());
+}

@@ -120,6 +120,10 @@ impl SessionEngine {
         let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
             Ok(baseline) => baseline,
             Err(error) => {
+                if gate.is_cancelled() {
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
+                    return Ok(cancelled_outcome(turn_id, 0, None));
+                }
                 let protocol = error.protocol_error();
                 let _transition = self
                     .inner
