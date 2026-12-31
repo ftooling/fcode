@@ -21,6 +21,7 @@ pub mod lsp;
 pub mod mcp_session;
 pub mod net_tools;
 pub mod notes_api;
+pub mod packs;
 pub mod permission;
 pub mod plugins_api;
 pub mod posthog;

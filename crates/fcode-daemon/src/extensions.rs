@@ -385,14 +385,20 @@ fn skill_description(text: &str) -> String {
     String::new()
 }
 
-/// Validate a remote Git URL and a full commit SHA.
-///
-/// # Errors
-///
-/// Returns a message for a non-HTTPS URL or a SHA that is not exactly 40 hex
-/// characters.
-pub fn validate_pinned_source(url: &str, pin: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
+fn source_url_allowed(url: &str, allow_local: bool) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    #[cfg(test)]
+    if allow_local && (url.starts_with("file://") || Path::new(url).is_absolute()) {
+        return true;
+    }
+    let _ = allow_local;
+    false
+}
+
+fn validate_pinned_source_inner(url: &str, pin: &str, allow_local: bool) -> Result<(), String> {
+    if !source_url_allowed(url, allow_local) {
         return Err("remote source must be an https:// Git URL".to_string());
     }
     if url.contains(char::is_whitespace) || url.contains("..") {
@@ -402,6 +408,21 @@ pub fn validate_pinned_source(url: &str, pin: &str) -> Result<(), String> {
         return Err("--pin must be a full 40-character commit SHA".to_string());
     }
     Ok(())
+}
+
+/// Validate a remote Git URL and a full commit SHA.
+///
+/// # Errors
+///
+/// Returns a message for a non-HTTPS URL or a SHA that is not exactly 40 hex
+/// characters.
+pub fn validate_pinned_source(url: &str, pin: &str) -> Result<(), String> {
+    validate_pinned_source_inner(url, pin, false)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_pinned_source_local(url: &str, pin: &str) -> Result<(), String> {
+    validate_pinned_source_inner(url, pin, true)
 }
 
 fn repository_name(url: &str) -> Result<String, String> {
@@ -445,16 +466,37 @@ fn reject_symlinks(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn staging_nonce() -> u128 {
+    static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = u128::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or_default();
+    let sequence =
+        u128::from(STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000);
+    nanos.wrapping_mul(1_000_000).wrapping_add(sequence)
+}
+
 fn staging_destination(root: &Path, name: &str) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+    let nonce = staging_nonce();
     root.join(format!(".{name}.staging-{}-{nonce}", std::process::id()))
 }
 
-fn clone_pinned(url: &str, pin: &str, destination: &Path) -> Result<(), String> {
-    validate_pinned_source(url, pin)?;
+fn pack_staging_destination(root: &Path, name: &str) -> PathBuf {
+    let nonce = staging_nonce();
+    root.join(format!(".pack-stage-{name}-{}-{nonce}", std::process::id()))
+}
+
+fn remove_staging_directory(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot remove staging directory {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn clone_pinned(url: &str, pin: &str, destination: &Path, allow_local: bool) -> Result<(), String> {
+    validate_pinned_source_inner(url, pin, allow_local)?;
     if destination.exists() {
         return Err(format!("{} already exists", destination.display()));
     }
@@ -462,7 +504,11 @@ fn clone_pinned(url: &str, pin: &str, destination: &Path) -> Result<(), String> 
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let clone = Command::new("git")
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .arg("clone")
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .arg("--quiet")
         .arg("--no-checkout")
         .arg(url)
@@ -475,6 +521,8 @@ fn clone_pinned(url: &str, pin: &str, destination: &Path) -> Result<(), String> 
     let checkout = Command::new("git")
         .arg("-C")
         .arg(destination)
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .arg("checkout")
         .arg("--quiet")
         .arg(pin)
@@ -646,7 +694,7 @@ pub fn install_skill_verified(
         return Err(format!("{} already exists", destination.display()));
     }
     let staging = staging_destination(&root, &name);
-    if let Err(error) = clone_pinned(url, pin, &staging) {
+    if let Err(error) = clone_pinned(url, pin, &staging, false) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -997,6 +1045,62 @@ pub fn persist_plugin_enabled(state_path: &Path, name: &str, enabled: bool) -> R
     })
 }
 
+fn enabled_names_from(value: &Value) -> Vec<String> {
+    value["enabled"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Read the old manifest's enabled state and migrate it to the new manifest
+/// name under one cross-process state lock. Returns whether the old manifest
+/// was enabled when the migration ran.
+pub(crate) fn migrate_plugin_enabled_state(
+    state_path: &Path,
+    old_manifest: &str,
+    new_manifest: &str,
+) -> Result<bool, String> {
+    let mut was_enabled = false;
+    update_plugin_state_document(state_path, |value| {
+        let mut names = enabled_names_from(value);
+        was_enabled = names.iter().any(|item| item == old_manifest);
+        names.retain(|item| item != old_manifest && item != new_manifest);
+        if was_enabled {
+            names.push(new_manifest.to_string());
+        }
+        value["enabled"] = json!(names);
+    })?;
+    Ok(was_enabled)
+}
+
+/// Restore enabled state after rolling back a manifest rename. If the new
+/// manifest name is enabled, the old manifest name is re-enabled; in every
+/// case the new name is cleared so an interrupted migration cannot leave a
+/// stale entry behind.
+pub(crate) fn rollback_plugin_enabled_migration(
+    state_path: &Path,
+    old_manifest: &str,
+    new_manifest: &str,
+) -> Result<(), String> {
+    if old_manifest == new_manifest {
+        return Ok(());
+    }
+    update_plugin_state_document(state_path, |value| {
+        let mut names = enabled_names_from(value);
+        let new_enabled = names.iter().any(|item| item == new_manifest);
+        names.retain(|item| item != new_manifest);
+        if new_enabled && !names.iter().any(|item| item == old_manifest) {
+            names.push(old_manifest.to_string());
+        }
+        value["enabled"] = json!(names);
+    })
+}
+
 /// Enable or disable a discovered user plugin.
 ///
 /// # Errors
@@ -1073,6 +1177,132 @@ pub fn install_plugin(url: &str, pin: &str, workspace: Option<&Path>) -> Result<
     install_plugin_verified(url, pin, workspace, None, None)
 }
 
+fn populate_plugin_staging(
+    url: &str,
+    pin: &str,
+    staging: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    allow_local: bool,
+) -> Result<(), String> {
+    clone_pinned(url, pin, staging, allow_local)?;
+    reject_symlinks(staging)?;
+    validate_staged_plugin(staging)?;
+    verify_plugin_pin(staging, expected_version, expected_sha256)
+}
+
+fn install_plugin_verified_into(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    allow_local: bool,
+) -> Result<PathBuf, String> {
+    let name = repository_name(url)?;
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let destination = root.join(&name);
+    if !destination.starts_with(root) {
+        return Err("plugin destination escapes the plugins root".to_string());
+    }
+    if destination.exists() {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    let staging = staging_destination(root, &name);
+    if let Err(error) = populate_plugin_staging(
+        url,
+        pin,
+        &staging,
+        expected_version,
+        expected_sha256,
+        allow_local,
+    ) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, &destination) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("install finalization failed: {error}"));
+    }
+    Ok(destination)
+}
+
+/// A plugin cloned and verified in a hidden staging directory before it is
+/// swapped into the plugin root.
+pub(crate) struct StagedPlugin {
+    /// Hidden staging directory holding the verified plugin.
+    pub staging: PathBuf,
+    /// Final plugin directory inside the plugin root.
+    pub destination: PathBuf,
+}
+
+fn stage_plugin_verified_in(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    allow_local: bool,
+) -> Result<StagedPlugin, String> {
+    let name = repository_name(url)?;
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let destination = root.join(&name);
+    if !destination.starts_with(root) {
+        return Err("plugin destination escapes the plugins root".to_string());
+    }
+    let staging = pack_staging_destination(root, &name);
+    if let Err(error) = populate_plugin_staging(
+        url,
+        pin,
+        &staging,
+        expected_version,
+        expected_sha256,
+        allow_local,
+    ) {
+        return Err(match remove_staging_directory(&staging) {
+            Ok(()) => error,
+            Err(cleanup_error) => {
+                format!("{error}; additionally failed to clean staging: {cleanup_error}")
+            }
+        });
+    }
+    Ok(StagedPlugin {
+        staging,
+        destination,
+    })
+}
+
+/// Clone and verify a plugin into a hidden staging directory under `root`.
+///
+/// Used by the signed pack catalog update flow so the live plugin directory
+/// stays untouched until the replacement is fully verified.
+///
+/// # Errors
+///
+/// Returns a validation, pin, or Git error.
+pub(crate) fn stage_plugin_verified_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<StagedPlugin, String> {
+    stage_plugin_verified_in(url, pin, root, expected_version, expected_sha256, false)
+}
+
+/// Local-filesystem variant of [`stage_plugin_verified_at`] used only by
+/// unit-test fixtures. Production builds never accept `file://` or local paths.
+#[cfg(test)]
+pub(crate) fn stage_plugin_verified_local_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<StagedPlugin, String> {
+    stage_plugin_verified_in(url, pin, root, expected_version, expected_sha256, true)
+}
+
 /// Install a plugin with optional version and SHA-256 pin verification.
 ///
 /// # Errors
@@ -1085,41 +1315,144 @@ pub fn install_plugin_verified(
     expected_version: Option<&str>,
     expected_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let name = repository_name(url)?;
     let root = workspace.map_or_else(
         || config_dir().join("plugins"),
         |path| path.join(".fcode").join("plugins"),
     );
-    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let destination = root.join(&name);
-    if !destination.starts_with(&root) {
-        return Err("plugin destination escapes the plugins root".to_string());
+    install_plugin_verified_into(url, pin, &root, expected_version, expected_sha256, false)
+}
+
+/// Install a user-scoped plugin into an explicit plugin root.
+///
+/// Used by the signed pack catalog flow, which resolves the config directory
+/// once and never falls back to non-HTTPS sources.
+///
+/// # Errors
+///
+/// Returns a validation or Git error.
+pub(crate) fn install_plugin_verified_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    install_plugin_verified_into(url, pin, root, expected_version, expected_sha256, false)
+}
+
+/// Local-filesystem variant of [`install_plugin_verified_at`] used only by
+/// unit-test fixtures. Production builds never accept `file://` or local paths.
+#[cfg(test)]
+pub(crate) fn install_plugin_verified_local_at(
+    url: &str,
+    pin: &str,
+    root: &Path,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    install_plugin_verified_into(url, pin, root, expected_version, expected_sha256, true)
+}
+
+fn resolve_absent_user_plugin_root(
+    canonical_user: &Path,
+    installed_path: &Path,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if installed_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
     }
-    if destination.exists() {
-        return Err(format!("{} already exists", destination.display()));
+    let mut cursor = installed_path.to_path_buf();
+    if cursor.is_relative() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        cursor = cwd.join(cursor);
     }
-    let staging = staging_destination(&root, &name);
-    if let Err(error) = clone_pinned(url, pin, &staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name().map(|value| value.to_os_string()) else {
+                    return Err(
+                        "plugin root is not a safe user-scoped plugin directory".to_string()
+                    );
+                };
+                missing.push(name);
+                let Some(parent) = cursor.parent() else {
+                    return Err(
+                        "plugin root is not a safe user-scoped plugin directory".to_string()
+                    );
+                };
+                if parent == cursor {
+                    return Err(
+                        "plugin root is not a safe user-scoped plugin directory".to_string()
+                    );
+                }
+                cursor = parent.to_path_buf();
+            }
+            Err(error) => return Err(format!("cannot inspect plugin directory: {error}")),
+        }
     }
-    if let Err(error) = reject_symlinks(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
+    let canonical_ancestor =
+        dunce::canonicalize(&cursor).map_err(|error| format!("invalid plugin root: {error}"))?;
+    if !canonical_ancestor.starts_with(canonical_user) {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
     }
-    if let Err(error) = validate_staged_plugin(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
+    let mut resolved = canonical_ancestor;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
     }
-    if let Err(error) = verify_plugin_pin(&staging, expected_version, expected_sha256) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
+    if resolved == canonical_user || !resolved.starts_with(canonical_user) {
+        return Err("plugin root is not a safe user-scoped plugin directory".to_string());
     }
-    if let Err(error) = std::fs::rename(&staging, &destination) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("install finalization failed: {error}"));
+    Ok(resolved)
+}
+
+/// Remove a recorded user plugin directory and clear its enabled state.
+///
+/// The removal is bound to the recorded installation path instead of a
+/// manifest-name lookup, so broken packs can still be removed and a duplicate
+/// plugin name can never redirect deletion. Only a canonical directory strictly
+/// inside the user plugin root can be removed, and symlinked plugin roots are
+/// refused. When the recorded directory is already absent, the state is still
+/// cleared so a retried removal can finish metadata cleanup.
+///
+/// # Errors
+///
+/// Returns an error when the recorded path is unsafe or cannot be removed.
+pub(crate) fn remove_user_plugin_in(
+    user_root: &Path,
+    state_path: &Path,
+    installed_path: &Path,
+    manifest_name: &str,
+) -> Result<PathBuf, String> {
+    let canonical_user =
+        dunce::canonicalize(user_root).map_err(|error| format!("invalid plugins root: {error}"))?;
+    match std::fs::symlink_metadata(installed_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+            }
+            let canonical_root = dunce::canonicalize(installed_path)
+                .map_err(|error| format!("invalid plugin root: {error}"))?;
+            if canonical_root == canonical_user || !canonical_root.starts_with(&canonical_user) {
+                return Err("plugin root is not a safe user-scoped plugin directory".to_string());
+            }
+            persist_plugin_enabled(state_path, manifest_name, false)?;
+            std::fs::remove_dir_all(&canonical_root)
+                .map_err(|error| format!("remove plugin directory: {error}"))?;
+            Ok(canonical_root)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let resolved = resolve_absent_user_plugin_root(&canonical_user, installed_path)?;
+            persist_plugin_enabled(state_path, manifest_name, false)?;
+            Ok(resolved)
+        }
+        Err(error) => Err(format!("cannot inspect plugin directory: {error}")),
     }
-    Ok(destination)
 }
 
 /// One built-in connector template.
