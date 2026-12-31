@@ -5,7 +5,9 @@
 //! external MCP tool discovery/invocation, structured events, and teardown.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State;
@@ -636,4 +638,554 @@ async fn approval_required_rejects_untrusted_static_stdio_mcp_before_spawn() {
     let _ = std::fs::remove_file(&static_path);
     assert_eq!(status, StatusCode::BAD_REQUEST, "create: {created}");
     assert_eq!(created["code"], json!("mcp_trust_required"));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MockCacheMode {
+    Online,
+    Offline,
+    Hang,
+}
+
+struct MockCacheMcpState {
+    mode: Mutex<MockCacheMode>,
+    schema: Mutex<Value>,
+    requests: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+async fn mock_cache_mcp_handler(
+    State(state): State<Arc<MockCacheMcpState>>,
+    Json(message): Json<Value>,
+) -> Response {
+    state.requests.fetch_add(1, Ordering::SeqCst);
+    let mode = *state.mode.lock().expect("mock mode");
+    match mode {
+        MockCacheMode::Offline => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "offline").into_response();
+        }
+        MockCacheMode::Hang => {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return (StatusCode::SERVICE_UNAVAILABLE, "hang").into_response();
+        }
+        MockCacheMode::Online => {}
+    }
+    let method = message["method"].as_str().unwrap_or_default();
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    match method {
+        "initialize" => json_response(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-cache", "version": "1.0.0"}
+            }
+        })),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            let schema = state.schema.lock().expect("schema").clone();
+            json_response(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "echo",
+                        "description": "Echo from mock cache server",
+                        "inputSchema": schema
+                    }]
+                }
+            }))
+        }
+        "tools/call" => {
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            let text = message["params"]["arguments"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            json_response(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{"type": "text", "text": format!("mock echoed: {text}")}]
+                }
+            }))
+        }
+        _ => json_response(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "method not found"}
+        })),
+    }
+}
+
+async fn spawn_mock_cache_mcp() -> (String, Arc<MockCacheMcpState>) {
+    let state = Arc::new(MockCacheMcpState {
+        mode: Mutex::new(MockCacheMode::Online),
+        schema: Mutex::new(json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"]
+        })),
+        requests: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let app = Router::new()
+        .route("/mcp", post(mock_cache_mcp_handler))
+        .with_state(Arc::clone(&state));
+    (format!("{}/mcp", spawn_http(app).await), state)
+}
+
+fn write_static_mcp_server(state: &DaemonState, server: Value) {
+    let path = state.mcp_config_file.clone();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create mcp config parent");
+    }
+    std::fs::write(&path, json!({"servers": [server]}).to_string()).expect("write mcp.json");
+}
+
+fn static_http_server(url: &str, disabled_echo: bool) -> Value {
+    let mut server = json!({
+        "name": "cachefake",
+        "transport": "streamable_http",
+        "url": url,
+        "timeout_ms": 500,
+        "trusted": true,
+        "auth_mode": "bearer",
+        "bearer_token": "super-secret-token"
+    });
+    if disabled_echo {
+        server["disabled_tools"] = json!(["echo"]);
+    }
+    server
+}
+
+async fn create_static_session(app: &Router) -> (StatusCode, Value) {
+    let cwd = std::env::temp_dir();
+    request_json(
+        app,
+        "POST",
+        "/api/v1/sessions",
+        Some(json!({
+            "cwd": cwd.display().to_string(),
+            "model": "mock/model-x",
+            "runtime_mode": "auto"
+        })),
+    )
+    .await
+}
+
+async fn wait_for_tool(
+    mcp: &Arc<McpSessionRegistry>,
+    session: fcode_protocol::SessionId,
+    tool: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if mcp
+            .tool_definitions(session)
+            .iter()
+            .any(|descriptor| descriptor.name == tool)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_server_status(
+    mcp: &Arc<McpSessionRegistry>,
+    session: fcode_protocol::SessionId,
+    expected: &str,
+    timeout: Duration,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(view) = mcp.session_view(session)
+            && let Some(server) = view.servers.first()
+            && server["status"] == expected
+        {
+            return server.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for MCP server status `{expected}`"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reuse() {
+    let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
+    let (url, mock) = spawn_mock_cache_mcp().await;
+    write_static_mcp_server(&state, static_http_server(&url, false));
+
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    let session_one =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    assert!(
+        wait_for_tool(
+            &state.mcp,
+            session_one,
+            "mcp__cachefake__echo",
+            Duration::from_secs(5)
+        )
+        .await,
+        "background discovery did not expose the tool"
+    );
+    wait_for_server_status(&state.mcp, session_one, "connected", Duration::from_secs(5)).await;
+
+    let cache_path = fcode_daemon::mcp_session::manifest_cache_path_for(&state.mcp_config_file);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cache_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cache_text = std::fs::read_to_string(&cache_path).expect("manifest cache written");
+    assert!(
+        !cache_text.contains("super-secret-token"),
+        "cache must not store bearer tokens in plain text"
+    );
+    let cache_json: Value = serde_json::from_str(&cache_text).expect("cache json");
+    let entry = &cache_json["cachefake"];
+    assert_eq!(entry["server_fingerprint"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        entry["tools"][0]["input_schema"]["properties"]["text"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        entry["tools"][0]["description"],
+        json!("Echo from mock cache server")
+    );
+
+    *mock.mode.lock().expect("mode") = MockCacheMode::Offline;
+    let started = Instant::now();
+    let (status, created) = create_static_session(&app).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "offline create failed: {created}");
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "session creation waited for the offline server: {elapsed:?}"
+    );
+    assert_eq!(created["mcp"]["tool_count"], json!(1));
+    let session_two =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    assert!(
+        state
+            .mcp
+            .tool_definitions(session_two)
+            .iter()
+            .any(|descriptor| descriptor.name == "mcp__cachefake__echo"),
+        "cached tool must be exposed immediately while offline"
+    );
+    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(5)).await;
+    assert_eq!(
+        state
+            .mcp
+            .session_view(session_two)
+            .expect("view")
+            .tool_count,
+        1
+    );
+
+    let before_retry = mock.requests.load(Ordering::SeqCst);
+    let error = state
+        .mcp
+        .call_tool(
+            session_two,
+            "mcp__cachefake__echo",
+            json!({"text": "offline"}),
+        )
+        .await
+        .expect_err("offline lazy reconnect must fail");
+    let attempts = mock.requests.load(Ordering::SeqCst) - before_retry;
+    assert_eq!(attempts, 3, "lazy reconnect must be bounded: {error}");
+    assert!(
+        error.contains("failed to connect after 3 attempts"),
+        "unexpected offline error: {error}"
+    );
+
+    *mock.mode.lock().expect("mode") = MockCacheMode::Online;
+    let output = state
+        .mcp
+        .call_tool(session_two, "mcp__cachefake__echo", json!({"text": "hi"}))
+        .await
+        .expect("lazy reconnect should recover");
+    assert_eq!(output, "mock echoed: hi");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    wait_for_server_status(&state.mcp, session_two, "connected", Duration::from_secs(5)).await;
+
+    // A cached schema that changed on the server must fail before dispatch,
+    // refresh the manifest, and then allow a retry with the new schema.
+    *mock.mode.lock().expect("mode") = MockCacheMode::Offline;
+    let (_, created) = create_static_session(&app).await;
+    let session_three =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(&state.mcp, session_three, "error", Duration::from_secs(5)).await;
+    *mock.schema.lock().expect("schema") = json!({
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "mode": {"type": "string"}
+        },
+        "required": ["text"]
+    });
+    *mock.mode.lock().expect("mode") = MockCacheMode::Online;
+    let calls_before = mock.calls.load(Ordering::SeqCst);
+    let stale_error = state
+        .mcp
+        .call_tool(
+            session_three,
+            "mcp__cachefake__echo",
+            json!({"text": "stale"}),
+        )
+        .await
+        .expect_err("changed cached schema must not dispatch");
+    assert!(
+        stale_error.contains("cached manifest is stale"),
+        "unexpected schema error: {stale_error}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        calls_before,
+        "stale schema must not invoke the tool"
+    );
+    let refreshed = state.mcp.tool_definitions(session_three);
+    assert_eq!(
+        refreshed[0].parameters["properties"]["mode"]["type"],
+        json!("string")
+    );
+    let output = state
+        .mcp
+        .call_tool(
+            session_three,
+            "mcp__cachefake__echo",
+            json!({"text": "fresh"}),
+        )
+        .await
+        .expect("refreshed schema should dispatch");
+    assert_eq!(output, "mock echoed: fresh");
+
+    // Disabled tools are hidden, rejected before reconnect, and a toggle-only
+    // config change still reuses the cached full manifest.
+    *mock.mode.lock().expect("mode") = MockCacheMode::Offline;
+    write_static_mcp_server(&state, static_http_server(&url, true));
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "disabled create failed: {created}");
+    assert_eq!(created["mcp"]["tool_count"], json!(0));
+    assert_eq!(created["mcp"]["servers"][0]["disabled_count"], json!(1));
+    let session_four =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    assert!(state.mcp.tool_definitions(session_four).is_empty());
+    wait_for_server_status(&state.mcp, session_four, "error", Duration::from_secs(5)).await;
+    let before_disabled_call = mock.requests.load(Ordering::SeqCst);
+    let disabled_error = state
+        .mcp
+        .call_tool(session_four, "mcp__cachefake__echo", json!({"text": "no"}))
+        .await
+        .expect_err("disabled tool call must be rejected");
+    assert!(
+        disabled_error.contains("disabled"),
+        "unexpected disabled error: {disabled_error}"
+    );
+    assert_eq!(
+        mock.requests.load(Ordering::SeqCst),
+        before_disabled_call,
+        "disabled tools must be rejected before any reconnect"
+    );
+
+    write_static_mcp_server(&state, static_http_server(&url, false));
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "re-enabled create failed: {created}"
+    );
+    assert_eq!(
+        created["mcp"]["tool_count"],
+        json!(1),
+        "re-enabling a tool must work from the cached full manifest while offline"
+    );
+    let session_five =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    assert!(
+        state
+            .mcp
+            .tool_definitions(session_five)
+            .iter()
+            .any(|descriptor| descriptor.name == "mcp__cachefake__echo")
+    );
+}
+
+#[tokio::test]
+async fn hanging_static_server_does_not_block_startup_or_teardown() {
+    let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
+    let (url, mock) = spawn_mock_cache_mcp().await;
+    *mock.mode.lock().expect("mode") = MockCacheMode::Hang;
+    write_static_mcp_server(&state, static_http_server(&url, false));
+
+    let started = Instant::now();
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "startup blocked on a hanging server: {:?}",
+        started.elapsed()
+    );
+    let session_id = created["session"]["id"].as_str().expect("id").to_string();
+    let session = fcode_protocol::SessionId::from_str(&session_id).expect("uuid");
+    assert!(state.mcp.session_view(session).is_some());
+
+    let end_started = Instant::now();
+    let (status, outcome) = request_json(
+        &app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/end"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "end failed: {outcome}");
+    assert!(
+        end_started.elapsed() < Duration::from_millis(700),
+        "teardown waited for the pending connection: {:?}",
+        end_started.elapsed()
+    );
+    assert!(state.mcp.session_view(session).is_none());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        state.mcp.session_view(session).is_none(),
+        "a cancelled background connection must not resurrect the session"
+    );
+}
+
+#[cfg(unix)]
+const MOCK_STDIO_MCP_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock-stdio","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"stdio_echo","description":"Echo from mock stdio","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"stdio echoed"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_stdio_mock_server_uses_cache_while_offline_and_reconnects_lazily() {
+    let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
+    let parent = state
+        .mcp_config_file
+        .parent()
+        .expect("config parent")
+        .to_path_buf();
+    std::fs::create_dir_all(&parent).expect("config dir");
+    let script_path = parent.join("mock_mcp_stdio.sh");
+    std::fs::write(&script_path, MOCK_STDIO_MCP_SCRIPT).expect("write mock script");
+    write_static_mcp_server(
+        &state,
+        json!({
+            "name": "stdiomock",
+            "transport": "stdio",
+            "command": "/bin/sh",
+            "args": [script_path.display().to_string()],
+            "timeout_ms": 1500,
+            "trusted": true
+        }),
+    );
+
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    let session_one =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    assert!(
+        wait_for_tool(
+            &state.mcp,
+            session_one,
+            "mcp__stdiomock__stdio_echo",
+            Duration::from_secs(5)
+        )
+        .await,
+        "mock stdio discovery did not complete"
+    );
+    let output = state
+        .mcp
+        .call_tool(
+            session_one,
+            "mcp__stdiomock__stdio_echo",
+            json!({"text": "hi"}),
+        )
+        .await
+        .expect("stdio call");
+    assert_eq!(output, "stdio echoed");
+    let cache_path = fcode_daemon::mcp_session::manifest_cache_path_for(&state.mcp_config_file);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cache_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cache_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache_path).expect("cache"))
+            .expect("cache json");
+    assert_eq!(
+        cache_json["stdiomock"]["tools"][0]["name"],
+        json!("stdio_echo")
+    );
+    assert_eq!(
+        cache_json["stdiomock"]["tools"][0]["input_schema"]["properties"]["text"]["type"],
+        json!("string")
+    );
+
+    // Same command and args, but the mock server now exits immediately: the
+    // connection fingerprint still matches, so the cached manifest is reused.
+    std::fs::write(&script_path, "#!/bin/sh\nexit 1\n").expect("offline script");
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "offline create failed: {created}");
+    assert_eq!(created["mcp"]["tool_count"], json!(1));
+    let session_two =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(5)).await;
+    let error = state
+        .mcp
+        .call_tool(
+            session_two,
+            "mcp__stdiomock__stdio_echo",
+            json!({"text": "hi"}),
+        )
+        .await
+        .expect_err("offline stdio lazy reconnect must fail");
+    assert!(
+        error.contains("failed to connect after 3 attempts"),
+        "unexpected stdio error: {error}"
+    );
+
+    std::fs::write(&script_path, MOCK_STDIO_MCP_SCRIPT).expect("restore script");
+    let output = state
+        .mcp
+        .call_tool(
+            session_two,
+            "mcp__stdiomock__stdio_echo",
+            json!({"text": "hi"}),
+        )
+        .await
+        .expect("stdio lazy reconnect should recover");
+    assert_eq!(output, "stdio echoed");
 }

@@ -11,16 +11,30 @@
 //! shared dispatcher. Every session tears down its clients when it ends.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use fcode_mcp::{ExternalMcpTool, McpClient, McpClientError, McpServerConfig};
 use fcode_protocol::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Maximum connection attempts for one background or lazy reconnect operation.
+pub const MAX_CONNECT_ATTEMPTS: usize = 3;
+/// Per-registry limit on concurrent background MCP connections.
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+/// Cached MCP manifests older than this are ignored on startup.
+const MANIFEST_CACHE_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// Maximum tolerated clock skew for cached manifest timestamps.
+const MANIFEST_CACHE_FUTURE_SKEW_SECONDS: i64 = 5 * 60;
+/// Serializes read-modify-write cycles for the shared manifest cache file.
+static MANIFEST_CACHE_WRITE_LOCK: StdMutex<()> = StdMutex::new(());
 
 /// One tool descriptor exposed to the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,9 +59,18 @@ struct ServerEntry {
     config: McpServerConfig,
     trusted: AtomicBool,
     ephemeral: bool,
-    client: Mutex<McpClient>,
+    client: Mutex<Option<McpClient>>,
+    connect_gate: Mutex<()>,
+    connected: AtomicBool,
     tools: std::sync::RwLock<Vec<NamespacedTool>>,
     reconnect_error: std::sync::RwLock<Option<String>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for ServerEntry {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 fn is_tool_disabled(config: &McpServerConfig, tool: &NamespacedTool) -> bool {
@@ -64,7 +87,10 @@ pub struct CachedMcpManifest {
     pub server: String,
     /// RFC3339 update timestamp.
     pub updated_at: String,
-    /// Tool descriptors (`name`, `description`, `schema_sha256`).
+    /// SHA-256 fingerprint of the server connection settings (never secrets in plain text).
+    #[serde(default)]
+    pub server_fingerprint: String,
+    /// Tool descriptors (`name`, `description`, `schema_sha256`, `input_schema`).
     pub tools: Vec<CachedMcpTool>,
 }
 
@@ -77,6 +103,9 @@ pub struct CachedMcpTool {
     pub description: String,
     /// SHA-256 hex digest of the canonicalized JSON input schema.
     pub schema_sha256: String,
+    /// Complete JSON input schema advertised by the server.
+    #[serde(default)]
+    pub input_schema: Value,
 }
 
 fn schema_digest(value: &Value) -> String {
@@ -91,6 +120,131 @@ fn schema_digest(value: &Value) -> String {
     hex
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Compute the stable manifest-cache fingerprint for one server connection.
+///
+/// Only connection settings participate, so toggling `enabled`, `trusted`, or
+/// `disabled_tools` keeps cached manifests reusable. Secret values are hashed
+/// with the rest of the settings and never stored in plain text.
+#[must_use]
+pub fn server_fingerprint(config: &McpServerConfig) -> String {
+    let mut env = BTreeMap::new();
+    for (key, value) in &config.env {
+        env.insert(key.clone(), schema_digest(&json!(value)));
+    }
+    let mut headers = BTreeMap::new();
+    for (key, value) in &config.headers {
+        headers.insert(key.clone(), schema_digest(&json!(value)));
+    }
+    let body = json!({
+        "name": config.name,
+        "transport": config.transport,
+        "command": config.command,
+        "args": config.args,
+        "cwd": config.cwd,
+        "env": env,
+        "url": config.url,
+        "headers": headers,
+        "bearer_token_sha256": config.bearer_token.as_deref().map(|token| sha256_hex(token.as_bytes())),
+    });
+    schema_digest(&body)
+}
+
+/// Cache file next to the static `mcp.json` path.
+#[must_use]
+pub fn manifest_cache_path_for(mcp_config_file: &Path) -> PathBuf {
+    mcp_config_file.with_file_name("mcp_manifest_cache.json")
+}
+
+fn cached_tool_is_valid(tool: &CachedMcpTool) -> bool {
+    !tool.name.trim().is_empty()
+        && tool.schema_sha256.len() == 64
+        && tool
+            .schema_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        && tool.input_schema.is_object()
+        && tool.schema_sha256 == schema_digest(&tool.input_schema)
+}
+
+fn cached_manifest_is_valid(server: &str, manifest: &CachedMcpManifest) -> bool {
+    if server.trim().is_empty() || manifest.server != server {
+        return false;
+    }
+    if manifest.server_fingerprint.is_empty() {
+        return false;
+    }
+    let Ok(updated_at) = manifest.updated_at.parse::<jiff::Timestamp>() else {
+        return false;
+    };
+    let now = jiff::Timestamp::now().as_second();
+    let updated = updated_at.as_second();
+    if updated > now + MANIFEST_CACHE_FUTURE_SKEW_SECONDS {
+        return false;
+    }
+    if now.saturating_sub(updated) > MANIFEST_CACHE_TTL_SECONDS {
+        return false;
+    }
+    let mut names = HashSet::new();
+    manifest
+        .tools
+        .iter()
+        .all(|tool| names.insert(tool.name.clone()) && cached_tool_is_valid(tool))
+}
+
+fn write_manifest_cache_entry(
+    cache_path: &Path,
+    server: &str,
+    server_fingerprint: String,
+    tools: Vec<CachedMcpTool>,
+) -> Result<(), String> {
+    let _guard = MANIFEST_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut entries = load_manifest_cache(cache_path);
+    entries.insert(
+        server.to_string(),
+        CachedMcpManifest {
+            server: server.to_string(),
+            updated_at: jiff::Timestamp::now().to_string(),
+            server_fingerprint,
+            tools,
+        },
+    );
+    if let Some(parent) = cache_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let file_name = cache_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("mcp_manifest_cache.json");
+    let tmp = cache_path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let body = serde_json::to_vec_pretty(&entries).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    if let Err(error) = std::fs::rename(&tmp, cache_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 /// Persist discovered MCP tool metadata under `cache_path` atomically.
 ///
 /// # Errors
@@ -101,39 +255,56 @@ pub fn persist_manifest_cache(
     server: &str,
     tools: &[McpToolDescriptor],
 ) -> Result<(), String> {
-    let mut entries = load_manifest_cache(cache_path);
-    entries.insert(
-        server.to_string(),
-        CachedMcpManifest {
-            server: server.to_string(),
-            updated_at: jiff::Timestamp::now().to_string(),
-            tools: tools
-                .iter()
-                .map(|tool| CachedMcpTool {
-                    name: tool.name.clone(),
-                    description: tool.description.clone(),
-                    schema_sha256: schema_digest(&tool.parameters),
-                })
-                .collect(),
-        },
-    );
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let tmp = cache_path.with_extension("json.tmp");
-    let body = serde_json::to_vec_pretty(&entries).map_err(|error| error.to_string())?;
-    std::fs::write(&tmp, body).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, cache_path).map_err(|error| error.to_string())?;
-    Ok(())
+    let legacy_fingerprint = schema_digest(&json!({"legacy_server": server}));
+    write_manifest_cache_entry(
+        cache_path,
+        server,
+        legacy_fingerprint,
+        tools
+            .iter()
+            .map(|tool| CachedMcpTool {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                schema_sha256: schema_digest(&tool.parameters),
+                input_schema: tool.parameters.clone(),
+            })
+            .collect(),
+    )
 }
 
-/// Load persisted MCP tool manifests (returns empty map on missing or corrupt file).
+fn persist_namespaced_manifest_cache(
+    cache_path: &Path,
+    config: &McpServerConfig,
+    tools: &[NamespacedTool],
+) -> Result<(), String> {
+    write_manifest_cache_entry(
+        cache_path,
+        &config.name,
+        server_fingerprint(config),
+        tools
+            .iter()
+            .map(|tool| CachedMcpTool {
+                name: tool.original.clone(),
+                description: tool.description.clone(),
+                schema_sha256: schema_digest(&tool.parameters),
+                input_schema: tool.parameters.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// Load persisted MCP tool manifests, dropping stale or corrupt entries.
 #[must_use]
 pub fn load_manifest_cache(cache_path: &Path) -> BTreeMap<String, CachedMcpManifest> {
     let Ok(raw) = std::fs::read_to_string(cache_path) else {
         return BTreeMap::new();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let parsed: BTreeMap<String, CachedMcpManifest> =
+        serde_json::from_str(&raw).unwrap_or_default();
+    parsed
+        .into_iter()
+        .filter(|(server, manifest)| cached_manifest_is_valid(server, manifest))
+        .collect()
 }
 
 #[derive(Default)]
@@ -158,8 +329,11 @@ impl ConnectCleanup {
     async fn close_all(&mut self) {
         self.armed = false;
         for entry in std::mem::take(&mut self.entries) {
+            entry.cancel.cancel();
             let mut guard = entry.client.lock().await;
-            guard.close().await;
+            if let Some(mut client) = guard.take() {
+                client.close().await;
+            }
         }
     }
 }
@@ -174,8 +348,11 @@ impl Drop for ConnectCleanup {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 for entry in entries {
+                    entry.cancel.cancel();
                     let mut guard = entry.client.lock().await;
-                    guard.close().await;
+                    if let Some(mut client) = guard.take() {
+                        client.close().await;
+                    }
                 }
             });
         }
@@ -198,9 +375,20 @@ pub struct SessionMcpView {
 }
 
 /// Thread-safe registry of per-session external MCP clients.
-#[derive(Default)]
 pub struct McpSessionRegistry {
-    sessions: RwLock<HashMap<SessionId, SessionEntry>>,
+    sessions: Arc<RwLock<HashMap<SessionId, SessionEntry>>>,
+    manifest_cache_path: RwLock<Option<PathBuf>>,
+    connect_limiter: Arc<Semaphore>,
+}
+
+impl Default for McpSessionRegistry {
+    fn default() -> Self {
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            manifest_cache_path: RwLock::new(None),
+            connect_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+        }
+    }
 }
 
 impl std::fmt::Debug for McpSessionRegistry {
@@ -220,11 +408,35 @@ impl McpSessionRegistry {
         Arc::new(Self::default())
     }
 
+    /// Configure where discovered tool manifests are cached across sessions.
+    pub fn set_manifest_cache_path(&self, path: PathBuf) {
+        *self
+            .manifest_cache_path
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
+    }
+
+    /// Configure where discovered tool manifests are cached across sessions.
+    #[must_use]
+    pub fn with_manifest_cache_path(self: Arc<Self>, path: PathBuf) -> Arc<Self> {
+        self.set_manifest_cache_path(path);
+        self
+    }
+
+    fn manifest_cache_path(&self) -> Option<PathBuf> {
+        self.manifest_cache_path
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Connect servers for a session.
     ///
     /// When `fail_fast` is true the first failure rolls back newly connected
-    /// servers and returns an error. Otherwise failures are skipped (static
-    /// `mcp.json` entries must not break unrelated sessions).
+    /// servers and returns an error. Otherwise (static `mcp.json` entries and
+    /// vertical bridges) cached manifests are exposed immediately and live
+    /// connections run in the background so offline servers never block
+    /// session creation.
     ///
     /// # Errors
     ///
@@ -236,102 +448,183 @@ impl McpSessionRegistry {
         default_trusted: bool,
         fail_fast: bool,
     ) -> Result<SessionMcpView, String> {
+        let cache_path = self.manifest_cache_path();
+        if fail_fast {
+            return self
+                .connect_servers_fail_fast(
+                    session_id,
+                    configs,
+                    default_trusted,
+                    cache_path.as_deref(),
+                )
+                .await;
+        }
+        let cached = cache_path
+            .as_deref()
+            .map(load_manifest_cache)
+            .unwrap_or_default();
         let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
-        let mut failed: Vec<(String, String)> = Vec::new();
-        let mut connected_names: HashSet<String> = HashSet::new();
-        let mut cleanup = ConnectCleanup::new();
         for config in configs {
             if !config.enabled {
                 continue;
             }
-            let client = match McpClient::connect(config.clone()).await {
-                Ok(client) => client,
-                Err(error) => {
-                    let message =
-                        format!("MCP server `{}` failed to connect: {error}", config.name);
-                    if fail_fast {
-                        cleanup.close_all().await;
-                        return Err(message);
-                    }
-                    tracing::warn!(
-                        server = config.name.as_str(),
-                        %error,
-                        "skipping unavailable static MCP server"
-                    );
-                    failed.push((config.name.clone(), error.to_string()));
-                    continue;
-                }
-            };
-            connected_names.insert(config.name.clone());
-            let tools = client.tools().to_vec();
             let trusted = config.trusted.unwrap_or(default_trusted);
+            let expected_fingerprint = server_fingerprint(config);
+            let cached_tools: Vec<ExternalMcpTool> = cached
+                .get(&config.name)
+                .filter(|manifest| manifest.server_fingerprint == expected_fingerprint)
+                .map(|manifest| {
+                    manifest
+                        .tools
+                        .iter()
+                        .map(|tool| ExternalMcpTool {
+                            name: tool.name.clone(),
+                            description: tool.description.clone(),
+                            input_schema: tool.input_schema.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let tools = namespace_tools(
                 &config.name,
-                &tools,
+                &cached_tools,
                 &self.existing_tool_names(session_id, &newly_connected),
             );
             let entry = Arc::new(ServerEntry {
                 config: config.clone(),
                 trusted: AtomicBool::new(trusted),
-                ephemeral: fail_fast,
-                client: Mutex::new(client),
+                ephemeral: false,
+                client: Mutex::new(None),
+                connect_gate: Mutex::new(()),
+                connected: AtomicBool::new(false),
                 tools: std::sync::RwLock::new(tools),
                 reconnect_error: std::sync::RwLock::new(None),
+                cancel: CancellationToken::new(),
             });
-            cleanup.entries.push(Arc::clone(&entry));
             newly_connected.push(entry);
         }
-        if !newly_connected.is_empty() || !failed.is_empty() {
-            let mut replaced = Vec::new();
-            {
-                let mut sessions = self
-                    .sessions
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let entry = sessions.entry(session_id).or_default();
-                for name in &connected_names {
-                    entry.failed_servers.remove(name);
-                }
-                for (name, reason) in failed {
-                    // Keep one authoritative status per server name: if an
-                    // active connection already exists for `name`, record the
-                    // replacement failure on that entry instead of emitting
-                    // duplicate connected+error rows in session_view().
-                    if let Some(existing) = entry
-                        .servers
-                        .iter()
-                        .find(|existing| existing.config.name == name)
-                    {
-                        if let Ok(mut err_slot) = existing.reconnect_error.write() {
-                            *err_slot = Some(reason);
-                        }
-                    } else {
-                        entry.failed_servers.insert(name, reason);
-                    }
-                }
-                for new_entry in newly_connected {
-                    if let Some(index) = entry
-                        .servers
-                        .iter()
-                        .position(|existing| existing.config.name == new_entry.config.name)
-                    {
-                        replaced.push(entry.servers.remove(index));
-                    }
-                    entry.servers.push(new_entry);
-                }
-            }
-            cleanup.disarm();
-            for old in replaced {
-                let mut guard = old.client.lock().await;
-                guard.close().await;
-            }
-        } else {
-            cleanup.disarm();
+        let replaced = self.insert_entries(session_id, &newly_connected);
+        self.dispose_entries(replaced).await;
+        for entry in newly_connected {
+            let sessions = Arc::clone(&self.sessions);
+            let cache_path = cache_path.clone();
+            let limiter = Arc::clone(&self.connect_limiter);
+            tokio::spawn(async move {
+                run_background_connect(sessions, cache_path, limiter, session_id, entry).await;
+            });
         }
         Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
             servers: Vec::new(),
             tool_count: 0,
         }))
+    }
+
+    async fn connect_servers_fail_fast(
+        &self,
+        session_id: SessionId,
+        configs: &[McpServerConfig],
+        default_trusted: bool,
+        cache_path: Option<&Path>,
+    ) -> Result<SessionMcpView, String> {
+        let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
+        let mut cleanup = ConnectCleanup::new();
+        for config in configs {
+            if !config.enabled {
+                continue;
+            }
+            let cancel = CancellationToken::new();
+            let client = match connect_with_retries(config, &cancel).await {
+                Ok(client) => client,
+                Err(error) => {
+                    cleanup.close_all().await;
+                    return Err(format!(
+                        "MCP server `{}` failed to connect: {error}",
+                        config.name
+                    ));
+                }
+            };
+            let trusted = config.trusted.unwrap_or(default_trusted);
+            let tools = namespace_tools(
+                &config.name,
+                client.tools(),
+                &self.existing_tool_names(session_id, &newly_connected),
+            );
+            if let Some(path) = cache_path
+                && let Err(error) = persist_namespaced_manifest_cache(path, config, &tools)
+            {
+                tracing::warn!(
+                    server = config.name.as_str(),
+                    %error,
+                    "failed to persist MCP manifest cache"
+                );
+            }
+            let entry = Arc::new(ServerEntry {
+                config: config.clone(),
+                trusted: AtomicBool::new(trusted),
+                ephemeral: true,
+                client: Mutex::new(Some(client)),
+                connect_gate: Mutex::new(()),
+                connected: AtomicBool::new(true),
+                tools: std::sync::RwLock::new(tools),
+                reconnect_error: std::sync::RwLock::new(None),
+                cancel: CancellationToken::new(),
+            });
+            cleanup.entries.push(Arc::clone(&entry));
+            newly_connected.push(entry);
+        }
+        if newly_connected.is_empty() {
+            cleanup.disarm();
+            return Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
+                servers: Vec::new(),
+                tool_count: 0,
+            }));
+        }
+        let replaced = self.insert_entries(session_id, &newly_connected);
+        cleanup.disarm();
+        self.dispose_entries(replaced).await;
+        Ok(self.session_view(session_id).unwrap_or(SessionMcpView {
+            servers: Vec::new(),
+            tool_count: 0,
+        }))
+    }
+
+    fn insert_entries(
+        &self,
+        session_id: SessionId,
+        new_entries: &[Arc<ServerEntry>],
+    ) -> Vec<Arc<ServerEntry>> {
+        if new_entries.is_empty() {
+            return Vec::new();
+        }
+        let mut replaced = Vec::new();
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = sessions.entry(session_id).or_default();
+        for new_entry in new_entries {
+            entry.failed_servers.remove(&new_entry.config.name);
+            if let Some(index) = entry
+                .servers
+                .iter()
+                .position(|existing| existing.config.name == new_entry.config.name)
+            {
+                replaced.push(entry.servers.remove(index));
+            }
+            entry.servers.push(Arc::clone(new_entry));
+        }
+        replaced
+    }
+
+    async fn dispose_entries(&self, entries: Vec<Arc<ServerEntry>>) {
+        for old in entries {
+            old.cancel.cancel();
+            let mut guard = old.client.lock().await;
+            if let Some(mut client) = guard.take() {
+                client.close().await;
+            }
+            old.connected.store(false, Ordering::SeqCst);
+        }
     }
 
     fn existing_tool_names(
@@ -391,8 +684,12 @@ impl McpSessionRegistry {
             removed
         };
         for server in removed {
+            server.cancel.cancel();
             let mut guard = server.client.lock().await;
-            guard.close().await;
+            if let Some(mut client) = guard.take() {
+                client.close().await;
+            }
+            server.connected.store(false, Ordering::SeqCst);
         }
     }
 
@@ -405,8 +702,12 @@ impl McpSessionRegistry {
             .remove(&session_id);
         if let Some(entry) = removed {
             for server in entry.servers {
+                server.cancel.cancel();
                 let mut guard = server.client.lock().await;
-                guard.close().await;
+                if let Some(mut client) = guard.take() {
+                    client.close().await;
+                }
+                server.connected.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -510,17 +811,53 @@ impl McpSessionRegistry {
                             server.config.name
                         ));
                     }
-                    found = Some((Arc::clone(server), tool.original.clone()));
+                    found = Some((
+                        Arc::clone(server),
+                        tool.original.clone(),
+                        schema_digest(&tool.parameters),
+                    ));
                     break;
                 }
             }
             found
         };
-        let Some((server, original)) = target else {
+        let Some((server, original, expected_schema)) = target else {
             return Err(format!("unknown external MCP tool `{namespaced}`"));
         };
-        let mut client = server.client.lock().await;
-        let first_err = match client.call_tool(&original, arguments.clone()).await {
+        if let Err(error) = self.ensure_server_connected(session_id, &server).await {
+            return Err(format!(
+                "MCP server `{}` tool `{original}`: {error}",
+                server.config.name
+            ));
+        }
+        // If the live manifest no longer contains this tool, or its schema
+        // changed relative to the cached descriptor the caller used, refresh
+        // has already happened in ensure_server_connected; refuse to dispatch
+        // against a mismatched schema.
+        let manifest_mismatch = {
+            let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
+            match guard.iter().find(|tool| tool.original == original) {
+                None => Some("the tool is no longer advertised"),
+                Some(tool) if schema_digest(&tool.parameters) != expected_schema => {
+                    Some("the tool input schema changed")
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(reason) = manifest_mismatch {
+            return Err(format!(
+                "MCP server `{}` tool `{original}`: cached manifest is stale because {reason}; the manifest was refreshed, retry with the updated tool definitions",
+                server.config.name
+            ));
+        }
+        let mut client_guard = server.client.lock().await;
+        let Some(client) = client_guard.as_mut() else {
+            return Err(format!(
+                "MCP server `{}` tool `{original}`: connection is not available",
+                server.config.name
+            ));
+        };
+        let first_err = match client.call_tool(&original, arguments).await {
             Ok(output) => {
                 *server
                     .reconnect_error
@@ -542,18 +879,17 @@ impl McpSessionRegistry {
         }
         // Only reconnect if this exact ServerEntry is still attached to the
         // session (never reopen a server torn down concurrently).
-        let still_attached = {
-            let sessions = self
-                .sessions
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sessions.get(&session_id).is_some_and(|entry| {
-                entry
-                    .servers
-                    .iter()
-                    .any(|current| Arc::ptr_eq(current, &server))
-            })
-        };
+        let still_attached = entry_attached(&self.sessions, session_id, &server);
+        let stale = client_guard.take();
+        drop(client_guard);
+        server.connected.store(false, Ordering::SeqCst);
+        let message = format!("{first_err}; connection will be retried on the next tool call");
+        if still_attached && let Ok(mut err_slot) = server.reconnect_error.write() {
+            *err_slot = Some(message.clone());
+        }
+        if let Some(mut stale) = stale {
+            stale.close().await;
+        }
         if !still_attached {
             return Err(format!(
                 "MCP server `{}` tool `{original}`: {first_err} (server detached during call)",
@@ -564,76 +900,68 @@ impl McpSessionRegistry {
             server = server.config.name.as_str(),
             tool = original.as_str(),
             error = %first_err,
-            "MCP transport dropped; reconnecting for subsequent calls without replaying"
+            "MCP transport dropped; connection cleared for lazy reconnect without replaying"
         );
         // Never replay an in-flight tool invocation automatically after a
         // transport drop: external tools may have side effects and the server
         // may have executed the call before disconnecting.
-        match McpClient::connect(server.config.clone()).await {
+        Err(format!(
+            "MCP server `{}` tool `{original}` failed due to transport drop ({message}). Execution result is unknown and was NOT replayed.",
+            server.config.name
+        ))
+    }
+
+    async fn ensure_server_connected(
+        &self,
+        session_id: SessionId,
+        server: &Arc<ServerEntry>,
+    ) -> Result<(), String> {
+        {
+            let guard = server.client.lock().await;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let _gate = tokio::select! {
+            biased;
+            _ = server.cancel.cancelled() => return Err("server detached".to_string()),
+            guard = server.connect_gate.lock() => guard,
+        };
+        {
+            let guard = server.client.lock().await;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        if server.cancel.is_cancelled() || !entry_attached(&self.sessions, session_id, server) {
+            return Err("server detached during connection".to_string());
+        }
+        match connect_with_retries(&server.config, &server.cancel).await {
             Ok(fresh) => {
-                // Close the stale client BEFORE checking ownership & swapping
-                // atomically under the registry read lock (no await inside the
-                // lock!) so a concurrent disconnect during close() can never
-                // install `fresh` into a detached ServerEntry.
-                client.close().await;
-                let installed = {
-                    let sessions = self
-                        .sessions
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let still_live = sessions.get(&session_id).is_some_and(|entry| {
-                        entry
-                            .servers
-                            .iter()
-                            .any(|current| Arc::ptr_eq(current, &server))
-                    });
-                    if still_live {
-                        let mut other_names = HashSet::new();
-                        if let Some(entry) = sessions.get(&session_id) {
-                            for other in &entry.servers {
-                                if Arc::ptr_eq(other, &server) {
-                                    continue;
-                                }
-                                let guard = other.tools.read().unwrap_or_else(|p| p.into_inner());
-                                for tool in guard.iter() {
-                                    other_names.insert(tool.namespaced.clone());
-                                }
-                            }
-                        }
-                        let refreshed =
-                            namespace_tools(&server.config.name, fresh.tools(), &other_names);
-                        *server.tools.write().unwrap_or_else(|p| p.into_inner()) = refreshed;
-                        *client = fresh;
-                        if let Ok(mut err_slot) = server.reconnect_error.write() {
-                            *err_slot = None;
-                        }
-                        None
-                    } else {
-                        Some(fresh)
-                    }
-                };
-                if let Some(mut rejected) = installed {
-                    rejected.close().await;
-                    Err(format!(
-                        "MCP server `{}` tool `{original}`: {first_err} (server detached before reconnect completed)",
-                        server.config.name
-                    ))
+                let cache_path = self.manifest_cache_path();
+                if install_fresh_client(
+                    &self.sessions,
+                    cache_path.as_deref(),
+                    session_id,
+                    server,
+                    fresh,
+                )
+                .await
+                {
+                    Ok(())
                 } else {
-                    Err(format!(
-                        "MCP server `{}` tool `{original}` failed due to transport drop ({first_err}). Execution result is unknown and was NOT replayed; server reconnected for the next call.",
-                        server.config.name
-                    ))
+                    Err("server detached during connection".to_string())
                 }
             }
-            Err(connect_error) => {
-                let message = format!("{first_err} (reconnect failed: {connect_error})");
-                if let Ok(mut err_slot) = server.reconnect_error.write() {
-                    *err_slot = Some(message.clone());
+            Err(error) => {
+                let message = format!("MCP server `{}` {error}", server.config.name);
+                if !server.cancel.is_cancelled()
+                    && entry_attached(&self.sessions, session_id, server)
+                    && let Ok(mut err_slot) = server.reconnect_error.write()
+                {
+                    *err_slot = Some(message);
                 }
-                Err(format!(
-                    "MCP server `{}` tool `{original}`: {message}",
-                    server.config.name
-                ))
+                Err(error)
             }
         }
     }
@@ -671,7 +999,8 @@ impl McpSessionRegistry {
                 .and_then(|guard| guard.clone());
             let (status, error_field) = match reconnect_error {
                 Some(reason) => ("error", json!(reason)),
-                None => ("connected", Value::Null),
+                None if server.connected.load(Ordering::SeqCst) => ("connected", Value::Null),
+                None => ("connecting", Value::Null),
             };
             let mut row = json!({
                 "name": server.config.name,
@@ -743,6 +1072,162 @@ impl McpSessionRegistry {
             }));
         }
         json!({"sessions": rows})
+    }
+}
+
+fn entry_attached(
+    sessions: &RwLock<HashMap<SessionId, SessionEntry>>,
+    session_id: SessionId,
+    entry: &Arc<ServerEntry>,
+) -> bool {
+    let sessions = sessions.read().unwrap_or_else(|issued| issued.into_inner());
+    sessions.get(&session_id).is_some_and(|session| {
+        session
+            .servers
+            .iter()
+            .any(|current| Arc::ptr_eq(current, entry))
+    })
+}
+
+async fn connect_with_retries(
+    config: &McpServerConfig,
+    cancel: &CancellationToken,
+) -> Result<McpClient, String> {
+    let mut last_error = String::new();
+    for attempt in 1..=MAX_CONNECT_ATTEMPTS {
+        if cancel.is_cancelled() {
+            return Err("connection cancelled".to_string());
+        }
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("connection cancelled".to_string()),
+            result = McpClient::connect(config.clone()) => result,
+        };
+        match result {
+            Ok(client) => return Ok(client),
+            Err(error) => last_error = error.to_string(),
+        }
+        if attempt < MAX_CONNECT_ATTEMPTS {
+            let backoff = Duration::from_millis(100 * attempt as u64);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("connection cancelled".to_string()),
+                () = tokio::time::sleep(backoff) => {}
+            }
+        }
+    }
+    Err(format!(
+        "failed to connect after {MAX_CONNECT_ATTEMPTS} attempts: {last_error}"
+    ))
+}
+
+async fn install_fresh_client(
+    sessions: &RwLock<HashMap<SessionId, SessionEntry>>,
+    cache_path: Option<&Path>,
+    session_id: SessionId,
+    server: &Arc<ServerEntry>,
+    mut fresh: McpClient,
+) -> bool {
+    let mut guard = server.client.lock().await;
+    if server.cancel.is_cancelled() {
+        drop(guard);
+        fresh.close().await;
+        return false;
+    }
+    let other_names = {
+        let sessions = sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.get(&session_id).and_then(|session| {
+            if !session
+                .servers
+                .iter()
+                .any(|current| Arc::ptr_eq(current, server))
+            {
+                return None;
+            }
+            let mut other_names = HashSet::new();
+            for other in &session.servers {
+                if Arc::ptr_eq(other, server) {
+                    continue;
+                }
+                let guard = other.tools.read().unwrap_or_else(|p| p.into_inner());
+                for tool in guard.iter() {
+                    other_names.insert(tool.namespaced.clone());
+                }
+            }
+            Some(other_names)
+        })
+    };
+    let Some(other_names) = other_names else {
+        drop(guard);
+        fresh.close().await;
+        return false;
+    };
+    let tools = namespace_tools(&server.config.name, fresh.tools(), &other_names);
+    if let Some(path) = cache_path
+        && let Err(error) = persist_namespaced_manifest_cache(path, &server.config, &tools)
+    {
+        tracing::warn!(
+            server = server.config.name.as_str(),
+            %error,
+            "failed to persist MCP manifest cache"
+        );
+    }
+    *server.tools.write().unwrap_or_else(|p| p.into_inner()) = tools;
+    *guard = Some(fresh);
+    server.connected.store(true, Ordering::SeqCst);
+    if let Ok(mut slot) = server.reconnect_error.write() {
+        *slot = None;
+    }
+    true
+}
+
+async fn run_background_connect(
+    sessions: Arc<RwLock<HashMap<SessionId, SessionEntry>>>,
+    cache_path: Option<PathBuf>,
+    limiter: Arc<Semaphore>,
+    session_id: SessionId,
+    server: Arc<ServerEntry>,
+) {
+    let Ok(_permit) = limiter.acquire_owned().await else {
+        return;
+    };
+    if server.cancel.is_cancelled() {
+        return;
+    }
+    let gate = tokio::select! {
+        biased;
+        _ = server.cancel.cancelled() => return,
+        guard = server.connect_gate.lock() => guard,
+    };
+    {
+        let guard = server.client.lock().await;
+        if guard.is_some() {
+            return;
+        }
+    }
+    match connect_with_retries(&server.config, &server.cancel).await {
+        Ok(fresh) => {
+            let _ =
+                install_fresh_client(&sessions, cache_path.as_deref(), session_id, &server, fresh)
+                    .await;
+            drop(gate);
+        }
+        Err(error) => {
+            if !server.cancel.is_cancelled() && entry_attached(&sessions, session_id, &server) {
+                let message = format!("MCP server `{}` {error}", server.config.name);
+                tracing::warn!(
+                    server = server.config.name.as_str(),
+                    error = %message,
+                    "background MCP connection failed"
+                );
+                if let Ok(mut slot) = server.reconnect_error.write() {
+                    *slot = Some(message);
+                }
+            }
+            drop(gate);
+        }
     }
 }
 
@@ -1007,11 +1492,25 @@ mod tests {
         assert_eq!(view.tool_count, 0);
         assert_eq!(view.servers.len(), 1);
         assert_eq!(view.servers[0]["name"], "offline-demo");
-        assert_eq!(view.servers[0]["status"], "error");
+        assert!(
+            view.servers[0]["status"] == "connecting" || view.servers[0]["status"] == "error",
+            "unexpected initial status: {}",
+            view.servers[0]
+        );
+        let mut errored = None;
+        for _ in 0..100 {
+            let view = registry.session_view(session).expect("session view");
+            if view.servers[0]["status"] == "error" {
+                errored = Some(view);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let view = errored.expect("offline static server must report an error in the background");
         assert!(
             view.servers[0]["error"]
                 .as_str()
-                .is_some_and(|text| !text.is_empty())
+                .is_some_and(|text| text.contains("failed to connect after 3 attempts"))
         );
     }
 
@@ -1087,6 +1586,164 @@ mod tests {
         assert_eq!(entry.tools.len(), 1);
         assert_eq!(entry.tools[0].name, "read_item");
         assert_eq!(entry.tools[0].schema_sha256.len(), 64);
+        assert_eq!(
+            entry.tools[0].input_schema,
+            json!({"type": "object", "properties": {"id": {"type": "string"}}})
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary cache files leaked");
+    }
+
+    #[test]
+    fn manifest_cache_drops_stale_corrupt_and_schema_mismatch_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("mcp_manifest_cache.json");
+        let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}});
+        let digest = schema_digest(&schema);
+        let now = jiff::Timestamp::now().to_string();
+        let valid = json!({
+            "server": "valid",
+            "updated_at": now,
+            "server_fingerprint": "fp-valid",
+            "tools": [{
+                "name": "echo",
+                "description": "Echo",
+                "schema_sha256": digest,
+                "input_schema": schema
+            }]
+        });
+        let stale = json!({
+            "server": "stale",
+            "updated_at": "2000-01-01T00:00:00Z",
+            "server_fingerprint": "fp-stale",
+            "tools": valid["tools"].clone()
+        });
+        let corrupt = json!({
+            "server": "corrupt",
+            "updated_at": now,
+            "server_fingerprint": "fp-corrupt",
+            "tools": [{
+                "name": "echo",
+                "description": "Echo",
+                "schema_sha256": "0".repeat(64),
+                "input_schema": schema
+            }]
+        });
+        let legacy = json!({
+            "server": "legacy",
+            "updated_at": now,
+            "server_fingerprint": "fp-legacy",
+            "tools": [{
+                "name": "echo",
+                "description": "Echo",
+                "schema_sha256": digest
+            }]
+        });
+        let future = json!({
+            "server": "future",
+            "updated_at": "2999-01-01T00:00:00Z",
+            "server_fingerprint": "fp-future",
+            "tools": valid["tools"].clone()
+        });
+        let mismatched_key = json!({
+            "server": "different-server",
+            "updated_at": now,
+            "server_fingerprint": "fp-key",
+            "tools": valid["tools"].clone()
+        });
+        std::fs::write(
+            &cache,
+            json!({
+                "valid": valid,
+                "stale": stale,
+                "corrupt": corrupt,
+                "legacy": legacy,
+                "future": future,
+                "wrong-key": mismatched_key,
+            })
+            .to_string(),
+        )
+        .expect("write cache");
+        let loaded = load_manifest_cache(&cache);
+        assert_eq!(
+            loaded.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["valid"]
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_toggles_and_never_exposes_secrets() {
+        let mut first = McpServerConfig {
+            name: "srv".to_string(),
+            transport: "streamable_http".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::from([("API_TOKEN".to_string(), "env-secret".to_string())]),
+            url: Some("http://127.0.0.1:3000/mcp".to_string()),
+            headers: BTreeMap::from([("X-Key".to_string(), "header-secret".to_string())]),
+            bearer_token: Some("bearer-secret".to_string()),
+            timeout_ms: Some(5_000),
+            enabled: true,
+            trusted: Some(false),
+            disabled_tools: vec!["danger".to_string()],
+        };
+        let base = server_fingerprint(&first);
+        assert_eq!(base.len(), 64);
+        assert!(!base.contains("env-secret"));
+        assert!(!base.contains("header-secret"));
+        assert!(!base.contains("bearer-secret"));
+
+        let mut toggled = first.clone();
+        toggled.enabled = false;
+        toggled.trusted = Some(true);
+        toggled.disabled_tools = vec!["echo".to_string()];
+        toggled.timeout_ms = Some(9_000);
+        assert_eq!(server_fingerprint(&toggled), base);
+
+        let mut changed_secret = first.clone();
+        changed_secret.bearer_token = Some("rotated-secret".to_string());
+        assert_ne!(server_fingerprint(&changed_secret), base);
+
+        first.url = Some("http://127.0.0.1:3000/other".to_string());
+        assert_ne!(server_fingerprint(&first), base);
+    }
+
+    #[test]
+    fn concurrent_manifest_cache_writes_keep_every_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("mcp_manifest_cache.json");
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let cache = cache.clone();
+            handles.push(std::thread::spawn(move || {
+                let server = format!("srv-{index}");
+                let tools = vec![McpToolDescriptor {
+                    name: "echo".to_string(),
+                    description: "Echo".to_string(),
+                    parameters: json!({"type": "object"}),
+                }];
+                persist_manifest_cache(&cache, &server, &tools).expect("persist");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+        let loaded = load_manifest_cache(&cache);
+        assert_eq!(loaded.len(), 8);
+        for index in 0..8 {
+            assert!(loaded.contains_key(&format!("srv-{index}")));
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary cache files leaked");
     }
 
     #[test]

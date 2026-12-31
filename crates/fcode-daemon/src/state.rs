@@ -116,6 +116,11 @@ impl DaemonState {
             shutdown: tokio_util::sync::CancellationToken::new(),
             updater_token: None,
         };
+        state
+            .mcp
+            .set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(
+                &state.mcp_config_file,
+            ));
         let environments = Arc::clone(&state.environments);
         state.restore_worktree_constraints(&environments);
         state
@@ -329,12 +334,18 @@ impl DaemonState {
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
         self.mcp = mcp;
+        self.mcp
+            .set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(
+                &self.mcp_config_file,
+            ));
         self
     }
 
     /// Override the static `mcp.json` file used for new sessions.
     #[must_use]
     pub fn with_mcp_config_file(mut self, path: std::path::PathBuf) -> Self {
+        self.mcp
+            .set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(&path));
         self.mcp_config_file = path;
         self
     }
