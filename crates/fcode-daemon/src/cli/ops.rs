@@ -386,7 +386,34 @@ enum StaleFileState {
         metadata: StaleFileMetadata,
     },
     #[cfg(unix)]
-    Socket { metadata: StaleFileMetadata },
+    Socket {
+        metadata: StaleFileMetadata,
+        pid_path: PathBuf,
+        dead_pid_proof: bool,
+    },
+}
+
+#[cfg(unix)]
+fn pid_file_missing(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+#[cfg(unix)]
+fn daemon_pid_file_proves_dead(pid_path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(pid_path) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(pid) => pid <= 1 || !fcode_winjob::process_exists(pid),
+        Err(_) => true,
+    }
 }
 
 impl StaleFileState {
@@ -397,7 +424,7 @@ impl StaleFileState {
         let expected = match self {
             Self::PidFile { metadata, .. } => metadata,
             #[cfg(unix)]
-            Self::Socket { metadata } => metadata,
+            Self::Socket { metadata, .. } => metadata,
         };
         if StaleFileMetadata::from_metadata(&metadata) != *expected {
             return false;
@@ -407,19 +434,30 @@ impl StaleFileState {
                 std::fs::read_to_string(path).is_ok_and(|current| current == *contents)
             }
             #[cfg(unix)]
-            Self::Socket { .. } => {
+            Self::Socket {
+                pid_path,
+                dead_pid_proof,
+                ..
+            } => {
                 use std::os::unix::fs::FileTypeExt;
-                metadata.file_type().is_socket() && socket_has_no_listener(path)
+                metadata.file_type().is_socket()
+                    && socket_has_no_listener(path, || {
+                        daemon_pid_file_proves_dead(pid_path)
+                            || (*dead_pid_proof && pid_file_missing(pid_path))
+                    })
             }
         }
     }
 }
 
-/// Probe a Unix socket without blocking on a full accept backlog: only a
-/// non-blocking `connect` that returns `ECONNREFUSED` proves no listener is
-/// bound. `EAGAIN`/`EINPROGRESS` and every other error leave the socket alone.
+/// Probe a Unix socket without blocking on a full accept backlog. A
+/// non-blocking `connect` returning `ECONNREFUSED` proves no listener is bound
+/// on Linux. On macOS XNU also returns `ECONNREFUSED` when a live listener's
+/// accept queue is full, so there the probe additionally requires evidence
+/// that the daemon pid is gone. `EAGAIN`/`EINPROGRESS` and every other error
+/// leave the socket alone.
 #[cfg(unix)]
-fn socket_has_no_listener(path: &Path) -> bool {
+fn socket_has_no_listener(path: &Path, dead_pid_evidence: impl FnOnce() -> bool) -> bool {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
 
     let Ok(fd) = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None) else {
@@ -431,10 +469,48 @@ fn socket_has_no_listener(path: &Path) -> bool {
     let Ok(address) = SocketAddrUnix::new(path) else {
         return false;
     };
-    matches!(
+    let refused = matches!(
         rustix::net::connect(&fd, &address),
         Err(errno) if errno == rustix::io::Errno::CONNREFUSED
-    )
+    );
+    if !refused {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dead_pid_evidence()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dead_pid_evidence;
+        true
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl DirIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_directory_nofollow(path: &Path) -> Result<std::fs::File, rustix::io::Errno> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::from_raw_mode(0))?;
+    Ok(std::fs::File::from(fd))
 }
 
 /// Result of applying one planned repair.
@@ -449,7 +525,10 @@ enum RepairOutcome {
 enum DoctorRepair {
     CreateDir(PathBuf),
     #[cfg(unix)]
-    SetDirMode0700(PathBuf),
+    SetDirMode0700 {
+        path: PathBuf,
+        identity: DirIdentity,
+    },
     RemoveStaleFile {
         path: PathBuf,
         reason: String,
@@ -462,7 +541,7 @@ impl DoctorRepair {
         match self {
             Self::CreateDir(path) => path,
             #[cfg(unix)]
-            Self::SetDirMode0700(path) => path,
+            Self::SetDirMode0700 { path, .. } => path,
             Self::RemoveStaleFile { path, .. } => path,
         }
     }
@@ -472,7 +551,7 @@ impl DoctorRepair {
         match self {
             Self::CreateDir(_) => format!("  + create directory {path}"),
             #[cfg(unix)]
-            Self::SetDirMode0700(_) => {
+            Self::SetDirMode0700 { .. } => {
                 format!("  ~ set directory permissions to 0700 on {path}")
             }
             Self::RemoveStaleFile { reason, .. } => {
@@ -489,7 +568,7 @@ impl DoctorRepair {
                 "path": path,
             }),
             #[cfg(unix)]
-            Self::SetDirMode0700(_) => json!({
+            Self::SetDirMode0700 { .. } => json!({
                 "action": "set_mode_0700",
                 "path": path,
             }),
@@ -504,6 +583,16 @@ impl DoctorRepair {
     fn apply(&self, redact: bool) -> Result<RepairOutcome, String> {
         match self {
             Self::CreateDir(path) => {
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => return Ok(RepairOutcome::Skipped),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "cannot inspect {}: {error}",
+                            doctor_path_text(path, redact)
+                        ));
+                    }
+                }
                 let mut builder = std::fs::DirBuilder::new();
                 builder.recursive(true);
                 #[cfg(unix)]
@@ -511,13 +600,38 @@ impl DoctorRepair {
                     use std::os::unix::fs::DirBuilderExt;
                     builder.mode(0o700);
                 }
-                builder.create(path).map_err(|error| {
-                    format!("cannot create {}: {error}", doctor_path_text(path, redact))
-                })?;
+                match builder.create(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Ok(RepairOutcome::Skipped);
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "cannot create {}: {error}",
+                            doctor_path_text(path, redact)
+                        ));
+                    }
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    let file = match open_directory_nofollow(path) {
+                        Ok(file) => file,
+                        Err(error)
+                            if error == rustix::io::Errno::LOOP
+                                || error == rustix::io::Errno::NOTDIR
+                                || error == rustix::io::Errno::NOENT =>
+                        {
+                            return Ok(RepairOutcome::Skipped);
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "cannot open {}: {error}",
+                                doctor_path_text(path, redact)
+                            ));
+                        }
+                    };
+                    file.set_permissions(std::fs::Permissions::from_mode(0o700))
                         .map_err(|error| {
                             format!(
                                 "cannot set permissions on {}: {error}",
@@ -528,16 +642,37 @@ impl DoctorRepair {
                 Ok(RepairOutcome::Applied)
             }
             #[cfg(unix)]
-            Self::SetDirMode0700(path) => {
+            Self::SetDirMode0700 { path, identity } => {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |error| {
+                let file = match open_directory_nofollow(path) {
+                    Ok(file) => file,
+                    Err(error)
+                        if error == rustix::io::Errno::LOOP
+                            || error == rustix::io::Errno::NOTDIR
+                            || error == rustix::io::Errno::NOENT =>
+                    {
+                        return Ok(RepairOutcome::Skipped);
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "cannot open {}: {error}",
+                            doctor_path_text(path, redact)
+                        ));
+                    }
+                };
+                let metadata = file.metadata().map_err(|error| {
+                    format!("cannot inspect {}: {error}", doctor_path_text(path, redact))
+                })?;
+                if DirIdentity::from_metadata(&metadata) != *identity {
+                    return Ok(RepairOutcome::Skipped);
+                }
+                file.set_permissions(std::fs::Permissions::from_mode(0o700))
+                    .map_err(|error| {
                         format!(
                             "cannot set permissions on {}: {error}",
                             doctor_path_text(path, redact)
                         )
-                    },
-                )?;
+                    })?;
                 Ok(RepairOutcome::Applied)
             }
             Self::RemoveStaleFile { path, state, .. } => {
@@ -574,7 +709,10 @@ fn plan_private_dir(path: &Path, repairs: &mut Vec<DoctorRepair>) {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = metadata.permissions().mode() & 0o777;
                 if mode != 0o700 {
-                    repairs.push(DoctorRepair::SetDirMode0700(path.to_path_buf()));
+                    repairs.push(DoctorRepair::SetDirMode0700 {
+                        path: path.to_path_buf(),
+                        identity: DirIdentity::from_metadata(&metadata),
+                    });
                 }
             }
             #[cfg(not(unix))]
@@ -594,7 +732,12 @@ fn plan_private_dir(path: &Path, repairs: &mut Vec<DoctorRepair>) {
 }
 
 #[cfg(unix)]
-fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
+fn plan_stale_socket(
+    path: &Path,
+    pid_path: &Path,
+    dead_pid_proof: bool,
+    repairs: &mut Vec<DoctorRepair>,
+) {
     use std::os::unix::fs::FileTypeExt;
 
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -603,19 +746,27 @@ fn plan_stale_socket(path: &Path, repairs: &mut Vec<DoctorRepair>) {
     if !metadata.file_type().is_socket() {
         return;
     }
-    if socket_has_no_listener(path) {
+    if socket_has_no_listener(path, || dead_pid_proof) {
         repairs.push(DoctorRepair::RemoveStaleFile {
             path: path.to_path_buf(),
             reason: "socket has no listener".to_string(),
             state: StaleFileState::Socket {
                 metadata: StaleFileMetadata::from_metadata(&metadata),
+                pid_path: pid_path.to_path_buf(),
+                dead_pid_proof,
             },
         });
     }
 }
 
 #[cfg(not(unix))]
-fn plan_stale_socket(_path: &Path, _repairs: &mut Vec<DoctorRepair>) {}
+fn plan_stale_socket(
+    _path: &Path,
+    _pid_path: &Path,
+    _dead_pid_proof: bool,
+    _repairs: &mut Vec<DoctorRepair>,
+) {
+}
 
 fn plan_stale_pid_file(
     path: &Path,
@@ -642,6 +793,7 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
     plan_private_dir(&paths.config, &mut plan.repairs);
 
     let mut daemon_alive = false;
+    let mut daemon_pid_dead = false;
     let pid_path = paths.data.join("daemon.pid");
     match std::fs::read_to_string(&pid_path) {
         Ok(text) => {
@@ -653,6 +805,7 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
                     "empty daemon pid file".to_string(),
                     &mut plan.repairs,
                 );
+                daemon_pid_dead = true;
             } else if let Ok(pid) = trimmed.parse::<u32>() {
                 if pid <= 1 {
                     plan_stale_pid_file(
@@ -661,6 +814,7 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
                         format!("invalid daemon pid {pid}"),
                         &mut plan.repairs,
                     );
+                    daemon_pid_dead = true;
                 } else if process_alive(pid) {
                     daemon_alive = true;
                 } else {
@@ -670,6 +824,7 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
                         format!("daemon process {pid} is not running"),
                         &mut plan.repairs,
                     );
+                    daemon_pid_dead = true;
                 }
             } else {
                 plan_stale_pid_file(
@@ -678,6 +833,7 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
                     "daemon pid file does not contain a pid".to_string(),
                     &mut plan.repairs,
                 );
+                daemon_pid_dead = true;
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -685,7 +841,7 @@ fn plan_doctor_fixes(paths: &DoctorFixPaths, process_alive: &dyn Fn(u32) -> bool
     }
     if !daemon_alive {
         for socket in &paths.sockets {
-            plan_stale_socket(socket, &mut plan.repairs);
+            plan_stale_socket(socket, &pid_path, daemon_pid_dead, &mut plan.repairs);
         }
     }
     plan
@@ -1412,6 +1568,154 @@ mod tests {
         assert!(stdout.contains("nothing to fix"), "{stdout}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_skips_directory_replaced_by_symlink_before_apply() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o755))
+            .expect("widen data mode");
+
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+
+        let target = root.join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("target mode");
+        std::fs::remove_dir(&paths.data).expect("remove planned dir");
+        symlink(&target, &paths.data).expect("replace with symlink");
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: true,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("replaced directory must not fail the run");
+        assert!(
+            std::fs::symlink_metadata(&paths.data)
+                .expect("data symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "symlink must survive"
+        );
+        let target_mode = std::fs::metadata(&target)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(target_mode, 0o755, "symlink target mode must not change");
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert!(payload["applied"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(
+            payload["skipped"].as_array().expect("skipped array").len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_skips_directory_replaced_by_other_directory_before_apply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        doctor_test_private_dir(&paths.config);
+        std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o755))
+            .expect("widen data mode");
+
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+
+        let replacement = root.join("replacement");
+        std::fs::create_dir(&replacement).expect("replacement dir");
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755))
+            .expect("replacement mode");
+        std::fs::remove_dir(&paths.data).expect("remove planned dir");
+        std::fs::rename(&replacement, &paths.data).expect("move replacement into place");
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: true,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("replaced directory must not fail the run");
+        let mode = std::fs::metadata(&paths.data)
+            .expect("data metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "replacement directory mode must not change");
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert_eq!(
+            payload["skipped"].as_array().expect("skipped array").len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_create_dir_skips_trailing_symlink_before_apply() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let paths = doctor_test_paths(root, Vec::new());
+        doctor_test_private_dir(&paths.data);
+        let plan = plan_doctor_fixes(&paths, &|_| false);
+        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+
+        let target = root.join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("target mode");
+        symlink(&target, &paths.config).expect("symlink at planned config path");
+
+        let options = DoctorFixOptions {
+            redact: false,
+            yes: true,
+            json: true,
+            interactive: false,
+        };
+        let (result, stdout, _) = doctor_test_run_fix(&plan, options, "");
+        result.expect("trailing symlink must not fail the run");
+        assert!(
+            std::fs::symlink_metadata(&paths.config)
+                .expect("config symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "symlink must survive"
+        );
+        let target_mode = std::fs::metadata(&target)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(target_mode, 0o755, "symlink target mode must not change");
+        let payload: Value = serde_json::from_str(&stdout).expect("json payload");
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["changed"], json!(false));
+        assert_eq!(
+            payload["skipped"].as_array().expect("skipped array").len(),
+            1
+        );
+    }
+
     #[test]
     fn doctor_fix_preserves_live_daemon_pid_and_socket() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1565,8 +1869,10 @@ mod tests {
         let paths = doctor_test_paths(root, vec![socket.clone()]);
         doctor_test_private_dir(&paths.data);
         doctor_test_private_dir(&paths.config);
+        let pid_path = paths.data.join("daemon.pid");
+        std::fs::write(&pid_path, "4294967290").expect("write stale pid");
         let plan = plan_doctor_fixes(&paths, &|_| false);
-        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
+        assert_eq!(plan.repairs.len(), 2, "{:?}", plan.repairs);
 
         // A replacement daemon binds a live socket after planning.
         std::fs::remove_file(&socket).expect("remove stale socket");
@@ -1584,8 +1890,11 @@ mod tests {
         UnixStream::connect(&socket).expect("replacement socket is still live");
         let payload: Value = serde_json::from_str(&stdout).expect("json payload");
         assert_eq!(payload["ok"], json!(true));
-        assert_eq!(payload["changed"], json!(false));
-        assert!(payload["applied"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(payload["changed"], json!(true));
+        assert_eq!(
+            payload["applied"].as_array().expect("applied array").len(),
+            1
+        );
         let skipped = payload["skipped"].as_array().expect("skipped array");
         assert_eq!(skipped.len(), 1, "{payload}");
         assert_eq!(skipped[0]["path"], json!(doctor_path_text(&socket, false)));
@@ -1619,7 +1928,8 @@ mod tests {
                 Err(errno)
                     if errno == Errno::AGAIN
                         || errno == Errno::WOULDBLOCK
-                        || errno == Errno::INPROGRESS =>
+                        || errno == Errno::INPROGRESS
+                        || (cfg!(target_os = "macos") && errno == Errno::CONNREFUSED) =>
                 {
                     backlog_full = true;
                     break;
@@ -1667,9 +1977,14 @@ mod tests {
         let paths = doctor_test_paths(root, vec![stale_socket.clone(), live_socket.clone()]);
         doctor_test_private_dir(&paths.data);
         doctor_test_private_dir(&paths.config);
+        std::fs::write(paths.data.join("daemon.pid"), "4294967290").expect("write stale pid");
         let plan = plan_doctor_fixes(&paths, &|_| false);
-        assert_eq!(plan.repairs.len(), 1, "{:?}", plan.repairs);
-        assert_eq!(plan.repairs[0].path(), stale_socket.as_path());
+        assert_eq!(plan.repairs.len(), 2, "{:?}", plan.repairs);
+        assert!(
+            plan.repairs
+                .iter()
+                .any(|repair| repair.path() == stale_socket.as_path())
+        );
 
         let options = DoctorFixOptions {
             redact: false,
