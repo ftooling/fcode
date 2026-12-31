@@ -321,8 +321,7 @@ fn parse_session(value: &str) -> Result<SessionId, (StatusCode, Json<ApiError>)>
     })
 }
 
-/// Router for the daemon JSON API.
-pub fn router(state: Arc<DaemonState>) -> Router {
+fn api_router() -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/healthz", get(health))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
@@ -355,75 +354,155 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/daemon/shutdown", post(shutdown_daemon))
         .route("/openapi.json", get(openapi))
         .merge(crate::api_extra::router())
+}
+
+/// Router for the daemon JSON API.
+pub fn router(state: Arc<DaemonState>) -> Router {
+    api_router()
         .layer(middleware::from_fn(loopback_guard))
         .with_state(state)
 }
 
-/// Reject browser/DNS-rebinding requests that do not target loopback.
+/// Testable router builder with explicit guard settings instead of process
+/// environment variables.
+#[cfg(test)]
+fn router_with_settings(
+    state: Arc<DaemonState>,
+    allow_remote: bool,
+    expected_token: Option<String>,
+) -> Router {
+    let expected_token = Arc::new(expected_token);
+    let guard = move |request: Request, next: Next| {
+        let expected_token = Arc::clone(&expected_token);
+        async move {
+            loopback_guard_with_settings(request, next, allow_remote, expected_token.as_deref())
+                .await
+        }
+    };
+    api_router()
+        .layer(middleware::from_fn(guard))
+        .with_state(state)
+}
+
+/// Reject browser/DNS-rebinding requests that do not target an allowed host.
 async fn loopback_guard(request: Request, next: Next) -> Response {
-    if let Ok(expected) = std::env::var("FCODE_API_TOKEN")
-        && !expected.trim().is_empty()
-    {
-        let provided = request
-            .headers()
+    let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
+    let expected_token = std::env::var("FCODE_API_TOKEN").ok();
+    loopback_guard_with_settings(request, next, allow_remote, expected_token.as_deref()).await
+}
+
+async fn loopback_guard_with_settings(
+    request: Request,
+    next: Next,
+    allow_remote: bool,
+    expected_token: Option<&str>,
+) -> Response {
+    match evaluate_http_guard(request.headers(), allow_remote, expected_token) {
+        Ok(()) => next.run(request).await,
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardRejection {
+    InvalidApiToken,
+    CrossSite,
+    LoopbackOnly,
+    InvalidHost,
+    OriginDenied,
+}
+
+impl GuardRejection {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidApiToken => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::FORBIDDEN,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::InvalidApiToken => "invalid_api_token",
+            Self::CrossSite => "cross_site_denied",
+            Self::LoopbackOnly | Self::InvalidHost => "loopback_only",
+            Self::OriginDenied => "origin_denied",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidApiToken => "daemon API token required",
+            Self::CrossSite => "cross-site browser request denied",
+            Self::LoopbackOnly => "fcode daemon accepts loopback hosts only",
+            Self::InvalidHost => "fcode daemon rejects an invalid Host header",
+            Self::OriginDenied => "non-loopback origin",
+        }
+    }
+
+    fn into_response(self) -> Response {
+        (
+            self.status(),
+            Json(json!({"code": self.code(), "message": self.message()})),
+        )
+            .into_response()
+    }
+}
+
+/// Pure request guard. Remote mode is active only when `allow_remote` is set
+/// and a non-empty expected token is configured; in that mode the bearer token
+/// must match and well-formed remote Host headers are accepted.
+fn evaluate_http_guard(
+    headers: &HeaderMap,
+    allow_remote: bool,
+    expected_token: Option<&str>,
+) -> Result<(), GuardRejection> {
+    let expected_token = expected_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    if let Some(expected) = expected_token {
+        let provided = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .unwrap_or_default();
-        let expected = expected.trim();
-        let matches = provided.len() == expected.len()
-            && provided
-                .bytes()
-                .zip(expected.bytes())
-                .fold(0u8, |acc, (left, right)| acc | (left ^ right))
-                == 0;
-        if !matches {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"code": "invalid_api_token", "message": "daemon API token required"})),
-            )
-                .into_response();
+        if !tokens_match(expected, provided) {
+            return Err(GuardRejection::InvalidApiToken);
         }
     }
-    if let Some(site) = request
-        .headers()
+    if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
         && !matches!(site, "none" | "same-origin" | "same-site")
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"code": "cross_site_denied", "message": "cross-site browser request denied"})),
-        )
-            .into_response();
+        return Err(GuardRejection::CrossSite);
     }
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    // An absent Host is only possible for non-browser clients; it is not a
-    // DNS-rebinding vector because a browser always sends the attacker's name.
-    if !host.is_empty() && !host_is_loopback(host) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"code": "loopback_only", "message": "fcode daemon accepts loopback hosts only"})),
-        )
-            .into_response();
+    if let Some(host) = headers.get("host") {
+        let Ok(host) = host.to_str() else {
+            return Err(GuardRejection::InvalidHost);
+        };
+        // An absent or empty Host is only possible for non-browser clients; it
+        // is not a DNS-rebinding vector because browsers always send the name.
+        if !host.is_empty() {
+            let accepted = if allow_remote && expected_token.is_some() {
+                host_is_loopback(host) || host_is_valid_remote(host)
+            } else {
+                host_is_loopback(host)
+            };
+            if !accepted {
+                return Err(if allow_remote && expected_token.is_some() {
+                    GuardRejection::InvalidHost
+                } else {
+                    GuardRejection::LoopbackOnly
+                });
+            }
+        }
     }
-    if let Some(origin) = request
-        .headers()
-        .get("origin")
-        .and_then(|value| value.to_str().ok())
+    if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok())
         && !origin_is_allowed(origin)
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"code": "origin_denied", "message": "non-loopback origin"})),
-        )
-            .into_response();
+        return Err(GuardRejection::OriginDenied);
     }
-    next.run(request).await
+    Ok(())
 }
 
 /// Exact Host parser: only `127.0.0.1`, `localhost`, or `[::1]`, optionally
@@ -453,6 +532,77 @@ fn host_is_loopback(host: &str) -> bool {
         return false;
     }
     matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Reject malformed Host headers while allowing the well-formed hostnames and
+/// addresses used by remote clients (Tailscale names, LAN IPv4/IPv6, custom
+/// hostnames) with an optional numeric port.
+fn host_is_valid_remote(host: &str) -> bool {
+    if host.is_empty()
+        || host.bytes().any(|byte| {
+            byte <= b' ' || byte == 0x7f || matches!(byte, b'@' | b'/' | b'?' | b'#' | b'\\')
+        })
+    {
+        return false;
+    }
+    let port = if let Some(rest) = host.strip_prefix('[') {
+        let Some((address, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if address.is_empty() || address.len() > 253 {
+            return false;
+        }
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            None
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            Some(port)
+        }
+    } else {
+        if host.contains('[') || host.contains(']') {
+            return false;
+        }
+        let (name, port) = match host.rsplit_once(':') {
+            Some((name, port)) => {
+                if name.contains(':') {
+                    return false;
+                }
+                (name, Some(port))
+            }
+            None => (host, None),
+        };
+        if !host_name_is_valid(name) {
+            return false;
+        }
+        port
+    };
+    match port {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && matches!(port.parse::<u16>(), Ok(p) if p > 0)
+        }
+    }
+}
+
+fn host_name_is_valid(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
 }
 
 fn origin_is_allowed(origin: &str) -> bool {
@@ -1787,6 +1937,254 @@ mod tests {
     use axum::http::Request;
     use fcode_core::{ModelBackend, ModelReply, ModelRequest, ModelStep, SessionEngine};
     use tower::ServiceExt;
+
+    fn guard_app(allow_remote: bool, token: Option<&str>) -> (tempfile::TempDir, Router) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router_with_settings(
+            Arc::new(DaemonState::new(engine)),
+            allow_remote,
+            token.map(str::to_string),
+        );
+        (dir, app)
+    }
+
+    async fn guard_health(app: Router, headers: &[(&str, &str)]) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method("GET").uri("/healthz");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("bytes");
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn guard_allows_loopback_host_without_remote_mode_or_token() {
+        let (_dir, app) = guard_app(false, None);
+        let (status, body) = guard_health(app, &[("host", "127.0.0.1:8899")]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn guard_rejects_non_loopback_host_in_loopback_mode_even_with_token() {
+        let (_dir, app) = guard_app(false, Some("secret"));
+        let (status, body) = guard_health(
+            app,
+            &[
+                ("host", "my-box.tailnet.ts.net:8899"),
+                ("authorization", "Bearer secret"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("loopback_only"));
+    }
+
+    #[tokio::test]
+    async fn guard_rejects_non_loopback_host_when_remote_flag_has_no_token() {
+        for token in [None, Some("   ")] {
+            let (_dir, app) = guard_app(true, token);
+            let (status, body) = guard_health(app, &[("host", "my-box.tailnet.ts.net:8899")]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token:?}: {body}");
+            assert_eq!(body["code"], json!("loopback_only"));
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_allows_well_formed_remote_hosts_in_authenticated_remote_mode() {
+        for host in [
+            "my-box.tailnet.ts.net:8899",
+            "100.64.0.5:8899",
+            "[fd7a:115c:a1e0::1]:8899",
+            "custom-host:8899",
+            "my-box.tailnet.ts.net",
+        ] {
+            let (_dir, app) = guard_app(true, Some("secret"));
+            let (status, body) =
+                guard_health(app, &[("host", host), ("authorization", "Bearer secret")]).await;
+            assert_eq!(status, StatusCode::OK, "{host}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_requires_bearer_token_in_remote_mode() {
+        for auth in [None, Some("Bearer wrong"), Some("Basic secret")] {
+            let (_dir, app) = guard_app(true, Some("secret"));
+            let mut headers = vec![("host", "my-box.tailnet.ts.net:8899")];
+            if let Some(auth) = auth {
+                headers.push(("authorization", auth));
+            }
+            let (status, body) = guard_health(app, &headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{auth:?}: {body}");
+            assert_eq!(body["code"], json!("invalid_api_token"));
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_keeps_browser_protections_in_remote_mode() {
+        let (_dir, app) = guard_app(true, Some("secret"));
+        let (status, body) = guard_health(
+            app,
+            &[
+                ("host", "my-box.tailnet.ts.net:8899"),
+                ("authorization", "Bearer secret"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("cross_site_denied"));
+
+        let (_dir, app) = guard_app(true, Some("secret"));
+        let (status, body) = guard_health(
+            app,
+            &[
+                ("host", "my-box.tailnet.ts.net:8899"),
+                ("authorization", "Bearer secret"),
+                ("origin", "https://evil.example"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], json!("origin_denied"));
+
+        let (_dir, app) = guard_app(true, Some("secret"));
+        let (status, body) = guard_health(
+            app,
+            &[
+                ("host", "my-box.tailnet.ts.net:8899"),
+                ("authorization", "Bearer secret"),
+                ("origin", "http://127.0.0.1:8899"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn guard_rejects_malformed_hosts_in_remote_mode() {
+        for host in [
+            "evil.com/path",
+            "user@evil.com",
+            " evil.com",
+            "evil.com ",
+            "evil.com\\path",
+            "evil.com?x=1",
+            "evil.com#frag",
+            ":8899",
+            "evil.com:notaport",
+            "evil.com:0",
+            "evil.com:00000",
+            "evil.com:99999",
+            "[fd7a::1",
+            "evil..com",
+            ".",
+        ] {
+            let (_dir, app) = guard_app(true, Some("secret"));
+            let (status, body) =
+                guard_health(app, &[("host", host), ("authorization", "Bearer secret")]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host:?}: {body}");
+            assert_eq!(body["code"], json!("loopback_only"), "{host:?}: {body}");
+        }
+    }
+
+    #[test]
+    fn evaluate_http_guard_checks_settings_without_environment() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "my-box.tailnet.ts.net:8899".parse().expect("host"));
+        assert_eq!(
+            evaluate_http_guard(&headers, false, Some("secret")),
+            Err(GuardRejection::InvalidApiToken)
+        );
+        headers.insert(
+            "authorization",
+            "Bearer secret".parse().expect("authorization"),
+        );
+        assert_eq!(
+            evaluate_http_guard(&headers, false, Some("secret")),
+            Err(GuardRejection::LoopbackOnly)
+        );
+        assert_eq!(
+            evaluate_http_guard(&headers, true, None),
+            Err(GuardRejection::LoopbackOnly)
+        );
+        assert_eq!(
+            evaluate_http_guard(&headers, true, Some("  ")),
+            Err(GuardRejection::LoopbackOnly)
+        );
+        assert_eq!(evaluate_http_guard(&headers, true, Some("secret")), Ok(()));
+    }
+
+    #[test]
+    fn remote_host_validator_rejects_control_characters_and_whitespace() {
+        for host in [
+            "evil.com\n",
+            "evil.com\r",
+            "evil.com\0",
+            "\tevil.com",
+            "evil .com",
+            "evil.com\\",
+            "@evil.com",
+            "evil.com/path",
+        ] {
+            assert!(!host_is_valid_remote(host), "{host:?}");
+        }
+        for host in [
+            "my-box.tailnet.ts.net:8899",
+            "100.64.0.5:8899",
+            "[fd7a:115c:a1e0::1]:8899",
+            "localhost:8899",
+            "[::1]:8899",
+        ] {
+            assert!(host_is_valid_remote(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn remote_host_validator_counts_dns_limit_after_port() {
+        let long_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long_name.len(), 253);
+        assert!(host_is_valid_remote(&long_name), "{long_name}");
+        assert!(host_is_valid_remote(&format!("{long_name}:8899")));
+        assert!(!host_is_valid_remote(&format!("{long_name}e:8899")));
+    }
+
+    #[test]
+    fn remote_host_validator_allows_one_trailing_dns_root_dot() {
+        for host in [
+            "my-box.tailnet.ts.net.:8899",
+            "my-box.tailnet.ts.net.",
+            "custom-host.:8899",
+        ] {
+            assert!(host_is_valid_remote(host), "{host:?}");
+        }
+        for host in [
+            "evil..com",
+            "evil..com:8899",
+            ".",
+            ".:8899",
+            "..",
+            "..:8899",
+        ] {
+            assert!(!host_is_valid_remote(host), "{host:?}");
+        }
+    }
 
     #[test]
     fn prompt_body_defaults_to_no_images_and_parses_attachments() {
