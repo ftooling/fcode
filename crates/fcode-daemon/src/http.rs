@@ -1766,6 +1766,13 @@ async fn undo(
             }),
         )
     })?;
+    // Serialize the restore with mutating tools, including a timed-out
+    // mutation that still owns the workspace lock on the blocking pool.
+    let _workspace_lock = state
+        .workspace_locks
+        .acquire(id, &validated_cwd)
+        .await
+        .map_err(|error| crate::worktree_api::lock_error(&error))?;
     let reverted = store
         .revert(id, turn, call, &validated_cwd)
         .map_err(|error| {

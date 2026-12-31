@@ -1545,20 +1545,33 @@ where
 /// the workspace lock guard into the blocking closure. If the engine deadline
 /// drops the dispatch future, the closure still owns the guard until the
 /// filesystem write finishes, so a subsequent session cannot interleave.
+/// The guard is returned to the caller so post-edit diagnostics can run while
+/// the workspace lock is still held.
 async fn run_blocking_mutation<T, F>(
     workspace_lock: Option<crate::workspace_lock::WorkspaceLockGuard>,
     work: F,
-) -> Result<T, CoreError>
+) -> (
+    Result<T, CoreError>,
+    Option<crate::workspace_lock::WorkspaceLockGuard>,
+)
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, CoreError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let _workspace_lock = workspace_lock;
-        work()
+    match tokio::task::spawn_blocking(move || {
+        let outcome = work();
+        (outcome, workspace_lock)
     })
     .await
-    .map_err(|error| CoreError::Backend(format!("tool blocking task failed: {error}")))?
+    {
+        Ok((outcome, guard)) => (outcome, guard),
+        Err(error) => (
+            Err(CoreError::Backend(format!(
+                "tool blocking task failed: {error}"
+            ))),
+            None,
+        ),
+    }
 }
 
 #[async_trait]
@@ -1736,6 +1749,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let approved = invocation.approved_by_user && mode == Some(PermissionMode::Ask);
         let mode_label = mode.map(|mode| mode.as_str());
         let mut pending_read_hash: Option<PendingReadHash> = None;
+        let mut mutation_guard: Option<crate::workspace_lock::WorkspaceLockGuard> = None;
         let result = match invocation.tool.as_str() {
             "read_file" => {
                 match self
@@ -1758,20 +1772,24 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 let policy = policy.clone();
                 let arguments = invocation.arguments.clone();
                 let invocation = invocation.clone();
-                run_blocking_mutation(workspace_lock, move || {
+                let (outcome, guard) = run_blocking_mutation(workspace_lock, move || {
                     dispatcher.edit_file(&policy, &arguments, &invocation)
                 })
-                .await
+                .await;
+                mutation_guard = guard;
+                outcome
             }
             "write_file" => {
                 let dispatcher = self.clone();
                 let policy = policy.clone();
                 let arguments = invocation.arguments.clone();
                 let invocation = invocation.clone();
-                run_blocking_mutation(workspace_lock, move || {
+                let (outcome, guard) = run_blocking_mutation(workspace_lock, move || {
                     dispatcher.write_file(&policy, &arguments, &invocation)
                 })
-                .await
+                .await;
+                mutation_guard = guard;
+                outcome
             }
             "run_command" => {
                 self.run_command(
@@ -1810,10 +1828,12 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 let policy = policy.clone();
                 let arguments = invocation.arguments.clone();
                 let invocation = invocation.clone();
-                run_blocking_mutation(workspace_lock, move || {
+                let (outcome, guard) = run_blocking_mutation(workspace_lock, move || {
                     dispatcher.delete_file(&policy, &arguments, &invocation)
                 })
-                .await
+                .await;
+                mutation_guard = guard;
+                outcome
             }
             "git_status" => {
                 self.git_read(
@@ -1882,6 +1902,10 @@ impl ToolDispatcher for WorkspaceDispatcher {
         {
             append_bounded(output, &diagnostics);
         }
+        // Keep the workspace mutation lock through post-edit diagnostics so an
+        // undo or concurrent session cannot rewrite the file while diagnostics
+        // are collected.
+        drop(mutation_guard);
         let mut post_note: Option<String> = None;
         if let Some(plugins) = &self.plugins {
             let output_for_middleware = match &result {
@@ -3309,7 +3333,7 @@ message = "post reviewed"
         let policy_for_task = policy.clone();
         let invocation_for_task = invocation.clone();
         let task = tokio::spawn(async move {
-            run_blocking_mutation(Some(guard), move || {
+            let (result, _guard) = run_blocking_mutation(Some(guard), move || {
                 let _ = started_tx.send(());
                 let _ = release_rx.recv();
                 let result = dispatcher_for_task.write_file(
@@ -3320,7 +3344,8 @@ message = "post reviewed"
                 let _ = finished_tx.send(());
                 result
             })
-            .await
+            .await;
+            result
         });
         let started = tokio::time::timeout(Duration::from_secs(5), async {
             while started_rx.try_recv().is_err() {
@@ -3369,6 +3394,186 @@ message = "post reviewed"
         assert!(
             released.is_ok(),
             "workspace lock must be released after the blocking mutation ends"
+        );
+    }
+
+    struct ReleaseSenderOnDrop(std::sync::mpsc::Sender<()>);
+
+    impl Drop for ReleaseSenderOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_waits_for_workspace_lock_and_keeps_restored_bytes() {
+        use crate::checkpoints::CheckpointStore;
+        use crate::permission::{PermissionMode, PermissionRegistry};
+        use crate::state::DaemonState;
+        use crate::workspace_lock::WorkspaceLockRegistry;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fcode_core::{
+            CoreError, ModelBackend, ModelReply, ModelRequest, SessionEngine, StartSessionRequest,
+        };
+        use fcode_protocol::{ToolCallId, TurnId};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        struct NoopBackend;
+
+        #[async_trait::async_trait]
+        impl ModelBackend for NoopBackend {
+            async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+                Ok(ModelReply {
+                    text: "ok".to_string(),
+                    reasoning: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let canonical_workspace = dunce::canonicalize(&workspace).expect("canonical workspace");
+        let target = canonical_workspace.join("target.txt");
+        std::fs::write(&target, "original\n").expect("seed");
+        let checkpoints = Arc::new(CheckpointStore::new(temp.path().join("checkpoints")));
+        let permissions = Arc::new(PermissionRegistry::new());
+        let locks = Arc::new(WorkspaceLockRegistry::with_config(
+            temp.path().join("locks"),
+            Duration::from_secs(5),
+        ));
+        let engine = SessionEngine::open_with_parts(
+            temp.path().join("undo-race.sqlite3"),
+            Arc::new(NoopBackend),
+            None,
+            None,
+        )
+        .expect("engine");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_checkpoints(Arc::clone(&checkpoints))
+                .with_permissions(Arc::clone(&permissions))
+                .with_workspace_locks(Arc::clone(&locks)),
+        );
+        let started = state
+            .engine
+            .start_session(StartSessionRequest {
+                cwd: workspace.display().to_string(),
+                model: "mock/model".to_string(),
+                title: Some("undo lock race".to_string()),
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session = started.summary.id;
+        permissions.set(session, PermissionMode::AutoEdit);
+        let turn = TurnId::new();
+        let call = ToolCallId::new();
+        checkpoints
+            .save(
+                session,
+                turn,
+                call,
+                &canonical_workspace,
+                &target,
+                true,
+                b"original\n",
+            )
+            .expect("save checkpoint");
+        std::fs::write(&target, "edited\n").expect("edit target");
+        let app = crate::http::router(Arc::clone(&state));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let _release_guard = ReleaseSenderOnDrop(release_tx.clone());
+        let guard = locks
+            .acquire(session, &canonical_workspace)
+            .await
+            .expect("workspace lock");
+        let mutation_target = target.clone();
+        let mutation = tokio::spawn(async move {
+            let (result, _guard) = run_blocking_mutation(Some(guard), move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                std::fs::write(&mutation_target, "late\n")
+                    .map_err(|error| CoreError::Workspace(error.to_string()))?;
+                let _ = finished_tx.send(());
+                Ok::<(), CoreError>(())
+            })
+            .await;
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("blocking mutation started")
+            .expect("mutation start signal");
+        // Abort the dispatch future while the write is paused, matching an
+        // engine tool timeout whose blocking closure keeps the lock.
+        mutation.abort();
+        let _ = mutation.await;
+
+        let undo_app = app.clone();
+        let undo_request = tokio::spawn(async move {
+            undo_app
+                .oneshot(
+                    Request::post(format!("/api/v1/sessions/{session}/undo"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"turn_id": turn.to_string()}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+        });
+        let session_text = session.to_string();
+        let queued = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let overview = locks.overview();
+                let waiting = overview["locks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["waiters"].as_array().is_some_and(|waiters| {
+                            waiters
+                                .iter()
+                                .any(|waiter| waiter.as_str() == Some(session_text.as_str()))
+                        })
+                    });
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "undo must wait for the workspace lock");
+        assert!(
+            !undo_request.is_finished(),
+            "undo must not complete while the timed-out mutation holds the lock"
+        );
+
+        release_tx.send(()).expect("release delayed write");
+        tokio::time::timeout(Duration::from_secs(5), finished_rx)
+            .await
+            .expect("delayed write finished")
+            .expect("mutation finish signal");
+        let response = tokio::time::timeout(Duration::from_secs(5), undo_request)
+            .await
+            .expect("undo finished")
+            .expect("undo join")
+            .expect("undo response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "original\n",
+            "undo must restore after the in-flight write and keep the restored bytes"
         );
     }
 

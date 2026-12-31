@@ -1405,6 +1405,17 @@ struct SyncBlockingTool {
     release: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
+struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.0;
+        let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *released = true;
+        condvar.notify_all();
+    }
+}
+
 #[async_trait]
 impl fcode_core::ToolDispatcher for SyncBlockingTool {
     fn timeout(&self, _invocation: &fcode_core::ToolInvocation) -> Option<Duration> {
@@ -1461,6 +1472,7 @@ async fn blocking_sync_tool_timeout_fires_on_schedule_and_turn_continues() {
         requests: Mutex::new(Vec::new()),
     });
     let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release));
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (finished_tx, finished_rx) = std::sync::mpsc::channel();
     let dispatcher = SyncBlockingTool {
