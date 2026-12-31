@@ -539,7 +539,6 @@ fn host_is_loopback(host: &str) -> bool {
 /// hostnames) with an optional numeric port.
 fn host_is_valid_remote(host: &str) -> bool {
     if host.is_empty()
-        || host.len() > 255
         || host.bytes().any(|byte| {
             byte <= b' ' || byte == 0x7f || matches!(byte, b'@' | b'/' | b'?' | b'#' | b'\\')
         })
@@ -550,6 +549,9 @@ fn host_is_valid_remote(host: &str) -> bool {
         let Some((address, tail)) = rest.split_once(']') else {
             return false;
         };
+        if address.is_empty() || address.len() > 253 {
+            return false;
+        }
         if address.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
@@ -590,6 +592,7 @@ fn host_is_valid_remote(host: &str) -> bool {
 }
 
 fn host_name_is_valid(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > 253 {
         return false;
     }
@@ -2085,6 +2088,7 @@ mod tests {
             "evil.com:99999",
             "[fd7a::1",
             "evil..com",
+            ".",
         ] {
             let (_dir, app) = guard_app(true, Some("secret"));
             let (status, body) =
@@ -2143,6 +2147,42 @@ mod tests {
             "[::1]:8899",
         ] {
             assert!(host_is_valid_remote(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn remote_host_validator_counts_dns_limit_after_port() {
+        let long_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long_name.len(), 253);
+        assert!(host_is_valid_remote(&long_name), "{long_name}");
+        assert!(host_is_valid_remote(&format!("{long_name}:8899")));
+        assert!(!host_is_valid_remote(&format!("{long_name}e:8899")));
+    }
+
+    #[test]
+    fn remote_host_validator_allows_one_trailing_dns_root_dot() {
+        for host in [
+            "my-box.tailnet.ts.net.:8899",
+            "my-box.tailnet.ts.net.",
+            "custom-host.:8899",
+        ] {
+            assert!(host_is_valid_remote(host), "{host:?}");
+        }
+        for host in [
+            "evil..com",
+            "evil..com:8899",
+            ".",
+            ".:8899",
+            "..",
+            "..:8899",
+        ] {
+            assert!(!host_is_valid_remote(host), "{host:?}");
         }
     }
 

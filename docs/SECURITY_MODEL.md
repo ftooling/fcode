@@ -596,8 +596,11 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
 - Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
   non-empty `FCODE_API_TOKEN` are configured; when `FCODE_API_TOKEN` is set,
   every API request on every bind must send `Authorization: Bearer <token>`.
-  Loopback binds keep the existing Host and Origin guards, which also reject
-  normal remote hostnames on non-loopback binds.
+  Loopback mode keeps the loopback Host and Origin guards. With
+  `FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`, authenticated
+  remote mode also accepts well-formed non-loopback `Host` values while still
+  rejecting malformed Host headers, cross-site requests, and disallowed
+  origins, with no permissive CORS headers.
 - Panel and plugin command working directories reject the fcode config and data
   directories; panel `cwd` must match the bound session workspace.
 - Plugin directory deletion canonicalizes and verifies strict containment under
