@@ -102,7 +102,7 @@ EOF
 EOF
   cat >"$dir/justfile" <<EOF
 stage-win:
-    cp target/fcode_${packaging_version}_x64-setup.exe /tmp/fcode-runtime/bin/
+    cp target/fcode_${app_version}_x64-setup.exe /tmp/fcode-runtime/bin/
 EOF
 }
 
@@ -159,13 +159,19 @@ write_fixture "$dir" "1.2.0" "1.2.0"
 sed -i 's/"version": "1.2.0"/"version": "1.1.0"/' "$dir/packaging/scoop/fcode.json"
 expect_fail "stable tag rejects stale packaging manifest" "$dir" "scoop manifest version '1.1.0' != expected '1.2.0'"
 
-for prerelease in "rc.1" "beta.2" "alpha.1"; do
+for prerelease in "rc" "rc.1" "beta.2" "alpha.1" "preview.1"; do
   dir="$tmp/prerelease-$prerelease"
   version="1.2.0-$prerelease"
   write_fixture "$dir" "$version" "1.1.0"
   expect_pass "prerelease $prerelease accepts stable packaging manifests" "$dir" \
     "prerelease manifests agree on $version; packaging remains pinned to 1.1.0"
 done
+
+dir="$tmp/prerelease-justfile-mismatch"
+write_fixture "$dir" "1.2.0-rc.1" "1.1.0"
+sed -i 's/fcode_1.2.0-rc.1_x64-setup.exe/fcode_1.1.0_x64-setup.exe/' "$dir/justfile"
+expect_fail "prerelease rejects stale justfile installer path" "$dir" \
+  "justfile installer path 'fcode_1.1.0_x64-setup.exe' != fcode_1.2.0-rc.1_x64-setup.exe"
 
 dir="$tmp/prerelease-packaging-drift"
 write_fixture "$dir" "1.2.0-rc.1" "1.2.0-rc.1"

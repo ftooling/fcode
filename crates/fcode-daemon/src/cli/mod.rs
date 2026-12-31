@@ -653,7 +653,9 @@ OPTIONS:
     --check                          Only check; never download
     --yes                            Confirm the download when an update is available
     --json                           Machine-readable check result
-    --channel <stable|preview>       Update channel (default: stable, or FCODE_CHANNEL)
+    --channel <stable|preview>       Update channel. Precedence: explicit
+                                     --channel/--preview, nonblank FCODE_CHANNEL,
+                                     saved update_channel setting, then stable
     --preview                        Shorthand for --channel preview
     --stable                         Shorthand for --channel stable
     -h, --help                       Show this help

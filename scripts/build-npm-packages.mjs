@@ -317,7 +317,7 @@ function extractArchive(archivePath, destination) {
 }
 
 function isPrereleaseVersion(version) {
-  return /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/.test(version);
+  return /^\d+\.\d+\.\d+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$/.test(version);
 }
 
 function isStableVersion(version) {

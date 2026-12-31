@@ -93,7 +93,7 @@ function Compare-SemVer([string]$Left, [string]$Right) {
       return -1
     } elseif ($yNumeric) {
       return 1
-    } elseif ($x -ne $y) {
+    } elseif ($x -cne $y) {
       return [string]::CompareOrdinal($x, $y)
     }
   }
@@ -108,7 +108,7 @@ function Select-PreviewVersion($Releases) {
     $tag = [string]$release.tag_name
     if (-not $tag) { continue }
     $trimmed = if ($tag.StartsWith("v") -or $tag.StartsWith("V")) { $tag.Substring(1) } else { $tag }
-    if ($trimmed -notmatch '^[0-9]+\.[0-9]+\.[0-9]+-(rc|beta|alpha)(\.|$)') { continue }
+    if ($trimmed -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|alpha)(\.[0-9A-Za-z-]+)*)?$') { continue }
     if (-not $best -or (Compare-SemVer $trimmed $best) -gt 0) { $best = $trimmed }
   }
   return $best

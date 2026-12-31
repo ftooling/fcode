@@ -135,52 +135,135 @@ case "$arch" in
 esac
 
 resolve_preview_version() {
-  curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "${api_base}/repos/${repo}/releases?per_page=30" | awk '
-    function newer(a, b,   aa, bb, ac, bc, ap, bp, an, bn, n, i, x, y) {
-      split(a, aa, "-")
-      split(b, bb, "-")
-      split(aa[1], ac, ".")
-      split(bb[1], bc, ".")
+  curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "${api_base}/repos/${repo}/releases?per_page=30" | LC_ALL=C awk '
+    function newer(a, b,   ai, bi, ac, bc, ap, bp, aa, bb, aparts, bparts, an, bn, n, i, x, y) {
+      ai = index(a, "-")
+      bi = index(b, "-")
+      ac = ai > 0 ? substr(a, 1, ai - 1) : a
+      bc = bi > 0 ? substr(b, 1, bi - 1) : b
+      ap = ai > 0 ? substr(a, ai + 1) : ""
+      bp = bi > 0 ? substr(b, bi + 1) : ""
+      split(ac, aa, ".")
+      split(bc, bb, ".")
       for (i = 1; i <= 3; i++) {
-        if ((ac[i] + 0) != (bc[i] + 0)) return (ac[i] + 0) > (bc[i] + 0)
+        if ((aa[i] + 0) != (bb[i] + 0)) return (aa[i] + 0) > (bb[i] + 0)
       }
-      if (aa[2] == "" && bb[2] != "") return 1
-      if (aa[2] != "" && bb[2] == "") return 0
-      if (aa[2] == bb[2]) return 0
-      an = split(aa[2], ap, ".")
-      bn = split(bb[2], bp, ".")
+      if (ap == "" && bp != "") return 1
+      if (ap != "" && bp == "") return 0
+      if (ap == "") return 0
+      an = split(ap, aparts, ".")
+      bn = split(bp, bparts, ".")
       n = an > bn ? an : bn
       for (i = 1; i <= n; i++) {
         if (i > an) return 0
         if (i > bn) return 1
-        x = ap[i]
-        y = bp[i]
+        x = aparts[i]
+        y = bparts[i]
+        if (x == y) continue
         if (x ~ /^[0-9]+$/ && y ~ /^[0-9]+$/) {
           if ((x + 0) != (y + 0)) return (x + 0) > (y + 0)
-        } else if (x != y) {
-          return x > y
+          continue
         }
+        if (x ~ /^[0-9]+$/) return 0
+        if (y ~ /^[0-9]+$/) return 1
+        return x > y
       }
       return 0
     }
-    function consider(tag) {
+    function consider(tag,   cleaned) {
       if (tag == "" || draft) return
-      if (tag !~ /^[0-9]+\.[0-9]+\.[0-9]+-(rc|beta|alpha)(\.|$)/) return
-      if (best == "" || newer(tag, best)) best = tag
+      cleaned = tag
+      sub(/^[vV]/, "", cleaned)
+      if (cleaned !~ /^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|alpha)(\.[0-9A-Za-z-]+)*)?$/) return
+      if (best == "" || newer(cleaned, best)) best = cleaned
     }
-    /"tag_name"[[:space:]]*:/ {
-      if (current != "") consider(current)
-      line = $0
-      sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", line)
-      sub(/".*/, "", line)
-      sub(/^v/, "", line)
-      current = line
+    BEGIN {
+      brace = 0
+      in_str = 0
+      esc = 0
+      token = ""
+      after_string = 0
+      last_string = ""
+      waiting_key = ""
+      want_value = 0
+      current_tag = ""
       draft = 0
-      next
+      best = ""
     }
-    /"draft"[[:space:]]*:[[:space:]]*true/ { draft = 1 }
+    {
+      line = $0
+      len = length(line)
+      for (pos = 1; pos <= len; pos++) {
+        c = substr(line, pos, 1)
+        if (in_str) {
+          if (esc) {
+            token = token c
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            in_str = 0
+            if (want_value) {
+              if (waiting_key == "tag_name") current_tag = token
+              if (waiting_key == "draft") draft = (token == "true")
+              waiting_key = ""
+              want_value = 0
+            } else {
+              after_string = 1
+              last_string = token
+            }
+          } else {
+            token = token c
+          }
+          continue
+        }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
+        if (after_string) {
+          if (c == ":") {
+            after_string = 0
+            if (brace == 1 && (last_string == "tag_name" || last_string == "draft")) {
+              waiting_key = last_string
+            } else {
+              waiting_key = ""
+            }
+            want_value = 1
+            continue
+          }
+          after_string = 0
+          last_string = ""
+        }
+        if (c == "\"") {
+          in_str = 1
+          token = ""
+          esc = 0
+          continue
+        }
+        if (want_value) {
+          if (waiting_key == "draft" && (c == "t" || c == "f")) {
+            draft = (c == "t")
+            waiting_key = ""
+            want_value = 0
+            continue
+          }
+          waiting_key = ""
+          want_value = 0
+        }
+        if (c == "{") {
+          brace++
+          if (brace == 1) {
+            current_tag = ""
+            draft = 0
+          }
+          continue
+        }
+        if (c == "}") {
+          if (brace == 1) consider(current_tag)
+          if (brace > 0) brace--
+          continue
+        }
+      }
+    }
     END {
-      if (current != "") consider(current)
       if (best != "") print best
     }
   '
@@ -196,12 +279,17 @@ if [ "$version" = "latest" ]; then
       ;;
   esac
   if [ "$channel" = "preview" ]; then
-    version="$(resolve_preview_version || true)"
+    if ! version="$(resolve_preview_version)"; then
+      fail "cannot resolve the latest preview release: GitHub API request failed"
+    fi
     [ -n "$version" ] || fail "cannot resolve the latest preview release; set FCODE_VERSION or --version"
     say "resolved preview ${version}"
   else
     api="${api_base}/repos/${repo}/releases/latest"
-    version="$(curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
+    if ! latest_release="$(curl -fsSL --proto '=https' --tlsv1.2 ${headers[@]+"${headers[@]}"} "$api")"; then
+      fail "cannot resolve the latest release: GitHub API request failed"
+    fi
+    version="$(printf '%s' "$latest_release" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)"
     [ -n "$version" ] || fail "cannot resolve the latest release; set FCODE_VERSION"
   fi
 fi

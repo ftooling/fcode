@@ -57,7 +57,7 @@ need_all_versions() {
 }
 
 is_prerelease_version() {
-  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+-(rc|beta|alpha)(\.[0-9A-Za-z.-]+)?$'
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'
 }
 
 is_stable_version() {
@@ -112,7 +112,7 @@ done
 # Version-coupled build paths must derive from the same field on stable tags.
 if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile; then
   coupled="$(grep -oE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile | head -n 1)"
-  if [ "$prerelease" != true ] && [ "$coupled" != "fcode_${version}_x64-setup.exe" ]; then
+  if [ "$coupled" != "fcode_${version}_x64-setup.exe" ]; then
     echo "RELEASE_FIDELITY_FAIL: justfile installer path '$coupled' != fcode_${version}_x64-setup.exe" >&2
     fail=1
   fi
