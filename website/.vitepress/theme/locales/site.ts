@@ -197,7 +197,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
   en: {
     kicker: '01 / REAL SURFACES',
     title: 'One daemon. Four surfaces. Real captures.',
-    lead: 'Four surfaces of the same fcode daemon, captured from real builds. Hover or focus a card to preview. The TUI capture comes from the v1.0.7-rc.2 prerelease.',
+    lead: 'Four surfaces of the same fcode daemon, captured from real builds. Hover or focus a card to preview. The TUI capture is from the v1.0.7-rc.2 prerelease (historical capture).',
     hint: '',
     previewAria: 'Preview the {{name}} surface',
     cards: [
@@ -301,7 +301,7 @@ export const SURFACES: Record<Locale, SurfacesCopy> = {
   tr: {
     kicker: '01 / GERÇEK YÜZEYLER',
     title: 'Tek daemon. Dört yüzey. Gerçek kayıtlar.',
-    lead: 'Aynı fcode daemon’ının dört yüzeyi, gerçek derlemelerden alınmıştır. Canlı kayıtları görmek için kartın üzerine gelin. TUI kaydı v1.0.7-rc.2 ön sürümündendir.',
+    lead: 'Aynı fcode daemon’ının dört yüzeyi, gerçek derlemelerden alınmıştır. Canlı kayıtları görmek için kartın üzerine gelin. TUI kaydı v1.0.7-rc.2 ön sürümünden alınmış tarihsel bir kayıttır.',
     hint: '',
     previewAria: '{{name}} yüzeyini önizle',
     cards: [
