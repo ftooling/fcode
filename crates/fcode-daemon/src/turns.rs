@@ -448,7 +448,7 @@ impl TurnRuntime {
                             %session_id,
                             "dropping queued prompt from inactive remote device"
                         );
-                        let _ = crate::remote_api::audit_event(
+                        let _ = crate::remote_api::audit_event_blocking(
                             state,
                             &fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
                                 device_id: device_id.to_string(),

@@ -455,7 +455,9 @@ async fn loopback_guard_with_settings(
             &parts.headers,
             &body_digest,
             crate::remote_api::now_unix_ms(),
-        ) {
+        )
+        .await
+        {
             Ok(device) => {
                 let mut request = Request::from_parts(parts, axum::body::Body::from(body_bytes));
                 request.extensions_mut().insert(device);

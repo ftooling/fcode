@@ -3,10 +3,12 @@
 
 //! Remote access audit event types and a small JSON lines log helper.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::collections::HashMap;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,79 @@ use serde::{Deserialize, Serialize};
 use crate::error::RemoteError;
 use crate::scopes::RemoteScope;
 
-static AUDIT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+#[derive(Debug, Clone, Copy)]
+struct CachedTip {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl CachedTip {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+
+    fn matches(&self, metadata: &Metadata) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        if self.len != metadata.len() || self.modified != metadata.modified().ok() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.dev == metadata.dev()
+                && self.ino == metadata.ino()
+                && self.ctime == metadata.ctime()
+                && self.ctime_nsec == metadata.ctime_nsec()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
+static AUDIT_WRITE_STATE: LazyLock<Mutex<HashMap<PathBuf, CachedTip>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+mod analyze_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_call() {
+        CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    }
+
+    pub(super) fn call_count() -> usize {
+        CALLS.with(Cell::get)
+    }
+}
 
 struct AuditLock {
     file: File,
@@ -110,6 +184,11 @@ impl RemoteAuditLog {
     }
 
     /// Append one event as a single JSON line.
+    ///
+    /// Once the file tail has been validated, later appends use the cached
+    /// file fingerprint and append directly in O(1) without reparsing the
+    /// whole log. Any external change invalidates the cache and triggers a
+    /// fresh integrity scan before the new record is written.
     pub fn append(&self, event: &RemoteAuditEvent) -> Result<(), RemoteError> {
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
@@ -118,47 +197,54 @@ impl RemoteAuditLog {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let _process_guard = AUDIT_WRITE_LOCK
+        let mut tips = AUDIT_WRITE_STATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = tips.get(&self.path).copied();
         let lock_path = lock_path_for(&self.path);
         let _lock = acquire_audit_lock(&lock_path)?;
 
         let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true);
+        options.create(true).append(true).read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut file = options.open(&self.path)?;
-        let mut existing = Vec::new();
-        file.read_to_end(&mut existing)?;
-        let (clean_len, needs_newline) = match analyze_existing(&existing) {
-            ExistingAnalysis::Clean {
-                clean_len,
-                needs_newline,
-            } => (clean_len, needs_newline),
-            ExistingAnalysis::CorruptTail {
-                clean_len,
-                corrupt_start,
-            } => {
-                quarantine_corrupt_tail(&self.path, &existing[corrupt_start..])?;
-                file.set_len(clean_len as u64)?;
-                (clean_len, false)
-            }
-            ExistingAnalysis::CorruptMiddle { offset } => {
-                return Err(RemoteError::AuditLogCorrupt { offset });
+        let metadata = file.metadata()?;
+        let needs_newline = if cached.is_some_and(|tip| tip.matches(&metadata)) {
+            false
+        } else {
+            let mut existing = Vec::new();
+            file.read_to_end(&mut existing)?;
+            match analyze_existing(&existing) {
+                ExistingAnalysis::Clean { needs_newline } => needs_newline,
+                ExistingAnalysis::CorruptTail {
+                    clean_len,
+                    corrupt_start,
+                } => {
+                    quarantine_corrupt_tail(&self.path, &existing[corrupt_start..])?;
+                    file.set_len(clean_len as u64)?;
+                    false
+                }
+                ExistingAnalysis::CorruptMiddle { offset } => {
+                    tips.remove(&self.path);
+                    return Err(RemoteError::AuditLogCorrupt { offset });
+                }
             }
         };
-        file.seek(SeekFrom::Start(clean_len as u64))?;
         let mut record = Vec::with_capacity(line.len() + 1);
         if needs_newline {
             record.push(b'\n');
         }
         record.extend_from_slice(&line);
-        file.write_all(&record)?;
-        file.sync_all()?;
+        if let Err(error) = file.write_all(&record).and_then(|()| file.sync_all()) {
+            tips.remove(&self.path);
+            return Err(error.into());
+        }
+        let updated = file.metadata()?;
+        tips.insert(self.path.clone(), CachedTip::from_metadata(&updated));
         Ok(())
     }
 
@@ -183,7 +269,6 @@ impl RemoteAuditLog {
 
 enum ExistingAnalysis {
     Clean {
-        clean_len: usize,
         needs_newline: bool,
     },
     CorruptTail {
@@ -217,6 +302,8 @@ fn trim_audit_whitespace(mut bytes: &[u8]) -> &[u8] {
 }
 
 fn analyze_existing(existing: &[u8]) -> ExistingAnalysis {
+    #[cfg(test)]
+    analyze_probe::record_call();
     let mut offset = 0usize;
     while offset < existing.len() {
         if let Some(relative_end) = existing[offset..].iter().position(|byte| *byte == b'\n') {
@@ -236,7 +323,6 @@ fn analyze_existing(existing: &[u8]) -> ExistingAnalysis {
         let tail = &existing[offset..];
         if is_valid_audit_line(tail) {
             return ExistingAnalysis::Clean {
-                clean_len: existing.len(),
                 needs_newline: true,
             };
         }
@@ -246,7 +332,6 @@ fn analyze_existing(existing: &[u8]) -> ExistingAnalysis {
         };
     }
     ExistingAnalysis::Clean {
-        clean_len: existing.len(),
         needs_newline: false,
     }
 }
@@ -519,5 +604,83 @@ mod tests {
         let mut corrupt_path = path.as_os_str().to_os_string();
         corrupt_path.push(".corrupt-1");
         assert!(!PathBuf::from(corrupt_path).exists());
+    }
+
+    #[test]
+    fn audit_log_append_uses_cached_tip_without_reparsing_full_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote-audit.jsonl");
+        let mut seeded = String::new();
+        for index in 0..2000u64 {
+            let event = RemoteAuditEvent::Authenticated {
+                device_id: format!("dev-{index}"),
+                at_ms: index,
+            };
+            seeded.push_str(&serde_json::to_string(&event).expect("serialize seed event"));
+            seeded.push('\n');
+        }
+        std::fs::write(&path, seeded).expect("seed large log");
+
+        let log = RemoteAuditLog::new(&path);
+        let before = analyze_probe::call_count();
+        log.append(&RemoteAuditEvent::Authenticated {
+            device_id: "dev-first".to_string(),
+            at_ms: 2000,
+        })
+        .expect("first append");
+        let after_initial = analyze_probe::call_count();
+        assert_eq!(
+            after_initial,
+            before + 1,
+            "first append must validate an existing log once"
+        );
+
+        for index in 0..5u64 {
+            log.append(&RemoteAuditEvent::Authenticated {
+                device_id: format!("dev-cached-{index}"),
+                at_ms: 3000 + index,
+            })
+            .expect("cached append");
+        }
+        assert_eq!(
+            analyze_probe::call_count(),
+            after_initial,
+            "steady-state appends must not reparse the full log"
+        );
+
+        let mut external = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open external writer");
+        let external_event = RemoteAuditEvent::Authenticated {
+            device_id: "dev-external".to_string(),
+            at_ms: 4000,
+        };
+        let mut external_line =
+            serde_json::to_vec(&external_event).expect("serialize external event");
+        external_line.push(b'\n');
+        external.write_all(&external_line).expect("external append");
+        external.sync_all().expect("sync external append");
+
+        let before_external = analyze_probe::call_count();
+        log.append(&RemoteAuditEvent::Authenticated {
+            device_id: "dev-after-external".to_string(),
+            at_ms: 4001,
+        })
+        .expect("append after external change");
+        assert_eq!(
+            analyze_probe::call_count(),
+            before_external + 1,
+            "external file changes must trigger a fresh validation"
+        );
+        let events = log.events().expect("events");
+        assert_eq!(events.len(), 2000 + 1 + 5 + 1 + 1);
+        assert_eq!(
+            events.last(),
+            Some(&RemoteAuditEvent::Authenticated {
+                device_id: "dev-after-external".to_string(),
+                at_ms: 4001,
+            })
+        );
     }
 }

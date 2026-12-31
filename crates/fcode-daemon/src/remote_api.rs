@@ -347,12 +347,11 @@ fn record_replay(
     Ok(())
 }
 
-pub(crate) fn audit_event(
-    state: &DaemonState,
+pub(crate) fn append_audit_event(
+    remote_audit: &Mutex<Option<fcode_remote::RemoteAuditLog>>,
     event: &RemoteAuditEvent,
 ) -> Result<(), RemoteError> {
-    let audit = state
-        .remote_audit
+    let audit = remote_audit
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match audit.as_ref() {
@@ -361,10 +360,35 @@ pub(crate) fn audit_event(
     }
 }
 
+/// Append an audit event on the blocking pool so disk `sync_all` work never
+/// stalls an async worker thread.
+pub(crate) async fn audit_event(
+    state: &DaemonState,
+    event: &RemoteAuditEvent,
+) -> Result<(), RemoteError> {
+    let remote_audit = Arc::clone(&state.remote_audit);
+    let event = event.clone();
+    tokio::task::spawn_blocking(move || append_audit_event(&remote_audit, &event))
+        .await
+        .map_err(|error| {
+            RemoteError::Io(std::io::Error::other(format!(
+                "audit append task failed: {error}"
+            )))
+        })?
+}
+
+/// Synchronous audit append for non-async background callers.
+pub(crate) fn audit_event_blocking(
+    state: &DaemonState,
+    event: &RemoteAuditEvent,
+) -> Result<(), RemoteError> {
+    append_audit_event(&state.remote_audit, event)
+}
+
 /// Authenticate and authorize a signed device request. Revocation is checked
 /// against the latest on-disk registry before and after signature verification,
 /// so a revoked device fails on the very next request.
-pub fn authenticate_device_request(
+pub async fn authenticate_device_request(
     state: &DaemonState,
     method: &Method,
     uri: &Uri,
@@ -372,14 +396,16 @@ pub fn authenticate_device_request(
     body_sha256_hex: &str,
     now_ms: u64,
 ) -> Result<AuthenticatedDevice, DeviceAuthError> {
-    let registry_slot = state
-        .remote_devices
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if registry_slot.is_none() {
+    let devices_enabled = {
+        let registry_slot = state
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry_slot.is_some()
+    };
+    if !devices_enabled {
         return Err(DeviceAuthError::Disabled);
     }
-    drop(registry_slot);
 
     let device_id = header_str(headers, DEVICE_ID_HEADER)
         .ok_or(DeviceAuthError::InvalidHeaders)?
@@ -423,15 +449,16 @@ pub fn authenticate_device_request(
         nonce,
     );
 
-    let registry_slot = state
-        .remote_devices
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(registry) = registry_slot.as_ref() else {
-        return Err(DeviceAuthError::Disabled);
+    let mut registry = {
+        let registry_slot = state
+            .remote_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(registry) = registry_slot.as_ref() else {
+            return Err(DeviceAuthError::Disabled);
+        };
+        registry.clone()
     };
-    let mut registry = registry.clone();
-    drop(registry_slot);
     let record = match registry.verify_reconnect(device_id, &transcript, &signature, now_ms) {
         Ok(record) => record,
         Err(RemoteError::DeviceRevoked(_)) => return Err(DeviceAuthError::DeviceRevoked),
@@ -465,7 +492,8 @@ pub fn authenticate_device_request(
                         granted: record.scope,
                         at_ms: now_ms,
                     },
-                );
+                )
+                .await;
                 return Err(DeviceAuthError::ScopeDenied);
             }
             Err(error @ (RemoteError::Io(_) | RemoteError::Json(_))) => {
@@ -484,13 +512,18 @@ pub fn authenticate_device_request(
     // the replay cache. The key is device and nonce only, never the raw
     // signature hex representation, and capacity is isolated per device.
     record_replay(&state.remote_device_nonces, device_id, nonce, now_ms)?;
-    let _ = audit_event(
-        state,
-        &RemoteAuditEvent::Authenticated {
-            device_id: device_id.to_string(),
-            at_ms: now_ms,
-        },
-    );
+    // Read-only GET polling is high-frequency; avoid writing an audit record
+    // for every poll and reserve Authenticated events for mutating requests.
+    if method != Method::GET {
+        let _ = audit_event(
+            state,
+            &RemoteAuditEvent::Authenticated {
+                device_id: device_id.to_string(),
+                at_ms: now_ms,
+            },
+        )
+        .await;
+    }
     Ok(AuthenticatedDevice {
         device_id: device_id.to_string(),
         scope: record.scope,
@@ -547,6 +580,7 @@ fn remote_error_response(error: &RemoteError) -> (StatusCode, Json<ApiError>) {
         RemoteError::PairingThrottled { .. } => StatusCode::TOO_MANY_REQUESTS,
         RemoteError::PairingLockedOut | RemoteError::ScopeDenied { .. } => StatusCode::FORBIDDEN,
         RemoteError::DeviceRevoked(_) => StatusCode::FORBIDDEN,
+        RemoteError::Io(_) | RemoteError::Json(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
     let code = match error {
@@ -562,6 +596,7 @@ fn remote_error_response(error: &RemoteError) -> (StatusCode, Json<ApiError>) {
         RemoteError::PublicKeyAlreadyRegistered(_) => "public_key_already_registered",
         RemoteError::DeviceNotFound(_) => "device_not_found",
         RemoteError::DeviceRevoked(_) => "device_revoked",
+        RemoteError::Io(_) | RemoteError::Json(_) => "remote_storage_unavailable",
         _ => "remote_error",
     };
     (
@@ -737,10 +772,12 @@ pub async fn finish_host(
     let confirm_tag = STANDARD
         .decode(body.confirm_tag.trim())
         .map_err(|_| invalid_body("invalid base64 confirm_tag"))?;
-    let mut store = pairing_store(&state)?;
-    let store = store.as_mut().expect("checked above");
-    let result = match store.finish_host(&pairing_id, &remote_message, &confirm_tag, now_unix_ms())
-    {
+    let result = {
+        let mut store = pairing_store(&state)?;
+        let store = store.as_mut().expect("checked above");
+        store.finish_host(&pairing_id, &remote_message, &confirm_tag, now_unix_ms())
+    };
+    let result = match result {
         Ok(verification) => verification,
         Err(error) => {
             let _ = audit_event(
@@ -750,7 +787,8 @@ pub async fn finish_host(
                     reason: error.to_string(),
                     at_ms: now_unix_ms(),
                 },
-            );
+            )
+            .await;
             return Err(remote_error_response(&error));
         }
     };
@@ -782,25 +820,28 @@ pub async fn confirm_pairing(
     Json(body): Json<ConfirmPairingBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
     let now_ms = now_unix_ms();
-    let mut store = pairing_store(&state)?;
-    let mut registry = device_registry(&state)?;
-    let store = store.as_mut().expect("checked above");
-    let registry = registry.as_mut().expect("checked above");
-    let record =
-        match store.confirm_pairing(&pairing_id, body.accept, body.enrollment, registry, now_ms) {
-            Ok(record) => record,
-            Err(error) => {
-                let _ = audit_event(
-                    &state,
-                    &RemoteAuditEvent::PairingFailed {
-                        pairing_id: pairing_id.clone(),
-                        reason: error.to_string(),
-                        at_ms: now_ms,
-                    },
-                );
-                return Err(remote_error_response(&error));
-            }
-        };
+    let result = {
+        let mut store = pairing_store(&state)?;
+        let mut registry = device_registry(&state)?;
+        let store = store.as_mut().expect("checked above");
+        let registry = registry.as_mut().expect("checked above");
+        store.confirm_pairing(&pairing_id, body.accept, body.enrollment, registry, now_ms)
+    };
+    let record = match result {
+        Ok(record) => record,
+        Err(error) => {
+            let _ = audit_event(
+                &state,
+                &RemoteAuditEvent::PairingFailed {
+                    pairing_id: pairing_id.clone(),
+                    reason: error.to_string(),
+                    at_ms: now_ms,
+                },
+            )
+            .await;
+            return Err(remote_error_response(&error));
+        }
+    };
     state
         .remote_pairing_sas
         .lock()
@@ -813,7 +854,9 @@ pub async fn confirm_pairing(
             scope: record.scope,
             at_ms: now_ms,
         },
-    ) {
+    )
+    .await
+    {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError {
@@ -848,12 +891,13 @@ pub async fn revoke_device(
     Path(device_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<ApiError>)> {
     let now_ms = now_unix_ms();
-    let mut registry = device_registry(&state)?;
-    let revocation = registry
-        .as_mut()
-        .expect("checked above")
-        .revoke_device_classified(&device_id);
-    drop(registry);
+    let revocation = {
+        let mut registry = device_registry(&state)?;
+        registry
+            .as_mut()
+            .expect("checked above")
+            .revoke_device_classified(&device_id)
+    };
     let record = match revocation {
         Ok(record) => record,
         Err(error) => {
@@ -872,7 +916,9 @@ pub async fn revoke_device(
             device_id: record.device_id.clone(),
             at_ms: now_ms,
         },
-    ) {
+    )
+    .await
+    {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError {
@@ -1413,12 +1459,31 @@ mod tests {
             )),
             "paired audit event missing: {audit:?}"
         );
-        assert!(
-            audit
-                .iter()
-                .any(|event| matches!(event, RemoteAuditEvent::Authenticated { device_id, .. } if device_id == "dev-approval")),
-            "authenticated audit event missing: {audit:?}"
+        let authenticated_count = audit
+            .iter()
+            .filter(|event| {
+                matches!(event, RemoteAuditEvent::Authenticated { device_id, .. } if device_id == "dev-approval")
+            })
+            .count();
+        assert_eq!(
+            authenticated_count, 1,
+            "only the mutating POST should emit an authenticated audit event: {audit:?}"
         );
+    }
+
+    #[test]
+    fn remote_storage_errors_map_to_503() {
+        let json_error =
+            serde_json::from_str::<Value>("{").expect_err("truncated json must fail to parse");
+        for error in [
+            RemoteError::Io(std::io::Error::other("disk unavailable")),
+            RemoteError::Json(json_error),
+        ] {
+            let (status, Json(body)) = remote_error_response(&error);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body.code, "remote_storage_unavailable");
+            assert!(!body.retryable);
+        }
     }
 
     #[tokio::test]
