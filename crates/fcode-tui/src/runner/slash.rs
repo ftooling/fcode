@@ -27,20 +27,20 @@ pub(super) fn dispatch_slash(
         "/sessions" => state.open_mode(Mode::SessionTree),
         "/attach" => {
             if rest.is_empty() {
-                state.set_status("usage: /attach <session_id>");
+                state.set_status(state.t().attach_usage);
             } else {
                 let target = rest.to_string();
-                let check = runtime.block_on(client.get(&format!("/api/v1/sessions/{target}")));
+                let check = runtime.block_on(client.snapshot(&target));
                 match check {
                     Ok(_) => {
                         state.switch_session(target.clone());
                         if let Ok(mut active) = active_session.lock() {
                             *active = Some(target.clone());
                         }
-                        state.set_status(format!("attached · {target}"));
+                        state.set_status(state.t().attach_done.replace("{session}", &target));
                     }
                     Err(error) => {
-                        state.set_status(format!("attach failed: {error}"));
+                        state.set_status(state.t().attach_failed.replace("{error}", &error));
                     }
                 }
             }
@@ -2614,5 +2614,163 @@ mod tests {
             select_remote_workspace(&mut state, &runtime, &client, "/tmp").expect("local cd");
         assert!(!handled, "local environments keep the normal /cd path");
         assert_eq!(state.active_environment, "local");
+    }
+
+    const CURRENT_SESSION: &str = "019b0000-0000-7000-8000-0000000000a1";
+    const OTHER_SESSION: &str = "019b0000-0000-7000-8000-0000000000b2";
+    const UNKNOWN_SESSION: &str = "019b0000-0000-7000-8000-0000000000c3";
+
+    /// Loopback daemon that knows only `OTHER_SESSION`, including its `/events`
+    /// sub-route, and answers 404 for every other path like the real one.
+    fn attach_daemon() -> (DaemonClient, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+        let address = listener.local_addr().expect("mock address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let head = BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                let request = head.first().cloned().unwrap_or_default();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().expect("request log").push(request);
+                let session = format!("/api/v1/sessions/{OTHER_SESSION}");
+                let (status, body) = if path == session {
+                    (
+                        "200 OK",
+                        json!({"summary": {"id": OTHER_SESSION, "title": "other", "status": "idle"}}),
+                    )
+                } else if path == format!("{session}/events") {
+                    ("200 OK", json!({"events": []}))
+                } else {
+                    (
+                        "404 Not Found",
+                        json!({"code": "not_found", "message": "session does not exist"}),
+                    )
+                };
+                let body = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let client = DaemonClient::new(format!("http://{address}")).expect("client");
+        (client, requests)
+    }
+
+    /// Run one `/attach` line from a session that already has a transcript.
+    fn attach_from_current_session(
+        line: &str,
+        locale: fcode_tui::Locale,
+    ) -> (AppState, Option<String>, Vec<String>) {
+        let (runtime, _, tx, active) = fixture();
+        let (client, requests) = attach_daemon();
+        *active.lock().expect("active session") = Some(CURRENT_SESSION.to_string());
+        let mut state = AppState {
+            session: Some(CURRENT_SESSION.to_string()),
+            messages: vec![message(fcode_tui::Role::User, "keep me")],
+            // `Default` reads the locale from the user's own settings file.
+            locale,
+            ..AppState::default()
+        };
+        dispatch_slash(line, &mut state, &runtime, &client, &tx, &active).expect("attach");
+        let active = active.lock().expect("active session").clone();
+        let requests = requests.lock().expect("request log").clone();
+        (state, active, requests)
+    }
+
+    fn assert_current_session_kept(state: &AppState, active: Option<&str>) {
+        assert_eq!(state.session.as_deref(), Some(CURRENT_SESSION));
+        assert_eq!(active, Some(CURRENT_SESSION), "the poller must not move");
+        assert_eq!(state.messages.len(), 1, "the transcript must survive");
+        assert_eq!(state.messages[0].text, "keep me");
+    }
+
+    #[test]
+    fn attach_without_id_shows_usage_and_asks_nothing() {
+        for line in ["/attach", "/attach   "] {
+            let (state, active, requests) =
+                attach_from_current_session(line, fcode_tui::Locale::En);
+            assert_eq!(state.status, "usage: /attach <session_id>");
+            assert_current_session_kept(&state, active.as_deref());
+            assert!(requests.is_empty(), "no id means no daemon request");
+        }
+    }
+
+    #[test]
+    fn attach_unknown_id_keeps_the_current_session() {
+        let (state, active, _) = attach_from_current_session(
+            &format!("/attach {UNKNOWN_SESSION}"),
+            fcode_tui::Locale::En,
+        );
+        assert_current_session_kept(&state, active.as_deref());
+        assert_eq!(
+            state.status,
+            "attach failed: daemon HTTP 404: session does not exist"
+        );
+    }
+
+    #[test]
+    fn attach_valid_id_switches_the_session() {
+        let (state, active, requests) =
+            attach_from_current_session(&format!("/attach {OTHER_SESSION}"), fcode_tui::Locale::En);
+        assert_eq!(state.session.as_deref(), Some(OTHER_SESSION));
+        assert_eq!(
+            active.as_deref(),
+            Some(OTHER_SESSION),
+            "the poller must follow the new session"
+        );
+        assert!(state.messages.is_empty(), "the old transcript is cleared");
+        assert_eq!(state.status, format!("attached · {OTHER_SESSION}"));
+        assert_eq!(
+            requests,
+            [format!("GET /api/v1/sessions/{OTHER_SESSION} HTTP/1.1")]
+        );
+    }
+
+    #[test]
+    fn attach_id_cannot_reach_another_daemon_route() {
+        // Each of these resolves to a path the daemon answers with 200 when the
+        // id is pasted into the URL as is, so a wrong id would look attached.
+        for id in [
+            format!("{OTHER_SESSION}/events"),
+            format!("{OTHER_SESSION}#note"),
+            format!("{UNKNOWN_SESSION}/../{OTHER_SESSION}"),
+        ] {
+            let (state, active, _) =
+                attach_from_current_session(&format!("/attach {id}"), fcode_tui::Locale::En);
+            assert_current_session_kept(&state, active.as_deref());
+            assert!(
+                state.status.starts_with("attach failed: "),
+                "{id}: {}",
+                state.status
+            );
+        }
+    }
+
+    #[test]
+    fn attach_messages_follow_the_selected_language() {
+        let status = |line: &str| {
+            attach_from_current_session(line, fcode_tui::Locale::Tr)
+                .0
+                .status
+        };
+        assert_eq!(status("/attach"), "kullanım: /attach <session_id>");
+        assert_eq!(
+            status(&format!("/attach {OTHER_SESSION}")),
+            format!("bağlandı · {OTHER_SESSION}")
+        );
+        assert_eq!(
+            status(&format!("/attach {UNKNOWN_SESSION}")),
+            "bağlanılamadı: daemon HTTP 404: session does not exist"
+        );
     }
 }
