@@ -402,7 +402,12 @@ async fn panel_data(
             .runtime_mode
             .is_some_and(crate::session_policy::RuntimeMode::is_non_interactive)
             || permission != PermissionMode::Ask;
-        if !non_interactive && !state.mcp.is_tool_trusted(session_id, &namespaced) {
+        if !non_interactive
+            && !state
+                .mcp
+                .is_tool_trusted_after_discovery(session_id, &namespaced)
+                .await
+        {
             return Err(VerticalApiError::bad_request(
                 "mcp_trust_required",
                 "panel MCP tool is untrusted in an approval-required session",
@@ -410,7 +415,7 @@ async fn panel_data(
         }
         let output = state
             .mcp
-            .call_tool(session_id, &namespaced, json!({}))
+            .call_tool_direct(session_id, &namespaced, json!({}))
             .await
             .map_err(|error| VerticalApiError::bad_gateway("panel_mcp_failed", error))?;
         bounded_payload_json(&output)?

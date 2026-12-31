@@ -1044,6 +1044,115 @@ async fn static_http_cache_enables_offline_startup_lazy_reconnect_and_toggle_reu
 }
 
 #[tokio::test]
+async fn direct_panel_call_uses_lookup_snapshot_after_manifest_refresh() {
+    let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
+    let (url, mock) = spawn_mock_cache_mcp().await;
+    write_static_mcp_server(&state, static_http_server(&url, false));
+
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    let session_seed =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    assert!(
+        wait_for_tool(
+            &state.mcp,
+            session_seed,
+            "mcp__cachefake__echo",
+            Duration::from_secs(30)
+        )
+        .await,
+        "background discovery did not expose the tool"
+    );
+    wait_for_server_status(
+        &state.mcp,
+        session_seed,
+        "connected",
+        Duration::from_secs(30),
+    )
+    .await;
+    let cache_path = fcode_daemon::mcp_session::manifest_cache_path_for(&state.mcp_config_file);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cache_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cache_path.exists(), "manifest cache was not written");
+    state.mcp.disconnect_session(session_seed).await;
+
+    *mock.mode.lock().expect("mode") = MockCacheMode::Offline;
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "offline create failed: {created}");
+    let session =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(&state.mcp, session, "error", Duration::from_secs(30)).await;
+    let advertised = state.mcp.tool_definitions(session);
+    assert_eq!(advertised.len(), 1);
+    assert_eq!(advertised[0].name, "mcp__cachefake__echo");
+    assert!(advertised[0].parameters["properties"]["mode"].is_null());
+
+    *mock.schema.lock().expect("schema") = json!({
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "mode": {"type": "string"}
+        },
+        "required": ["text"]
+    });
+    *mock.mode.lock().expect("mode") = MockCacheMode::Online;
+
+    let calls_before = mock.calls.load(Ordering::SeqCst);
+    let stale_error = state
+        .mcp
+        .call_tool(session, "mcp__cachefake__echo", json!({"text": "stale"}))
+        .await
+        .expect_err("model call must reject the changed schema");
+    assert!(
+        stale_error.contains("cached manifest is stale"),
+        "unexpected model stale error: {stale_error}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        calls_before,
+        "stale model call must not invoke the tool"
+    );
+    let stale_again = state
+        .mcp
+        .call_tool(
+            session,
+            "mcp__cachefake__echo",
+            json!({"text": "still stale"}),
+        )
+        .await
+        .expect_err("model call must stay stale until definitions refresh");
+    assert!(
+        stale_again.contains("cached manifest is stale"),
+        "unexpected model stale error: {stale_again}"
+    );
+
+    let direct = state
+        .mcp
+        .call_tool_direct(session, "mcp__cachefake__echo", json!({}))
+        .await
+        .expect("direct panel call must use its own lookup snapshot after refresh");
+    assert_eq!(direct, "mock echoed: ");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), calls_before + 1);
+
+    let refreshed = state.mcp.tool_definitions(session);
+    assert_eq!(
+        refreshed[0].parameters["properties"]["mode"]["type"],
+        json!("string")
+    );
+    let output = state
+        .mcp
+        .call_tool(session, "mcp__cachefake__echo", json!({"text": "fresh"}))
+        .await
+        .expect("model call should succeed after refreshed definitions");
+    assert_eq!(output, "mock echoed: fresh");
+    state.mcp.disconnect_session(session).await;
+}
+
+#[tokio::test]
 async fn hanging_static_server_does_not_block_startup_or_teardown() {
     let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
     let (url, mock) = spawn_mock_cache_mcp().await;

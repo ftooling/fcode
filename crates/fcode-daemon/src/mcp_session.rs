@@ -66,6 +66,12 @@ struct AdvertisedTool {
     schema_sha256: String,
 }
 
+#[derive(Clone, Copy)]
+enum ToolCallOrigin {
+    Model,
+    Direct,
+}
+
 struct ServerEntry {
     config: McpServerConfig,
     trusted: AtomicBool,
@@ -434,6 +440,11 @@ impl McpSessionRegistry {
             .as_deref()
             .map(load_manifest_cache)
             .unwrap_or_default();
+        let replacing_names: HashSet<String> = configs
+            .iter()
+            .filter(|config| config.enabled)
+            .map(|config| config.name.clone())
+            .collect();
         let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
         let replaced = {
             let _publish = self
@@ -464,7 +475,7 @@ impl McpSessionRegistry {
                 let tools = namespace_tools(
                     &config.name,
                     &cached_tools,
-                    &self.existing_tool_names(session_id, &newly_connected),
+                    &self.existing_tool_names(session_id, &newly_connected, &replacing_names),
                 );
                 let entry = Arc::new(ServerEntry {
                     config: config.clone(),
@@ -538,6 +549,11 @@ impl McpSessionRegistry {
             }));
         }
         let mut newly_connected: Vec<Arc<ServerEntry>> = Vec::new();
+        let replacing_names: HashSet<String> = configs
+            .iter()
+            .filter(|config| config.enabled)
+            .map(|config| config.name.clone())
+            .collect();
         let replaced = {
             let _publish = self
                 .publish_lock
@@ -548,7 +564,7 @@ impl McpSessionRegistry {
                 let tools = namespace_tools(
                     &config.name,
                     client.tools(),
-                    &self.existing_tool_names(session_id, &newly_connected),
+                    &self.existing_tool_names(session_id, &newly_connected, &replacing_names),
                 );
                 if let Some(path) = cache_path
                     && let Err(error) = persist_namespaced_manifest_cache(path, &config, &tools)
@@ -624,12 +640,16 @@ impl McpSessionRegistry {
         &self,
         session_id: SessionId,
         pending: &[Arc<ServerEntry>],
+        replacing_names: &HashSet<String>,
     ) -> HashSet<String> {
         let mut names = HashSet::new();
         if let Ok(sessions) = self.sessions.read()
             && let Some(entry) = sessions.get(&session_id)
         {
             for server in &entry.servers {
+                if replacing_names.contains(&server.config.name) {
+                    continue;
+                }
                 let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
                 for tool in guard.iter() {
                     names.insert(tool.namespaced.clone());
@@ -772,6 +792,21 @@ impl McpSessionRegistry {
         false
     }
 
+    /// Whether a session marks the server owning `namespaced_tool` as trusted
+    /// for headless auto-approval, waiting bounded for pending background
+    /// discovery when the tool is not advertised yet.
+    pub async fn is_tool_trusted_after_discovery(
+        &self,
+        session_id: SessionId,
+        namespaced_tool: &str,
+    ) -> bool {
+        if !self.session_advertises_tool(session_id, namespaced_tool) {
+            self.wait_for_pending_discovery(session_id, namespaced_tool)
+                .await;
+        }
+        self.is_tool_trusted(session_id, namespaced_tool)
+    }
+
     /// Update the default trust policy for ephemeral host-injected servers
     /// (configs with an explicit `trusted` flag keep their declared value).
     pub fn set_session_trust(&self, session_id: SessionId, default_trusted: bool) {
@@ -802,6 +837,36 @@ impl McpSessionRegistry {
         namespaced: &str,
         arguments: Value,
     ) -> Result<String, String> {
+        self.call_tool_with_origin(session_id, namespaced, arguments, ToolCallOrigin::Model)
+            .await
+    }
+
+    /// Invoke one namespaced external MCP tool for a direct panel request.
+    ///
+    /// Unlike model-generated calls, direct calls validate against the lookup
+    /// snapshot captured for this call instead of the last model-advertised
+    /// tool digest, so a panel can recover after a manifest refresh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tool is unknown or the MCP call fails.
+    pub async fn call_tool_direct(
+        &self,
+        session_id: SessionId,
+        namespaced: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
+        self.call_tool_with_origin(session_id, namespaced, arguments, ToolCallOrigin::Direct)
+            .await
+    }
+
+    async fn call_tool_with_origin(
+        &self,
+        session_id: SessionId,
+        namespaced: &str,
+        arguments: Value,
+        origin: ToolCallOrigin,
+    ) -> Result<String, String> {
         let mut target = self.lookup_tool_target(session_id, namespaced)?;
         if target.is_none()
             && self
@@ -813,18 +878,23 @@ impl McpSessionRegistry {
         let Some((server, original, lookup_schema)) = target else {
             return Err(format!("unknown external MCP tool `{namespaced}`"));
         };
-        let advertised = self.advertised_tool(session_id, namespaced);
-        if let Some(advertised) = &advertised
-            && advertised.server != server.config.name
-        {
-            return Err(format!(
-                "MCP server `{}` tool `{original}`: cached manifest is stale because the tool was advertised by server `{}`; the manifest was refreshed, retry with the updated tool definitions",
-                server.config.name, advertised.server
-            ));
-        }
-        let expected_schema = advertised
-            .map(|tool| tool.schema_sha256)
-            .unwrap_or(lookup_schema);
+        let expected_schema = match origin {
+            ToolCallOrigin::Model => {
+                let advertised = self.advertised_tool(session_id, namespaced);
+                if let Some(advertised) = &advertised
+                    && advertised.server != server.config.name
+                {
+                    return Err(format!(
+                        "MCP server `{}` tool `{original}`: cached manifest is stale because the tool was advertised by server `{}`; the manifest was refreshed, retry with the updated tool definitions",
+                        server.config.name, advertised.server
+                    ));
+                }
+                advertised
+                    .map(|tool| tool.schema_sha256)
+                    .unwrap_or(lookup_schema)
+            }
+            ToolCallOrigin::Direct => lookup_schema,
+        };
         let mut setup_attempts = 0u8;
         let mut client_guard = loop {
             if let Err(error) = self.ensure_server_connected(session_id, &server).await {
@@ -833,10 +903,24 @@ impl McpSessionRegistry {
                     server.config.name
                 ));
             }
+            let guard = server.client.lock().await;
+            if guard.is_none() {
+                drop(guard);
+                if setup_attempts >= 2 {
+                    return Err(format!(
+                        "MCP server `{}` tool `{original}`: connection is not available",
+                        server.config.name
+                    ));
+                }
+                setup_attempts += 1;
+                continue;
+            }
             // If the live manifest no longer contains this tool, or its schema
             // changed relative to the descriptor that was advertised or
-            // captured at lookup, refresh has already happened in
-            // ensure_server_connected; refuse to dispatch against a mismatch.
+            // captured at lookup, refresh has already happened; refuse to
+            // dispatch against a mismatch. The client lock keeps this check
+            // consistent with the client that will receive the call because
+            // install_fresh_client updates server.tools under the same lock.
             let manifest_mismatch = {
                 let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
                 match guard.iter().find(|tool| tool.original == original) {
@@ -848,23 +932,13 @@ impl McpSessionRegistry {
                 }
             };
             if let Some(reason) = manifest_mismatch {
+                drop(guard);
                 return Err(format!(
                     "MCP server `{}` tool `{original}`: cached manifest is stale because {reason}; the manifest was refreshed, retry with the updated tool definitions",
                     server.config.name
                 ));
             }
-            let guard = server.client.lock().await;
-            if guard.is_some() {
-                break guard;
-            }
-            drop(guard);
-            if setup_attempts >= 2 {
-                return Err(format!(
-                    "MCP server `{}` tool `{original}`: connection is not available",
-                    server.config.name
-                ));
-            }
-            setup_attempts += 1;
+            break guard;
         };
         let Some(client) = client_guard.as_mut() else {
             return Err(format!(
@@ -1725,6 +1799,187 @@ done
             .await
             .expect("call should wait for pending discovery");
         assert_eq!(output, "slow echoed");
+        registry.disconnect_session(session).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn is_tool_trusted_after_discovery_waits_for_slow_startup() {
+        const SLOW_STDIO_SCRIPT: &str = r#"#!/bin/sh
+sleep 0.5
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"slow-stdio","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"stdio_echo","description":"Echo from slow stdio","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"slow echoed"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("slow_stdio.sh");
+        std::fs::write(&script, SLOW_STDIO_SCRIPT).expect("write script");
+        let config = |name: &str, trusted: bool| McpServerConfig {
+            name: name.to_string(),
+            transport: "stdio".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![script.display().to_string()],
+            cwd: None,
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: Some(5_000),
+            trusted: Some(trusted),
+            enabled: true,
+            disabled_tools: Vec::new(),
+        };
+        let registry = McpSessionRegistry::new();
+
+        let trusted_session = SessionId::new();
+        let view = registry
+            .connect_servers(trusted_session, &[config("slowtrusted", true)], true, false)
+            .await
+            .expect("connect_servers returns immediately");
+        assert_eq!(view.tool_count, 0);
+        let started = Instant::now();
+        assert!(
+            registry
+                .is_tool_trusted_after_discovery(trusted_session, "mcp__slowtrusted__stdio_echo",)
+                .await,
+            "trusted tool should become trusted after discovery"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "trust check should wait for pending discovery"
+        );
+        assert!(registry.session_advertises_tool(trusted_session, "mcp__slowtrusted__stdio_echo"));
+
+        let untrusted_session = SessionId::new();
+        let view = registry
+            .connect_servers(
+                untrusted_session,
+                &[config("slowuntrusted", false)],
+                false,
+                false,
+            )
+            .await
+            .expect("connect_servers returns immediately");
+        assert_eq!(view.tool_count, 0);
+        let started = Instant::now();
+        assert!(
+            !registry
+                .is_tool_trusted_after_discovery(
+                    untrusted_session,
+                    "mcp__slowuntrusted__stdio_echo",
+                )
+                .await,
+            "untrusted tool must stay untrusted after discovery"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "untrusted check should wait for pending discovery before rejecting"
+        );
+        assert!(
+            registry.session_advertises_tool(untrusted_session, "mcp__slowuntrusted__stdio_echo"),
+            "untrusted tool should be discovered before the trust rejection"
+        );
+
+        registry.disconnect_session(trusted_session).await;
+        registry.disconnect_session(untrusted_session).await;
+    }
+
+    #[tokio::test]
+    async fn reregistering_server_excludes_replaced_entries_from_name_collisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("mcp_manifest_cache.json");
+        let config = |name: &str| McpServerConfig {
+            name: name.to_string(),
+            transport: "streamable_http".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: Some("http://127.0.0.1:1/mcp".to_string()),
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: Some(250),
+            trusted: Some(true),
+            enabled: true,
+            disabled_tools: Vec::new(),
+        };
+        let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}});
+        for name in ["demo", "demo.example", "demo_example"] {
+            let server = config(name);
+            write_manifest_cache_entry(
+                &cache,
+                name,
+                server_fingerprint(&server),
+                vec![CachedMcpTool {
+                    name: "echo".to_string(),
+                    description: "Echo".to_string(),
+                    schema_sha256: schema_digest(&schema),
+                    input_schema: schema.clone(),
+                }],
+            )
+            .expect("write cache entry");
+        }
+        let registry = McpSessionRegistry::new().with_manifest_cache_path(cache);
+        let session = SessionId::new();
+        let tool_names = |session: SessionId| -> Vec<String> {
+            registry
+                .tool_definitions(session)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect()
+        };
+        registry
+            .connect_servers(session, &[config("demo")], true, false)
+            .await
+            .expect("first connect");
+        assert_eq!(tool_names(session), vec!["mcp__demo__echo".to_string()]);
+
+        registry
+            .connect_servers(session, &[config("demo")], true, false)
+            .await
+            .expect("re-register");
+        assert_eq!(
+            tool_names(session),
+            vec!["mcp__demo__echo".to_string()],
+            "re-registering the same server must keep its published name"
+        );
+
+        registry
+            .connect_servers(session, &[config("demo.example")], true, false)
+            .await
+            .expect("surviving colliding server");
+        assert!(
+            tool_names(session).contains(&"mcp__demo_example__echo".to_string()),
+            "first server should publish the unsuffixed colliding name"
+        );
+        registry
+            .connect_servers(session, &[config("demo_example")], true, false)
+            .await
+            .expect("fresh colliding server");
+        let names = tool_names(session);
+        assert_eq!(names.len(), 3, "unexpected tools: {names:?}");
+        assert!(names.contains(&"mcp__demo__echo".to_string()));
+        assert!(names.contains(&"mcp__demo_example__echo".to_string()));
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("mcp__demo_example__echo_")),
+            "a surviving colliding server must still force a suffix: {names:?}"
+        );
+
         registry.disconnect_session(session).await;
     }
 
