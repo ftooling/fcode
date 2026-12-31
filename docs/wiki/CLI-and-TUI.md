@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.0.6:
+Verbatim output on v1.1.0:
 
 ```text
 fcode: native coding-agent harness
@@ -71,7 +71,7 @@ There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
 points at `fcode providers connect <id>` instead of picking a provider on your
 behalf. `fcode --version` prints the package version and baked short git commit
-SHA (`fcode 1.0.6 (commit <sha>)`).
+SHA (`fcode 1.1.0 (commit <sha>)`).
 
 ## Headless runs
 
@@ -330,7 +330,7 @@ for the protocol versions involved.
 
 TUI session commands include `/new`, `/rename <title>`, `/delete confirm`, `/copy`, `/open`, and `/brand` (wordmark reveal). Typing `@` opens a fuzzy picker over git-tracked files; Tab or Enter inserts `@path`, and sending attaches the referenced file content as bounded context.
 
-## v1.0.6 notes, vertical panels, and detached turns
+## Notes, vertical panels, and detached turns
 
 - `fcode notes list|add|delete|export` manages per-session notes stored in the
   SQLite journal database. TUI commands are `/note <title> [:: body]` and

@@ -177,7 +177,7 @@ try {
   }
 
   $installFailedTools = @(([string]$env:FCODE_BENCH_INSTALL_FAILED) -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-  $competitorTools = @("opencode", "claude", "codex", "gemini", "aider")
+  $competitorTools = @("opencode", "claude", "codex", "gemini", "aider", "jcode", "dsh", "goose", "crush", "pi")
   $competitors = @{}
   $toolTargets = @{}
   foreach ($tool in $competitorTools) {
@@ -203,6 +203,49 @@ try {
     } else {
       $status = if ($installFailedTools -contains $tool) { "install_failed" } else { "not_installed" }
       $competitors[$tool] = @{ installed = $false; status = $status }
+    }
+  }
+
+  $controlPlaneTools = @(@{ name = "t3code"; command = "t3"; category = "control_plane" })
+  $controlPlane = @{}
+  $controlPlaneTargets = @{}
+  foreach ($entry in $controlPlaneTools) {
+    $tool = $entry.name
+    $command = $entry.command
+    $found = Get-Command $command -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $versionText = $null
+    if ($found -and $found.Source) {
+      try { $versionText = (& $found.Source --version 2>$null | Select-Object -First 1) } catch { $versionText = $null }
+    }
+    if ($found -and $found.Source -and -not [string]::IsNullOrWhiteSpace([string]$versionText)) {
+      $runtime = Resolve-RuntimeTarget $found.Source
+      $controlPlaneTargets[$tool] = $runtime
+      $treeVar = "FCODE_BENCH_TREE_$($tool.ToUpperInvariant())"
+      $treeRoot = [Environment]::GetEnvironmentVariable($treeVar)
+      if ([string]::IsNullOrWhiteSpace($treeRoot)) { $treeRoot = Split-Path -Parent $found.Source }
+      $controlPlane[$tool] = @{
+        category = $entry.category
+        installed = $true
+        status = "measured"
+        command = $command
+        path = (Get-NeutralToolName $found.Source)
+        version = ([string]$versionText).Trim()
+        upstream_repo = "https://github.com/pingdotgg/t3code"
+        license = "MIT"
+        trademark_notice = "Not affiliated with T3 Tools, Inc."
+        binary_bytes = $runtime.binary_bytes
+        installed_tree_bytes = (Get-TreeBytes $treeRoot)
+      }
+    } else {
+      $status = if ($installFailedTools -contains $tool) { "install_failed" } else { "not_installed" }
+      $controlPlane[$tool] = @{
+        category = $entry.category
+        installed = $false
+        status = $status
+        upstream_repo = "https://github.com/pingdotgg/t3code"
+        license = "MIT"
+        trademark_notice = "Not affiliated with T3 Tools, Inc."
+      }
     }
   }
 
@@ -250,6 +293,42 @@ try {
     }
   }
 
+  $cpWarmStartup = @()
+  $cpColdStartup = @()
+  foreach ($entry in $controlPlaneTools) {
+    if (-not $controlPlaneTargets.ContainsKey($entry.name)) { continue }
+    $runtime = $controlPlaneTargets[$entry.name]
+    foreach ($probe in @(
+      @{ label = "--version"; args = @("--version") },
+      @{ label = "--help"; args = @("--help") }
+    )) {
+      $commandName = "$($entry.name) $($probe.label)"
+      $probeArgs = @($runtime.prefix) + @($probe.args)
+      $warm = Measure-CommandStats $runtime.file $probeArgs 10 3 $runtime.tree_rss
+      $cold = Measure-CommandStats $runtime.file $probeArgs 5 0 $runtime.tree_rss
+      $cpWarmStartup += [pscustomobject]@{
+        command = $commandName
+        median_ms = $warm.median_ms
+        mean_ms = $warm.mean_ms
+        p95_ms = $warm.p95_ms
+        max_ms = $warm.max_ms
+        stddev_ms = $warm.stddev_ms
+        peak_rss_bytes = $warm.peak_rss_bytes
+        exit_ok = $warm.exit_ok
+      }
+      $cpColdStartup += [pscustomobject]@{
+        command = $commandName
+        median_ms = $cold.median_ms
+        mean_ms = $cold.mean_ms
+        p95_ms = $cold.p95_ms
+        max_ms = $cold.max_ms
+        stddev_ms = $cold.stddev_ms
+        peak_rss_bytes = $cold.peak_rss_bytes
+        exit_ok = $cold.exit_ok
+      }
+    }
+  }
+
   $benchWs = Join-Path $isolatedRoot "workspace"
   New-Item -ItemType Directory -Force -Path $benchWs | Out-Null
   for ($k = 1; $k -le 25; $k += 1) {
@@ -265,12 +344,25 @@ try {
     $micro.workspace = "<isolated-ntfs-workspace>"
   }
 
+  $interactiveTools = @{}
+  $memoryTools = @{}
+  foreach ($tool in (@("fcode") + $competitorTools)) {
+    $interactiveTools[$tool] = @{
+      status = "not_measured"
+      reason = "Linux PTY and PSS probe only; not measured on Windows"
+    }
+    $memoryTools[$tool] = @{
+      status = "not_measured"
+      reason = "Linux /proc smaps_rollup PSS only; Windows working set overcounts shared pages"
+    }
+  }
+
   $runner = if ([string]::IsNullOrWhiteSpace($env:BENCH_RUNNER)) { "GitHub-hosted windows-latest" } else { $env:BENCH_RUNNER }
   $commit = (git -C $root rev-parse HEAD)
   $branch = (git -C $root rev-parse --abbrev-ref HEAD)
 
   $result = [ordered]@{
-    schema_version = 1
+    schema_version = 2
     release = $version
     generated_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     commit = $commit
@@ -279,6 +371,25 @@ try {
     competitors = $competitors
     warm_startup = $warmStartup
     cold_startup = $coldStartup
+    interactive = @{
+      method = "Linux 80x24 PTY probe for time to first input and process-tree PSS; not measured on Windows"
+      tools = $interactiveTools
+    }
+    memory_per_session = @{
+      method = "Linux /proc smaps_rollup PSS per additional session; not measured on Windows"
+      trials = 5
+      tools = $memoryTools
+    }
+    control_plane = @{
+      category = "control_plane"
+      note = "pingdotgg/t3code is an Electron and Node.js/TypeScript orchestration UI that drives external agent CLIs and ACP providers. It is not a standalone native agent loop and is excluded from the single-binary agent CLI composite."
+      upstream_repo = "https://github.com/pingdotgg/t3code"
+      license = "MIT"
+      trademark_notice = "Not affiliated with T3 Tools, Inc."
+      tools = $controlPlane
+      warm_startup = $cpWarmStartup
+      cold_startup = $cpColdStartup
+    }
     fcode_binary_bytes = @{
       fcode = (Get-Item "$bin\fcode.exe").Length
       daemon = (Get-Item "$bin\fcode-daemon.exe").Length
@@ -293,6 +404,8 @@ try {
       "Absent competitors are recorded honestly as installed:false with status install_failed or not_installed.",
       "warm_startup uses 3 warmups and 10 runs; cold_startup uses no warmup and 5 runs.",
       "Windows process peak working set is reported per version/help probe; npm shims resolve to the real runtime entry point and thin launcher stubs are sampled across their child process tree. It is not a daemon idle RSS.",
+      "interactive time to first input and memory per additional session are Linux-only PSS/PTY measurements; Windows values are recorded as not_measured with a reason instead of a working-set substitute.",
+      "control_plane records pingdotgg/t3code separately; it is a control-plane orchestration UI over external agent CLIs and ACP providers and is excluded from the single-binary agent CLI composite.",
       "Run on GitHub-hosted standard runners; no local hardware identifiers are recorded."
     )
   }

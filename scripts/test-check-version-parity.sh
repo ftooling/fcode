@@ -164,4 +164,24 @@ write_fixture "$dir" "1.2.0"
 append_readme "$dir" "Requires fcode v1.0.6."
 expect_fail "stale fcode requirement claim is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
 
+# Pinned third-party competitor versions are not fcode version claims.
+dir="$tmp/third-party-competitors"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "Pinned: \`jcode\` v1.12.0, DeepSeek Harness (\`dsh\`) v0.4.0-rc.1, Goose v1.64.0, Crush v1.2.1, and \`pi\` v1.12.0."
+append_readme "$dir" "DeepSeek Harness v0.4.0-rc.1 and \`t3\` v0.1.18 are separate references."
+append_readme "$dir" "Control plane: \`pingdotgg/t3code\` v0.1.18 is recorded separately."
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+`crush`
+v1.2.1 is pinned for the control plane.
+EOF
+expect_pass "pinned third-party competitor versions are ignored" "$dir"
+
+# A stale fcode claim next to a pinned third-party competitor still fails.
+dir="$tmp/third-party-plus-fcode-stale"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "Pinned \`jcode\` v1.12.0; fcode v1.0.6 is stale."
+expect_fail "stale fcode claim next to third-party competitor is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
 echo "VERSION_PARITY_TESTS_OK"

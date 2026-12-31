@@ -46,38 +46,97 @@ hyperfine --warmup 3 --runs 10 --export-json "$startup_json" \
   --ignore-failure >/dev/null
 jq -c '.results[] | {command, median: .summary.time_wall_clock.median, mean: .summary.time_wall_clock.mean, stddev: .summary.time_wall_clock.stddev, min: .summary.time_wall_clock.min, max: .summary.time_wall_clock.max}' "$startup_json"
 
-say "daemon RSS"
-data="$(mktemp -d)"
-socket="$data/ipc/fcode.sock"
-"target/release/fcode-daemon" --db "$data/bench.sqlite3" --http 127.0.0.1:8907 --socket "$socket" \
-  >"$data/daemon.log" 2>&1 &
-pid=$!
-cleanup() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$data"; }
-trap cleanup EXIT
-for _ in $(seq 1 100); do
-  curl -fsS http://127.0.0.1:8907/healthz >/dev/null 2>&1 && break
-  sleep 0.1
-done
-curl -fsS http://127.0.0.1:8907/healthz >/dev/null
-rss() { awk '/VmRSS/ {print $2}' "/proc/$pid/status"; }
-rss_idle="$(rss)"
-create_sessions() {
-  local count="$1" i
+say "daemon memory (RSS and PSS, 5 fresh trials, 1 vs 10 headless sessions)"
+pss_kib_tree() {
+  local root_pid="$1" total=0 pid child pss
+  local queue=("$root_pid")
+  local -A seen=()
+  while ((${#queue[@]} > 0)); do
+    pid="${queue[0]}"
+    queue=("${queue[@]:1}")
+    [ -n "${seen[$pid]:-}" ] && continue
+    seen[$pid]=1
+    pss="$(awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null || true)"
+    total=$((total + ${pss:-0}))
+    if [ -r "/proc/$pid/task/$pid/children" ]; then
+      for child in $(cat "/proc/$pid/task/$pid/children" 2>/dev/null || true); do
+        queue+=("$child")
+      done
+    fi
+  done
+  printf '%s' "$total"
+}
+create_sessions_at() {
+  local port="$1" count="$2" i
   for ((i = 0; i < count; i += 1)); do
-    curl -fsS -X POST http://127.0.0.1:8907/api/v1/sessions \
+    curl -fsS -X POST "http://127.0.0.1:$port/api/v1/sessions" \
       -H 'content-type: application/json' \
       -d "{\"cwd\":\"$root\",\"model\":\"anthropic/claude-sonnet-4-6\",\"title\":\"bench-$i\",\"prompt\":null}" \
       >/dev/null
   done
 }
-create_sessions 1
-rss_one="$(rss)"
-create_sessions 4
-rss_five="$(rss)"
-create_sessions 5
-rss_ten="$(rss)"
-printf 'idle_kib %s\none_session_kib %s\nfive_sessions_kib %s\nten_sessions_kib %s\n' \
-  "$rss_idle" "$rss_one" "$rss_five" "$rss_ten"
+measure_daemon() {
+  local sessions="$1" data port=8907 pid rss_value pss_value i
+  data="$(mktemp -d)"
+  target/release/fcode-daemon --db "$data/bench.sqlite3" --http "127.0.0.1:$port" \
+    --socket "$data/ipc/fcode.sock" >"$data/daemon.log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 100); do
+    curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break
+    sleep 0.1
+  done
+  if ! curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -rf "$data"
+    return 1
+  fi
+  if [ "$sessions" -gt 0 ]; then
+    create_sessions_at "$port" "$sessions"
+  fi
+  sleep 0.2
+  rss_value="$(awk '/^VmRSS:/ {print $2; exit}' "/proc/$pid/status")"
+  pss_value="$(pss_kib_tree "$pid")"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  rm -rf "$data"
+  printf '%s %s\n' "$rss_value" "$pss_value"
+}
+median_kib() {
+  printf '%s\n' "$@" | sort -n | awk '{ a[NR] = $1 } END { if (NR == 0) print 0; else print a[int((NR + 1) / 2)] }'
+}
+json_list() {
+  local IFS=,
+  printf '%s' "$*"
+}
+idle_rss_samples=()
+idle_pss_samples=()
+one_rss_samples=()
+one_pss_samples=()
+ten_rss_samples=()
+ten_pss_samples=()
+extra_pss_samples=()
+for _trial in $(seq 1 5); do
+  read -r r p <<<"$(measure_daemon 0)"
+  idle_rss_samples+=("$r")
+  idle_pss_samples+=("$p")
+  read -r r p <<<"$(measure_daemon 1)"
+  one_rss_samples+=("$r")
+  one_pss_samples+=("$p")
+  read -r r10 p10 <<<"$(measure_daemon 10)"
+  ten_rss_samples+=("$r10")
+  ten_pss_samples+=("$p10")
+  extra_pss_samples+=("$(( (p10 - p) / 9 ))")
+done
+rss_idle="$(median_kib "${idle_rss_samples[@]}")"
+rss_one="$(median_kib "${one_rss_samples[@]}")"
+rss_ten="$(median_kib "${ten_rss_samples[@]}")"
+pss_idle="$(median_kib "${idle_pss_samples[@]}")"
+pss_one="$(median_kib "${one_pss_samples[@]}")"
+pss_ten="$(median_kib "${ten_pss_samples[@]}")"
+pss_extra="$(median_kib "${extra_pss_samples[@]}")"
+printf 'idle_kib %s\none_session_kib %s\nten_sessions_kib %s\nidle_pss_kib %s\none_session_pss_kib %s\nten_sessions_pss_kib %s\nadditional_per_session_pss_kib %s\n' \
+  "$rss_idle" "$rss_one" "$rss_ten" "$pss_idle" "$pss_one" "$pss_ten" "$pss_extra"
 
 say "fcode micro-benchmarks"
 bench_json="$("$bin" bench --json)"
@@ -99,11 +158,12 @@ jq -n \
   --arg machine_memory "$mem" \
   --arg rustc "$rustc_version" \
   --argjson startup "$(jq '.results | map({command, median: .summary.time_wall_clock.median, mean: .summary.time_wall_clock.mean, stddev: .summary.time_wall_clock.stddev, min: .summary.time_wall_clock.min, max: .summary.time_wall_clock.max})' "$startup_json")" \
-  --argjson rss "{\"idle_kib\":$rss_idle,\"one_session_kib\":$rss_one,\"five_sessions_kib\":$rss_five,\"ten_sessions_kib\":$rss_ten}" \
+  --argjson rss "{\"idle_kib\":$rss_idle,\"one_session_kib\":$rss_one,\"ten_sessions_kib\":$rss_ten}" \
+  --argjson pss "{\"idle_kib\":$pss_idle,\"one_session_kib\":$pss_one,\"ten_sessions_kib\":$pss_ten,\"additional_per_session_kib\":$pss_extra,\"trials\":5,\"samples\":{\"idle_kib\":[$(json_list "${idle_pss_samples[@]}")],\"one_session_kib\":[$(json_list "${one_pss_samples[@]}")],\"ten_sessions_kib\":[$(json_list "${ten_pss_samples[@]}")],\"additional_per_session_kib\":[$(json_list "${extra_pss_samples[@]}")]}}" \
   --argjson micro "$bench_json" \
   --argjson mcp "$mcp_json" \
   --argjson hybrid_memory "$memory_json" \
   --argjson sizes "$(jq -n --argjson f "$(stat -c%s target/release/fcode)" --argjson d "$(stat -c%s target/release/fcode-daemon)" --argjson t "$(stat -c%s target/release/fcode-tui)" --argjson m "$(stat -c%s target/release/fcode-mcp)" '{fcode:$f,"fcode-daemon":$d,"fcode-tui":$t,"fcode-mcp":$m}')" \
-  '{commit:$commit, os:$os, cpu:$cpu, cores:$cores, memory:$machine_memory, rustc:$rustc, sizes:$sizes, startup:$startup, rss_kib:$rss, micro:$micro, mcp_dispatch:$mcp, hybrid_memory:$hybrid_memory}' \
+  '{commit:$commit, os:$os, cpu:$cpu, cores:$cores, memory:$machine_memory, rustc:$rustc, sizes:$sizes, startup:$startup, rss_kib:$rss, pss_kib:$pss, micro:$micro, mcp_dispatch:$mcp, hybrid_memory:$hybrid_memory}' \
   >"$out"
 printf '\nwrote %s\n' "$out"

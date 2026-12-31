@@ -18,6 +18,26 @@ recorded in CI
 Reproduce with `scripts/bench-compare.sh` and
 `scripts/bench-compare-windows.ps1`.
 
+These tables are historical v1.0.6 evidence and remain the latest committed
+baseline until the benchmarks workflow refreshes `benchmarks/results.json`. The
+workflow now pins `jcode` v1.12.0, DeepSeek Harness (`dsh`) 0.4.0-rc.1, Goose
+v1.64.0, Crush v1.2.1, and `pi` v1.12.0 alongside the existing tools, verifies
+official checksums, and does not run curl-to-shell installers. The next CI run
+emits schema 2 with interactive time to first input, idle PSS, and PSS per
+additional session. See
+[docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md)
+for the eligibility table, license terms, and method limits.
+
+`pingdotgg/t3code` (version 0.1.18, MIT) is pinned and recorded separately as a
+`category: "control_plane"` reference. It is an Electron and Node.js/TypeScript
+orchestration UI and `t3` CLI over external agent CLIs and ACP providers, not a
+standalone native agent loop, so it is excluded from the single-binary agent CLI
+composite. Attribution is factual only: not affiliated with T3 Tools, Inc., no
+T3 branding. Its remote web/mobile UX maturity and behavioral prompt evals are
+ahead of fcode's current local-first surfaces; fcode's ecosystem is also smaller
+and newer than Claude Code, Codex CLI, and OpenCode, and fcode is
+AGPL-3.0-or-later with a solo maintainer.
+
 ## Multi-competitor startup
 
 Tools installed on both runners where available; unavailable cells are marked

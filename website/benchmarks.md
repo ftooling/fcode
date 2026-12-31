@@ -11,6 +11,26 @@ temporary `HOME` / `USERPROFILE` directory. `fcode` and every installable CLI
 competitor were measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
+The tables below are historical v1.0.6 evidence and remain the latest committed
+baseline until the benchmarks workflow runs after merge and refreshes
+`benchmarks/results.json`. The workflow now pins `jcode` v1.12.0, DeepSeek
+Harness (`dsh`) 0.4.0-rc.1, Goose v1.64.0, Crush v1.2.1, and `pi` v1.12.0
+alongside the existing tools, verifies official checksums, and does not run
+curl-to-shell installers. The next CI run emits schema 2 with interactive time to
+first input, idle PSS, and PSS per additional session. The eligibility table,
+license terms, and method limits are in
+[docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
+
+`pingdotgg/t3code` (version 0.1.18, MIT) is installed and recorded separately as
+a `category: "control_plane"` reference. It is an Electron and Node.js/TypeScript
+orchestration UI and `t3` CLI that drives external agent CLIs and ACP providers,
+not a standalone native agent loop, so it is excluded from the single-binary
+agent CLI composite. Attribution is factual only: not affiliated with T3 Tools,
+Inc., and no T3 branding is used. No benchmark figure for `t3code` is recorded
+on the current runner, so its separate cells stay `not_measured` until CI
+measures that section. Pinned archive URLs, byte counts, and SHA-256 values are
+in [docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
+
 ::: info Measurement vintage
 No benchmark run has been recorded on v1.1.0 yet. Figures below were recorded on
 v1.0.6 (`benchmarks/results.json`) in CI
@@ -131,10 +151,7 @@ in daemon RSS or tool latency.
 | **Claude Code** | Native binary (npm installer; no Node runtime) | CLI, IDE extensions, Desktop app | Anthropic, Bedrock, Vertex AI (ADC), Foundry | String replace + rewind checkpoints | Subagents / Agent Teams | `CLAUDE.md` + MCP + Agent SDK (ACP via adapter) |
 | **OpenAI Codex** | Rust (native binary; npm wrapper) | CLI, Desktop app, IDE extension | OpenAI, Vertex AI (ADC), Bedrock, custom responses providers, local Ollama/LM Studio | Patch apply + git diff + sandbox | Subagents + cloud/local threads | `AGENTS.md` + MCP (ACP via adapter) |
 | **OpenCode** | TypeScript (Bun) + Rust desktop | TUI, Desktop, CLI, IDE/ACP | `models.dev` (`/connect`), local Ollama/LM Studio/vLLM, Vertex AI ADC | Read/edit + diff | Build/plan agents + subagents | `AGENTS.md` + LSP + MCP + ACP v1 |
-| **Cline** | TypeScript (Node/Bun) | VS Code, JetBrains, CLI, Tauri desktop | Major clouds incl. Vertex AI + local Ollama/LM Studio | Diffs + checkpoints | Subtasks + multi-agent teams | `.clinerules` + skills + MCP + ACP |
 | **Goose** | Rust core + Electron (TypeScript) desktop | CLI, Desktop, ACP server | 85+ providers incl. Vertex AI, local Ollama/in-process local | Approval modes + tool permissions | Subagents + recipes | `.goosehints` + MCP-native + ACP |
-| **Continue** | TypeScript (repo read-only, final 2.0.0) | VS Code, JetBrains, CLI | `config.yaml` providers | Autocomplete + apply | IDE agent mode + CLI | Context providers + MCP |
-| **Zed Agent** | Native Rust | Built into Zed | Zed / BYOK / local | Editor buffer review | Editor threads + ACP clients | Zed context + MCP + ACP |
 | **Gemini CLI** | Node.js / TypeScript | Terminal CLI, ACP | Google Gemini + Vertex AI (ADC/key) | Tool-driven edits / shell | Session workflows | MCP + ACP |
 | **Aider** | Python CLI | Terminal CLI | LiteLLM | Search/replace + auto-commits | Architect/editor + repo map | Repo map only (no MCP/ACP) |
 
@@ -146,14 +163,32 @@ repositories on 2026-12-23:
   0.86.2). Current releases move often; the paired same-runner numbers stay the
   benchmark claim. A `0.0 MB` binary cell is a thin launcher or npm shim; the
   runtime lives in the installed package tree shown in the footprint table.
-- Continue's public repository is read-only after its final 2.0.0 release.
 - Claude Code and Codex expose ACP through the external `claude-acp` and
-  `codex-acp` adapters; OpenCode, Cline, Goose, Gemini CLI, and fcode speak ACP
+  `codex-acp` adapters; OpenCode, Goose, Gemini CLI, and fcode speak ACP
   natively. Only fcode advertises both stable ACP v1 and preview v2.
 - Claude Code's installed binary no longer invokes Node.js; Node.js is only
   needed for the legacy npm install path.
 - OpenCode V2 uses a TypeScript server and Bun tooling with a Rust desktop
   client; its Rust CLI/TUI (`opencode-native`) is not shipped yet.
+- `pingdotgg/t3code` is a separate control-plane reference, not a row in this
+  agent CLI table. It is an Electron and Node.js/TypeScript orchestration UI and
+  `t3` CLI over external agent CLIs and ACP providers, licensed MIT, with factual
+  attribution only and no affiliation with T3 Tools, Inc.
+
+Where `fcode` leads: a single native Rust workspace with no Node.js or Electron
+runtime in the core product, sub-2 ms `--version` and `--help` startup on Ubuntu,
+low peak RSS, one shared event-sourced SQLite journal across CLI, TUI, and
+Desktop, hash-anchored edits that reject stale writes, fail-closed OS sandboxing,
+and built-in worktree `/swarm` coordination.
+
+Where `fcode` lags or trades off: its ecosystem, integrations, and community are
+smaller and newer than Claude Code, Codex CLI, and OpenCode. It is
+AGPL-3.0-or-later rather than permissive, maintained by a solo maintainer, and
+has no hosted team SaaS control plane or cross-machine journal sync. Remote WSL
+and SSH sessions still have no OS sandbox. Its local desktop and remote API
+surfaces are less mature than `t3code`'s remote web and mobile UX, and its
+7-task Hermes Harness-Bench is smaller than public behavioral prompt evaluations
+around `t3code`. These are current limits, not roadmap promises.
 
 ## Method and caveats
 

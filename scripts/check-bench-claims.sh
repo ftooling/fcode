@@ -18,7 +18,12 @@ tables=(
   "$root/website/index.md"
 )
 all=("${tables[@]}")
-competitor_tools=(opencode claude codex gemini aider)
+schema_version="$(jq -r '.schema_version // 1' "$json")"
+if [ "$schema_version" -ge 2 ]; then
+  competitor_tools=(opencode claude codex gemini aider jcode dsh goose crush pi)
+else
+  competitor_tools=(opencode claude codex gemini aider)
+fi
 
 version="$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")"
 if [ "$release" != "$version" ]; then
@@ -108,6 +113,18 @@ for tool in "${competitor_tools[@]}"; do
     status="$(jq -r --arg tool "$tool" '.competitors[$tool].status // "unset"' "$json")"
     case "$status" in
       install_failed|not_installed|"N/A (OS unsupported)") ;;
+      not_measured)
+        if [ "$schema_version" -lt 2 ]; then
+          echo "BENCH_DRIFT: absent competitor '$tool' has dishonest status '$status'" >&2
+          fail=1
+        else
+          reason="$(jq -r --arg tool "$tool" '.competitors[$tool].reason // empty' "$json")"
+          if [ -z "$reason" ]; then
+            echo "BENCH_DRIFT: not_measured competitor '$tool' has no reason" >&2
+            fail=1
+          fi
+        fi
+        ;;
       *)
         echo "BENCH_DRIFT: absent competitor '$tool' has dishonest status '$status'" >&2
         fail=1
@@ -198,6 +215,82 @@ for key in idle_kib ten_sessions_kib; do
     expect_any "$(awk -v k="$value" 'BEGIN { printf "%.1f MiB", k / 1024 }')" "${tables[@]}"
   fi
 done
+
+if [ "$schema_version" -ge 2 ]; then
+  # Schema 2 adds interactive time to first input, idle PSS, and PSS per
+  # additional session. Every tool must be present with a measured value or an
+  # explicit not_measured reason; measured figures must appear in the tables.
+  for os in ubuntu windows; do
+    prefix=""
+    [ "$os" = "windows" ] && prefix=".windows"
+    for tool in fcode "${competitor_tools[@]}"; do
+      for section in interactive memory_per_session; do
+        if ! jq -e "${prefix}.${section}.tools[\"${tool}\"] | type == \"object\"" "$json" >/dev/null; then
+          echo "BENCH_DRIFT: $os ${section} is missing tool '$tool'" >&2
+          fail=1
+          continue
+        fi
+        status="$(jq -r "${prefix}.${section}.tools[\"$tool\"].status // \"unset\"" "$json")"
+        if [ "$os" = "ubuntu" ] && [ "$tool" = "fcode" ] && [ "$status" != "measured" ]; then
+          echo "BENCH_DRIFT: ubuntu ${section} fcode must be measured" >&2
+          fail=1
+        fi
+        case "$status" in
+          measured)
+            if [ "$section" = "interactive" ]; then
+              time_ms="$(jq -r "${prefix}.interactive.tools[\"$tool\"].time_to_first_input_ms" "$json")"
+              idle_pss="$(jq -r "${prefix}.interactive.tools[\"$tool\"].idle_pss_bytes" "$json")"
+              if ! printf '%s' "$time_ms" | grep -Eq '^[0-9]+([.][0-9]+)?$' || ! printf '%s' "$idle_pss" | grep -Eq '^[0-9]+$'; then
+                echo "BENCH_DRIFT: $os interactive '$tool' has a non-numeric measured value" >&2
+                fail=1
+              else
+                check_ms "$time_ms" "${tables[@]}"
+                check_mib "$idle_pss" "${tables[@]}"
+              fi
+            else
+              extra_kib="$(jq -r "${prefix}.memory_per_session.tools[\"$tool\"].additional_per_session_kib" "$json")"
+              if ! printf '%s' "$extra_kib" | grep -Eq '^-?[0-9]+([.][0-9]+)?$'; then
+                echo "BENCH_DRIFT: $os memory_per_session '$tool' has a non-numeric measured value" >&2
+                fail=1
+              else
+                expect_any "$(awk -v k="$extra_kib" 'BEGIN { printf "%.1f MiB", k / 1024 }')" "${tables[@]}"
+              fi
+            fi
+            ;;
+          not_measured)
+            reason="$(jq -r "${prefix}.${section}.tools[\"$tool\"].reason // empty" "$json")"
+            if [ -z "$reason" ]; then
+              echo "BENCH_DRIFT: $os ${section} '$tool' is not_measured without a reason" >&2
+              fail=1
+            fi
+            ;;
+          *)
+            echo "BENCH_DRIFT: $os ${section} '$tool' has dishonest status '$status'" >&2
+            fail=1
+            ;;
+        esac
+      done
+    done
+  done
+  if ! jq -e '.internal.pss_kib | type == "object"' "$json" >/dev/null; then
+    echo "BENCH_DRIFT: schema 2 results.json is missing internal.pss_kib" >&2
+    fail=1
+  else
+    for key in idle_kib one_session_kib ten_sessions_kib additional_per_session_kib; do
+      value="$(jq -r ".internal.pss_kib.${key}" "$json")"
+      if ! printf '%s' "$value" | grep -Eq '^-?[0-9]+([.][0-9]+)?$'; then
+        echo "BENCH_DRIFT: internal.pss_kib.${key} is not numeric" >&2
+        fail=1
+      fi
+    done
+    memory_extra="$(jq -r '.memory_per_session.tools.fcode.additional_per_session_kib' "$json")"
+    internal_extra="$(jq -r '.internal.pss_kib.additional_per_session_kib' "$json")"
+    if [ "$memory_extra" != "$internal_extra" ]; then
+      echo "BENCH_DRIFT: fcode memory_per_session drifts from internal.pss_kib" >&2
+      fail=1
+    fi
+  fi
+fi
 
 # Reject un-updated values from earlier baselines and local hardware leaks.
 for stale in \

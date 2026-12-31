@@ -41,52 +41,8 @@ jobs:
         # zizmor: ignore[adhoc-packages] third-party CLI competitors are installed in an isolated runner prefix for benchmarking
         run: |
           set -euo pipefail
-          cargo install hyperfine --locked
-          mkdir -p "$RUNNER_TEMP/opencode"
-          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v2.6.4/opencode-linux-x64.tar.gz" -o "$RUNNER_TEMP/opencode.tar.gz"
-          echo "df2551f1e95cb7f2a2582643303693faf09d0cda16689d5f9f7b1ff380bdd170  $RUNNER_TEMP/opencode.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP/opencode"
-          find "$RUNNER_TEMP/opencode" -maxdepth 2 -type f -name opencode -exec mv {} "$RUNNER_TEMP/opencode/opencode" \;
-          chmod +x "$RUNNER_TEMP/opencode/opencode"
-          "$RUNNER_TEMP/opencode/opencode" --version
-          echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
-          echo "FCODE_BENCH_TREE_OPENCODE=$RUNNER_TEMP/opencode" >> "$GITHUB_ENV"
-
-          failed_tools=""
-          for spec in "claude:@anthropic-ai/claude-code" "codex:@openai/codex" "gemini:@google/gemini-cli"; do
-            tool="${spec%%:*}"
-            pkg="${spec#*:}"
-            prefix="$RUNNER_TEMP/npm-$tool"
-            mkdir -p "$prefix"
-            if npm install --prefix "$prefix" --no-audit --no-fund "$pkg" >/dev/null 2>&1 && [ -x "$prefix/node_modules/.bin/$tool" ]; then
-              echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
-              echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
-            else
-              failed_tools="${failed_tools:+$failed_tools }$tool"
-              echo "::warning::$pkg install failed on ubuntu-latest; recorded as install_failed, not OS unsupported"
-            fi
-          done
-
-          aider_ok=false
-          for py in /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3 /opt/hostedtoolcache/Python/3.13.*/x64/bin/python3 "$(command -v python3.12 || true)" "$(command -v python3.13 || true)" "$(command -v python3)"; do
-            [ -x "$py" ] || continue
-            rm -rf "$RUNNER_TEMP/aider-venv"
-            if "$py" -m venv "$RUNNER_TEMP/aider-venv" >/dev/null 2>&1 \
-              && "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet setuptools wheel \
-              && "$RUNNER_TEMP/aider-venv/bin/pip" install --quiet aider-chat \
-              && [ -x "$RUNNER_TEMP/aider-venv/bin/aider" ]; then
-              aider_ok=true
-              break
-            fi
-          done
-          if $aider_ok; then
-            echo "$RUNNER_TEMP/aider-venv/bin" >> "$GITHUB_PATH"
-            echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
-          else
-            failed_tools="${failed_tools:+$failed_tools }aider"
-            echo "::warning::aider-chat install failed on ubuntu-latest; recorded as install_failed, not OS unsupported"
-          fi
-          echo "FCODE_BENCH_INSTALL_FAILED=$failed_tools" >> "$GITHUB_ENV"
+          cargo install hyperfine --version 2.0.0 --locked
+          bash scripts/bench-install-competitors.sh ubuntu "$RUNNER_TEMP/bench-tools"
 
       - name: Build release binaries
         run: cargo build --release -p fcode-cli -p fcode-tui -p fcode-mcp -p fcode-bench
@@ -130,39 +86,7 @@ jobs:
         # zizmor: ignore[adhoc-packages] third-party CLI competitors are installed in an isolated runner prefix for benchmarking
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/opencode"
-          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v2.6.4/opencode-windows-x64.zip" -o "$RUNNER_TEMP/opencode.zip"
-          echo "7c4144022253c815081f220c9a41ec1dd0177f731b3c82a433d581aea9d7b760  $RUNNER_TEMP/opencode.zip" | sha256sum -c -
-          7z x -y "-o$RUNNER_TEMP/opencode" "$RUNNER_TEMP/opencode.zip" >/dev/null
-          find "$RUNNER_TEMP/opencode" -maxdepth 2 -type f -name 'opencode.exe' -exec mv {} "$RUNNER_TEMP/opencode/opencode.exe" \;
-          "$RUNNER_TEMP/opencode/opencode.exe" --version
-          echo "$RUNNER_TEMP/opencode" >> "$GITHUB_PATH"
-          echo "FCODE_BENCH_TREE_OPENCODE=$RUNNER_TEMP/opencode" >> "$GITHUB_ENV"
-
-          failed_tools=""
-          for spec in "claude:@anthropic-ai/claude-code" "codex:@openai/codex" "gemini:@google/gemini-cli"; do
-            tool="${spec%%:*}"
-            pkg="${spec#*:}"
-            prefix="$RUNNER_TEMP/npm-$tool"
-            mkdir -p "$prefix"
-            if npm install --prefix "$prefix" --no-audit --no-fund "$pkg" >/dev/null 2>&1 && { [ -f "$prefix/node_modules/.bin/$tool.cmd" ] || [ -f "$prefix/node_modules/.bin/$tool" ]; }; then
-              echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
-              echo "FCODE_BENCH_TREE_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')=$prefix" >> "$GITHUB_ENV"
-            else
-              failed_tools="${failed_tools:+$failed_tools }$tool"
-              echo "::warning::$pkg install failed on windows-latest; recorded as install_failed, not OS unsupported"
-            fi
-          done
-
-          python -m venv "$RUNNER_TEMP/aider-venv"
-          if "$RUNNER_TEMP/aider-venv/Scripts/python.exe" -m pip install --quiet setuptools wheel && "$RUNNER_TEMP/aider-venv/Scripts/python.exe" -m pip install --quiet aider-chat && { [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider.exe" ] || [ -f "$RUNNER_TEMP/aider-venv/Scripts/aider" ]; }; then
-            echo "$RUNNER_TEMP/aider-venv/Scripts" >> "$GITHUB_PATH"
-            echo "FCODE_BENCH_TREE_AIDER=$RUNNER_TEMP/aider-venv" >> "$GITHUB_ENV"
-          else
-            failed_tools="${failed_tools:+$failed_tools }aider"
-            echo "::warning::aider-chat install failed on windows-latest; recorded as install_failed, not OS unsupported"
-          fi
-          echo "FCODE_BENCH_INSTALL_FAILED=$failed_tools" >> "$GITHUB_ENV"
+          bash scripts/bench-install-competitors.sh windows "$RUNNER_TEMP/bench-tools"
 
       - name: Build Windows release binaries
         shell: bash

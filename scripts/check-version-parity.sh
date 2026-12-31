@@ -79,6 +79,16 @@ const RUNTIME_REQUIREMENT_BEFORE_RE = new RegExp(
   'i',
 );
 const TOKEN_DELIMITERS = /[\s"'\x60<>()\[\]{}]/;
+const THIRD_PARTY_TOOL_NAMES =
+  'opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue|jcode|goose|crush|pi|t3code|t3|dsh|deepseek\\s+harness';
+const THIRD_PARTY_PREFIX_RE = new RegExp(
+  `(?<![0-9A-Za-z_-])(?:${THIRD_PARTY_TOOL_NAMES})\`?\\)?\\s*\\(?\\s*$`,
+  'i',
+);
+const THIRD_PARTY_PREVIOUS_LINE_RE = new RegExp(
+  `(?<![0-9A-Za-z_-])(?:${THIRD_PARTY_TOOL_NAMES})(?![0-9A-Za-z_-])`,
+  'i',
+);
 
 function fail(message) {
   console.error(`VERSION_PARITY_FAIL: ${message}`);
@@ -387,11 +397,7 @@ function scanClaims(file, text, options = {}) {
       if (before.endsWith('harness-bench-')) continue;
 
       const immediatePrefix = before;
-      if (
-        /(?:opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue)`?\s*\(?\s*$/i.test(
-          immediatePrefix,
-        )
-      ) {
+      if (THIRD_PARTY_PREFIX_RE.test(immediatePrefix)) {
         continue;
       }
 
@@ -399,7 +405,7 @@ function scanClaims(file, text, options = {}) {
         isBenchmarkPage &&
         before.trim() === '' &&
         /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[.,)]|\s)/.test(line.trim()) &&
-        /(?:opencode|sqlite-vec)/i.test(previousLine)
+        THIRD_PARTY_PREVIOUS_LINE_RE.test(previousLine)
       ) {
         continue;
       }
