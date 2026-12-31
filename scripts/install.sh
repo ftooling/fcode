@@ -16,7 +16,7 @@
 #   FCODE_NO_PATH       set to 1 to skip shell rc updates
 #
 # Flags:
-#   --preview           Resolve the newest rc/beta/alpha pre-release
+#   --preview           Resolve the newest rc/beta/preview pre-release
 #   --stable            Resolve the latest stable release (default)
 #   --channel <NAME>    stable or preview
 #   --version <TAG>     Release version without the leading v
@@ -174,7 +174,7 @@ resolve_preview_version() {
       if (tag == "" || draft) return
       cleaned = tag
       sub(/^[vV]/, "", cleaned)
-      if (cleaned !~ /^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|alpha)(\.[0-9A-Za-z-]+)*)?$/) return
+      if (cleaned !~ /^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|preview)(\.[0-9A-Za-z-]+)*)?$/) return
       if (best == "" || newer(cleaned, best)) best = cleaned
     }
     BEGIN {

@@ -5,7 +5,8 @@
 # Preview release resolver tests for scripts/install.sh against a local HTTPS
 # fixture API. Covers compact and pretty JSON, field order, draft filtering,
 # hyphenated prereleases, numeric versus nonnumeric prerelease identifiers,
-# promoted final releases on the preview channel, and curl failure handling.
+# rc/beta/preview eligibility, alpha exclusion, promoted final releases on the
+# preview channel, and curl failure handling.
 
 set -euo pipefail
 
@@ -70,7 +71,9 @@ for version in \
   1.2.0-rc.foo-a \
   1.2.0-rc.foo-b \
   1.2.0-rc.9 \
-  1.2.0-rc.1a; do
+  1.2.0-rc.1a \
+  1.3.0-preview.1 \
+  1.3.0-alpha.1; do
   make_release "$version"
 done
 
@@ -219,6 +222,14 @@ expect_resolved "final-beats-older-rc" \
 
 expect_resolved "final-first-beats-older-rc" \
   '[{"tag_name":"v1.2.0","draft":false},{"tag_name":"v1.2.0-rc.3","draft":false}]' \
+  "1.2.0"
+
+expect_resolved "preview-prerelease-accepted" \
+  '[{"tag_name":"v1.2.0","draft":false},{"tag_name":"v1.3.0-preview.1","draft":false}]' \
+  "1.3.0-preview.1"
+
+expect_resolved "alpha-prerelease-excluded" \
+  '[{"tag_name":"v1.2.0","draft":false},{"tag_name":"v1.3.0-alpha.1","draft":false}]' \
   "1.2.0"
 
 printf '%s' '[]' >"$fixture/api.json"

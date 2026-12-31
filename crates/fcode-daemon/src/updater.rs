@@ -410,15 +410,15 @@ fn release_url(config: &UpdateConfig) -> Result<String, String> {
     Ok(url)
 }
 
-/// Preview channel accepts final releases and `rc`/`beta` prereleases,
-/// skipping unrelated nightly or alpha tags.
+/// Preview channel accepts final releases and `rc`/`beta`/`preview`
+/// prereleases, skipping unrelated nightly or alpha tags.
 fn preview_channel_eligible(version: &ParsedVersion) -> bool {
     version.prerelease.is_empty()
         || version
             .prerelease
             .iter()
             .any(|identifier| match identifier {
-                PrereleaseId::Alpha(value) => value.starts_with("rc") || value.starts_with("beta"),
+                PrereleaseId::Alpha(value) => matches!(value.as_str(), "rc" | "beta" | "preview"),
                 PrereleaseId::Numeric(_) => false,
             })
 }
@@ -1757,6 +1757,19 @@ mod tests {
         let rc_result = result_from_release_list(&config, &rc_list).expect("select rc");
         assert_eq!(rc_result.latest_version.as_deref(), Some("v1.2.0-rc.1"));
         assert!(rc_result.update_available);
+
+        let preview_list = json!([
+            release("v1.1.0", false),
+            release("v1.2.0-preview.1", true),
+            release("v9.0.0-alpha.1", true)
+        ]);
+        let preview_result =
+            result_from_release_list(&config, &preview_list).expect("select preview");
+        assert_eq!(
+            preview_result.latest_version.as_deref(),
+            Some("v1.2.0-preview.1")
+        );
+        assert!(preview_result.update_available);
 
         let stable_list = json!([
             release("v1.1.0", false),

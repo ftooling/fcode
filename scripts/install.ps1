@@ -9,7 +9,7 @@
 #   -Version 0.0.0        release tag without the leading v (default: latest)
 #   -InstallDir <path>    default: %LOCALAPPDATA%\fcode\bin
 #   -Channel stable|preview
-#   -Preview              resolve the newest rc/beta/alpha pre-release
+#   -Preview              resolve the newest rc/beta/preview pre-release
 #   -Stable               resolve the latest stable release (default)
 #   -NoPath               skip the User PATH update
 #
@@ -108,7 +108,7 @@ function Select-PreviewVersion($Releases) {
     $tag = [string]$release.tag_name
     if (-not $tag) { continue }
     $trimmed = if ($tag.StartsWith("v") -or $tag.StartsWith("V")) { $tag.Substring(1) } else { $tag }
-    if ($trimmed -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|alpha)(\.[0-9A-Za-z-]+)*)?$') { continue }
+    if ($trimmed -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|preview)(\.[0-9A-Za-z-]+)*)?$') { continue }
     if (-not $best -or (Compare-SemVer $trimmed $best) -gt 0) { $best = $trimmed }
   }
   return $best

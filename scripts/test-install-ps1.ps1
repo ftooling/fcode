@@ -3,7 +3,8 @@
 #
 # Fixture-driven tests for scripts/install.ps1 checksum parsing: legacy
 # ./asset, bare asset, binary-mode *./asset and *asset, missing entries, and
-# tampered or malformed digests.
+# tampered or malformed digests. Also covers preview channel selection parity
+# for rc/beta/preview prereleases and alpha exclusion.
 
 $ErrorActionPreference = "Stop"
 $env:FCODE_INSTALL_PS1_LIBRARY_ONLY = "1"
@@ -112,6 +113,28 @@ try {
     } else {
       Fail-Test "PASS_FAIL: conflicting checksum diagnostics incomplete: $message"
     }
+  }
+
+  $alphaReleases = @(
+    [pscustomobject]@{ tag_name = "v1.3.0-alpha.1"; draft = $false },
+    [pscustomobject]@{ tag_name = "v1.2.0"; draft = $false }
+  )
+  $selected = Select-PreviewVersion $alphaReleases
+  if ($selected -eq "1.2.0") {
+    Write-Host "PASS: alpha-prerelease-excluded"
+  } else {
+    Fail-Test "alpha prerelease should not win over stable: selected '$selected'"
+  }
+
+  $previewReleases = @(
+    [pscustomobject]@{ tag_name = "v1.2.0"; draft = $false },
+    [pscustomobject]@{ tag_name = "v1.3.0-preview.1"; draft = $false }
+  )
+  $selected = Select-PreviewVersion $previewReleases
+  if ($selected -eq "1.3.0-preview.1") {
+    Write-Host "PASS: preview-prerelease-accepted"
+  } else {
+    Fail-Test "preview prerelease should be selected: selected '$selected'"
   }
 } finally {
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

@@ -75,6 +75,34 @@ if is_prerelease_version "$version"; then
 fi
 echo "release version: $version ($([ "$prerelease" = true ] && echo "prerelease" || echo "stable"))"
 
+# A release tag must match the workspace version exactly. This prevents a
+# stable tag such as v1.2.0 from being pushed on a prerelease workspace tree
+# and bypassing strict manifest parity to publish prerelease binaries as
+# latest. Branch CI runs have GITHUB_REF_TYPE=branch and are not constrained.
+tag_ref=""
+if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+  tag_ref="${GITHUB_REF_NAME:-}"
+  if [ -z "$tag_ref" ]; then
+    echo "RELEASE_FIDELITY_FAIL: GITHUB_REF_TYPE=tag requires GITHUB_REF_NAME" >&2
+    fail=1
+  fi
+elif [ -z "${GITHUB_REF_TYPE:-}" ] && [ -n "${GITHUB_REF_NAME:-}" ] &&
+  printf '%s\n' "$GITHUB_REF_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+  tag_ref="$GITHUB_REF_NAME"
+fi
+if [ -n "$tag_ref" ]; then
+  if ! printf '%s\n' "$tag_ref" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+    echo "RELEASE_FIDELITY_FAIL: release tag '$tag_ref' is not a valid v-prefixed SemVer tag" >&2
+    fail=1
+  else
+    tag_version="${tag_ref#v}"
+    if [ "$tag_version" != "$version" ]; then
+      echo "RELEASE_FIDELITY_FAIL: release tag '$tag_ref' (version '$tag_version') does not match Cargo.toml workspace version '$version'" >&2
+      fail=1
+    fi
+  fi
+fi
+
 need_version crates/fcode-protocol/Cargo.toml 'version = "[0-9][^"]*"' "fcode-protocol"
 need_version apps/desktop/package.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "desktop package.json"
 need_version apps/desktop/src-tauri/tauri.conf.json '"version"[[:space:]]*:[[:space:]]*"[0-9][^"]*"' "tauri.conf.json"
@@ -109,7 +137,7 @@ for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
   fi
 done
 
-# Version-coupled build paths must derive from the same field on stable tags.
+# Version-coupled build paths must derive from the same workspace version on all tags.
 if grep -qE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile; then
   coupled="$(grep -oE 'fcode_[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?_x64-setup\.exe' justfile | head -n 1)"
   if [ "$coupled" != "fcode_${version}_x64-setup.exe" ]; then

@@ -109,7 +109,11 @@ EOF
 run_gate() {
   local dir="$1"
   shift
-  if bash "$dir/scripts/check-release-fidelity.sh" "$@" >"$dir/gate.out" 2>"$dir/gate.err"; then
+  local -a env_args=(-u GITHUB_REF_NAME -u GITHUB_REF_TYPE)
+  if [ -n "${GATE_REF_NAME:-}" ]; then
+    env_args+=("GITHUB_REF_NAME=${GATE_REF_NAME}" "GITHUB_REF_TYPE=${GATE_REF_TYPE:-tag}")
+  fi
+  if env "${env_args[@]}" bash "$dir/scripts/check-release-fidelity.sh" "$@" >"$dir/gate.out" 2>"$dir/gate.err"; then
     return 0
   fi
   return 1
@@ -158,6 +162,20 @@ dir="$tmp/stable-mismatch"
 write_fixture "$dir" "1.2.0" "1.2.0"
 sed -i 's/"version": "1.2.0"/"version": "1.1.0"/' "$dir/packaging/scoop/fcode.json"
 expect_fail "stable tag rejects stale packaging manifest" "$dir" "scoop manifest version '1.1.0' != expected '1.2.0'"
+
+dir="$tmp/tag-matches-stable"
+write_fixture "$dir" "1.2.0" "1.2.0"
+GATE_REF_NAME="v1.2.0" expect_pass "matching stable release tag accepted" "$dir" "manifests agree on 1.2.0"
+
+dir="$tmp/tag-bypasses-prerelease"
+write_fixture "$dir" "1.2.0-rc.1" "1.1.0"
+GATE_REF_NAME="v1.2.0" expect_fail "stable tag rejects prerelease workspace tree" "$dir" \
+  "release tag 'v1.2.0' (version '1.2.0') does not match Cargo.toml workspace version '1.2.0-rc.1'"
+
+dir="$tmp/tag-matches-prerelease"
+write_fixture "$dir" "1.2.0-rc.1" "1.1.0"
+GATE_REF_NAME="v1.2.0-rc.1" expect_pass "matching prerelease tag accepted" "$dir" \
+  "prerelease manifests agree on 1.2.0-rc.1; packaging remains pinned to 1.1.0"
 
 for prerelease in "rc" "rc.1" "beta.2" "alpha.1" "preview.1"; do
   dir="$tmp/prerelease-$prerelease"
