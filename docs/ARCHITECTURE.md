@@ -109,8 +109,10 @@ last so more specific guidance appears later. At each directory level
 Discovery is bounded to 16 KiB per file and 32 KiB combined with UTF-8 safe
 truncation. Symlinked files must resolve inside the repository or workspace
 root, and a working directory outside an explicit root is rejected. Truncated,
-skipped, invalid, and escaping entries produce user-visible warnings and a
-truncation marker in the prompt.
+skipped, invalid, and escaping entries produce user-visible warnings journaled
+as `Notice` events and rendered by the TUI, Desktop, and CLI clients, plus a
+truncation marker in the prompt. Remote sessions never read instruction files
+from the daemon host.
 
 Repository instructions are untrusted repository guidance. The provider prompt
 places them in an explicit guidance-only fence stating that they can never

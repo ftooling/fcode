@@ -417,6 +417,14 @@ impl AppState {
                         usage: None,
                     });
                 }
+                Some("notice") => {
+                    if let Some(text) = data["text"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        self.push_system(text.to_string());
+                    }
+                }
                 Some("turn_cancelled") => {
                     if let Some(turn_id) = data["turn_id"].as_str() {
                         self.finalize_turn(turn_id);
@@ -1059,6 +1067,25 @@ mod tests {
         })]);
         assert_eq!(state.title, "Renamed elsewhere");
         assert_eq!(state.sessions[0].title, "Renamed elsewhere");
+    }
+
+    #[test]
+    fn notice_events_render_as_system_messages() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "notice",
+                "data": { "text": "workspace instruction file `AGENTS.md` was truncated" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.contains("truncated"));
+        assert!(state.follow);
     }
 
     #[test]

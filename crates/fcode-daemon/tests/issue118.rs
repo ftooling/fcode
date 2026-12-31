@@ -188,3 +188,96 @@ async fn instructions_are_visible_toggleable_and_never_change_permissions() {
     let recorded = requests.lock().expect("requests");
     assert!(recorded[1].workspace_instructions.is_none());
 }
+
+#[tokio::test]
+async fn instruction_warnings_are_journaled_as_visible_notices() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::write(
+        workspace.join("AGENTS.md"),
+        "a".repeat(fcode_core::MAX_INSTRUCTION_FILE_BYTES + 100),
+    )
+    .expect("write oversized agents");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(RecordingBackend { requests });
+    let (app, _state) = test_app(dir.path(), backend);
+
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": workspace,
+                        "model": "mock-provider/mock-model-fast",
+                        "permission": "ask"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    assert_eq!(created.status(), StatusCode::OK);
+    let id = read_json(created).await["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let enabled = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/instructions"))
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"enabled": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("enable");
+    assert_eq!(enabled.status(), StatusCode::OK);
+
+    let prompted = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/prompt"))
+                .header("host", "127.0.0.1:8899")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"text": "hello"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    assert_eq!(prompted.status(), StatusCode::OK);
+
+    let events = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/sessions/{id}/events?after_seq=0&limit=200"
+            ))
+            .header("host", "127.0.0.1:8899")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .expect("events");
+    assert_eq!(events.status(), StatusCode::OK);
+    let events = read_json(events).await;
+    let notices: Vec<&str> = events["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|event| event["kind"]["type"].as_str() == Some("notice"))
+        .map(|event| event["kind"]["data"]["text"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("AGENTS.md") && text.contains("truncated")),
+        "warning must be journaled as a client-visible notice: {notices:?}"
+    );
+}

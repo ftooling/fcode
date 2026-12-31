@@ -13,6 +13,7 @@ use fcode_core::{
     CoreError, ModelBackend, ModelReply, ModelRequest, SessionEngine, SessionOptions,
     StartSessionRequest, TurnStop, WorkspaceInstructions,
 };
+use fcode_protocol::SessionEventKind;
 
 struct RecordingBackend {
     requests: Mutex<Vec<ModelRequest>>,
@@ -180,4 +181,57 @@ async fn oversized_repository_instructions_reach_engine_with_warnings() {
     assert!(!instructions.warnings.is_empty());
     assert!(instructions.warnings[0].contains("truncated"));
     assert!(instructions.total_bytes <= fcode_core::MAX_INSTRUCTION_FILE_BYTES);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let notices: Vec<&str> = snapshot
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::Notice { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("AGENTS.md") && text.contains("truncated")),
+        "instruction warnings must be journaled as user-visible notices: {notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn remote_session_does_not_load_daemon_host_instructions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_repo(dir.path());
+    fs::write(
+        dir.path().join("AGENTS.md"),
+        "daemon host guidance that must not leak into remote sessions\n",
+    )
+    .expect("write agents");
+
+    let backend = RecordingBackend::new();
+    let (engine, _data) = engine(backend.clone());
+    let started = engine
+        .start_session_remote(request(dir.path(), SessionOptions::default()))
+        .await
+        .expect("start remote");
+    assert!(engine.session_is_remote(started.summary.id));
+    engine
+        .submit_prompt(started.summary.id, "hello".into())
+        .await
+        .expect("turn");
+
+    let requests = backend.requests();
+    assert!(
+        requests[0].workspace_instructions.is_none(),
+        "remote sessions must never load daemon-host AGENTS.md/CLAUDE.md"
+    );
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .all(|event| !matches!(event.kind, SessionEventKind::Notice { .. })),
+        "remote sessions must not emit daemon-host instruction notices"
+    );
 }

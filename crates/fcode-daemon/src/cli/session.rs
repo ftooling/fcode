@@ -490,6 +490,14 @@ async fn print_events_to<W: std::io::Write>(
                     )
                     .map_err(|error| error.to_string())?;
                 }
+                Some("notice") => {
+                    if let Some(text) = data["text"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        writeln!(out, "  ! {text}").map_err(|error| error.to_string())?;
+                    }
+                }
                 Some("error") => {
                     let message = data["error"]["message"].as_str().unwrap_or("agent error");
                     eprintln!(
@@ -1176,6 +1184,68 @@ mod tests {
             .collect();
         assert_eq!(seqs, (1..=203).collect::<Vec<_>>());
         assert_eq!(after, 203);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn text_output_surfaces_notice_events() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        let app = axum::Router::new().route(
+            "/api/v1/sessions/{session}/events",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let after = params
+                    .get("after_seq")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let events: Vec<Value> = if after == 0 {
+                    vec![json!({
+                        "seq": 1,
+                        "kind": {
+                            "type": "notice",
+                            "data": {
+                                "text": "workspace instruction file `AGENTS.md` was truncated"
+                            }
+                        }
+                    })]
+                } else {
+                    Vec::new()
+                };
+                axum::Json(json!({ "events": events }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api {
+            base: format!("http://{address}"),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("client"),
+        };
+        let mut after = 0;
+        let mut buffer = Vec::new();
+        print_events_to(
+            &api,
+            "session",
+            &mut after,
+            RunOutput::Text,
+            &mut buffer,
+            "en",
+        )
+        .await
+        .expect("render events");
+        let output = String::from_utf8(buffer).expect("utf8");
+        assert!(output.contains("AGENTS.md"), "{output}");
+        assert!(output.contains("truncated"), "{output}");
+        assert_eq!(after, 1);
         server.abort();
     }
 

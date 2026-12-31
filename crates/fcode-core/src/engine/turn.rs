@@ -117,7 +117,9 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
-        let workspace_instructions = if session_options.workspace_instructions == Some(false) {
+        let workspace_instructions = if session_options.workspace_instructions == Some(false)
+            || self.is_remote_session(session_id)
+        {
             None
         } else {
             let found =
@@ -127,6 +129,10 @@ impl SessionEngine {
             }
             if found.is_empty() { None } else { Some(found) }
         };
+        let instruction_notices = workspace_instructions
+            .as_ref()
+            .map(crate::instructions::WorkspaceInstructions::user_notices)
+            .unwrap_or_default();
         let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
             Ok(baseline) => baseline,
             Err(error) => {
@@ -238,6 +244,19 @@ impl SessionEngine {
                     event,
                     summary: projected.clone(),
                 });
+                for notice in &instruction_notices {
+                    let event = append_locked(
+                        &store,
+                        &mut projected,
+                        SessionEventKind::Notice {
+                            text: notice.clone(),
+                        },
+                    )?;
+                    updates.push(JournalUpdate {
+                        event,
+                        summary: projected.clone(),
+                    });
+                }
                 let rename_update = if let Some(title) = provisional.clone()
                     && store.latest_title_origin(session_id)? != Some(TitleOrigin::Manual)
                 {

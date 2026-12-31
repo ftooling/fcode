@@ -284,6 +284,12 @@ pub enum SessionEventKind {
         /// Step budget that was reached.
         step_limit: u32,
     },
+    /// A user-facing informational notice, such as a repository instruction
+    /// warning.
+    Notice {
+        /// Human-readable notice text.
+        text: String,
+    },
     /// A recoverable or fatal error was surfaced to the client.
     Error {
         /// Structured protocol error.
