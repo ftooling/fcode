@@ -21,7 +21,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use fcode_tui::client;
-use fcode_tui::{AppState, DaemonClient, Mode, Role, UiEvent};
+use fcode_tui::{AppState, DaemonClient, Mode, Role, SelectionScope, UiEvent};
 use ratatui::Terminal;
 use ratatui::TerminalOptions;
 use ratatui::Viewport;
@@ -51,6 +51,13 @@ OPTIONS:
 /// reported by the daemon is resolved at startup (see [`first_ready_route`]);
 /// `--model` / `FCODE_MODEL` still win.
 const DEFAULT_MODEL: &str = "";
+
+/// Monotonic sequence assigned to status pill refresh requests.
+static STATUS_PILLS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_status_pills_seq() -> u64 {
+    STATUS_PILLS_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 struct Options {
     daemon: String,
@@ -217,6 +224,7 @@ to connect one, then run `fcode doctor` if checks still fail (or pass `--model <
         let client = client.clone();
         let tx = tx.clone();
         let active_session = Arc::clone(&active_session);
+        let generation = state.selection_generation;
         runtime.spawn(async move {
             if let Ok(value) = client.verticals().await {
                 let _ = tx.send(UiEvent::Verticals(value));
@@ -225,7 +233,8 @@ to connect one, then run `fcode doctor` if checks still fail (or pass `--model <
             if let Some(session) = selected
                 && let Ok(value) = client.session_vertical(&session).await
             {
-                let _ = tx.send(UiEvent::SessionVertical(value));
+                let scope = SelectionScope::new(Some(session), generation);
+                let _ = tx.send(UiEvent::SessionVertical { scope, value });
             }
         });
     }
@@ -360,7 +369,44 @@ fn event_loop(
                 continue;
             }
             let turn_completed = matches!(&event, UiEvent::PromptDone { ok: true, .. });
+            let previous_vertical = state.active_vertical_id.clone();
             apply_ui_event(state, event, active_session);
+            if let Some(refresh) =
+                vertical_refresh_for_event(state, previous_vertical.as_deref(), turn_completed)
+                && let Some(vertical_id) = state.active_vertical_id.clone()
+            {
+                let client = client.clone();
+                let tx = tx.clone();
+                let cwd = state.workspace.clone();
+                let scope = SelectionScope::new(state.session.clone(), state.selection_generation);
+                let status_pills_seq = next_status_pills_seq();
+                runtime.spawn(async move {
+                    match refresh {
+                        VerticalRefresh::Pack => {
+                            refresh_vertical_pack(
+                                &client,
+                                &tx,
+                                &scope,
+                                &vertical_id,
+                                &cwd,
+                                status_pills_seq,
+                            )
+                            .await;
+                        }
+                        VerticalRefresh::Pills => {
+                            refresh_vertical_pills(
+                                &client,
+                                &tx,
+                                &scope,
+                                &vertical_id,
+                                &cwd,
+                                status_pills_seq,
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
             // Drain follow-ups only after a turn completes normally. A user
             // cancellation (Esc) leaves queued prompts intact, matching Zed's
             // queue semantics; `/steer` submits explicitly.
@@ -387,6 +433,65 @@ fn event_loop(
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerticalRefresh {
+    Pack,
+    Pills,
+}
+
+fn active_pack_declares_refresh(state: &AppState, trigger: &str) -> bool {
+    let Some(vertical_id) = state.active_vertical_id.as_deref() else {
+        return false;
+    };
+    state
+        .vertical_packs
+        .iter()
+        .find(|pack| pack["id"].as_str() == Some(vertical_id))
+        .and_then(|pack| pack["status_pills"].as_array())
+        .is_some_and(|pills| {
+            pills
+                .iter()
+                .any(|pill| pill["refresh_on"].as_str() == Some(trigger))
+        })
+}
+
+fn vertical_refresh_for_event(
+    state: &AppState,
+    previous_vertical: Option<&str>,
+    turn_completed: bool,
+) -> Option<VerticalRefresh> {
+    let current = state.active_vertical_id.as_deref()?;
+    if previous_vertical != Some(current) {
+        return Some(VerticalRefresh::Pack);
+    }
+    if turn_completed && active_pack_declares_refresh(state, "turn_end") {
+        return Some(VerticalRefresh::Pills);
+    }
+    None
+}
+
+fn apply_session_vertical(state: &mut AppState, value: &Value) {
+    let pack = &value["vertical"];
+    let mode = &value["mode"];
+    let next_id = pack["id"].as_str().map(str::to_string);
+    if next_id != state.active_vertical_id {
+        state.clear_vertical_extensions();
+    }
+    state.active_vertical = pack["display_name"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| next_id.clone());
+    state.active_vertical_id = next_id;
+    state.active_vertical_accent = pack["accent_hex"].as_str().map(str::to_string);
+    state.active_mode = mode["id"].as_str().map(str::to_string);
+    if state.active_vertical_id.is_none() {
+        state.clear_vertical_extensions();
+    }
+    if let Some(permission) = value["permission_mode"].as_str() {
+        state.permission_mode = permission.to_string();
     }
 }
 
@@ -436,6 +541,9 @@ pub(super) fn apply_ui_event(
             }
             if let Some(swarm) = &snapshot.swarm {
                 state.apply_swarm(swarm);
+            }
+            if let Some(view) = &snapshot.session_vertical {
+                apply_session_vertical(state, view);
             }
         }
         UiEvent::PromptDone {
@@ -520,10 +628,18 @@ pub(super) fn apply_ui_event(
             state.plugins_rows = rows;
             state.open_mode(Mode::Plugins);
         }
-        UiEvent::Panels(rows) => {
-            state.panels_rows = rows;
-            state.open_mode(Mode::Panels);
-            state.set_status("panels · Esc closes · Up/Down scroll");
+        UiEvent::Panels {
+            rows,
+            scope,
+            vertical,
+        } => {
+            if scope.matches(state.session.as_deref(), state.selection_generation)
+                && state.active_vertical_id == vertical
+            {
+                state.panels_rows = rows;
+                state.open_mode(Mode::Panels);
+                state.set_status("panels · Esc closes · Up/Down scroll");
+            }
         }
         UiEvent::Notes(value) => {
             state.notes = value["notes"].as_array().cloned().unwrap_or_default();
@@ -559,18 +675,34 @@ pub(super) fn apply_ui_event(
                 .cloned()
                 .unwrap_or_default();
         }
-        UiEvent::SessionVertical(value) => {
-            let pack = &value["vertical"];
-            let mode = &value["mode"];
-            state.active_vertical = pack["display_name"]
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| pack["id"].as_str().map(str::to_string));
-            state.active_vertical_id = pack["id"].as_str().map(str::to_string);
-            state.active_vertical_accent = pack["accent_hex"].as_str().map(str::to_string);
-            state.active_mode = mode["id"].as_str().map(str::to_string);
-            if let Some(permission) = value["permission_mode"].as_str() {
-                state.permission_mode = permission.to_string();
+        UiEvent::SessionVertical { scope, value } => {
+            if scope.matches(state.session.as_deref(), state.selection_generation) {
+                apply_session_vertical(state, &value);
+            }
+        }
+        UiEvent::StatusPills {
+            scope,
+            vertical,
+            status_pills_seq,
+            value,
+        } => {
+            if scope.matches(state.session.as_deref(), state.selection_generation)
+                && state.active_vertical_id.as_deref() == Some(vertical.as_str())
+                && status_pills_seq > state.status_pills_seq
+            {
+                state.status_pills_seq = status_pills_seq;
+                state.apply_status_pills_payload(&value);
+            }
+        }
+        UiEvent::PackSettings {
+            scope,
+            vertical,
+            value,
+        } => {
+            if scope.matches(state.session.as_deref(), state.selection_generation)
+                && state.active_vertical_id.as_deref() == Some(vertical.as_str())
+            {
+                state.apply_pack_settings_payload(&value);
             }
         }
         UiEvent::Skills(rows) => {
@@ -596,6 +728,44 @@ pub(super) fn apply_ui_event(
             state.set_status(format!("renamed · {title}"));
         }
         UiEvent::Error(error) => state.set_status(error),
+    }
+}
+
+/// Refresh status pills for one active vertical.
+pub(super) async fn refresh_vertical_pills(
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    scope: &SelectionScope,
+    vertical_id: &str,
+    cwd: &str,
+    status_pills_seq: u64,
+) {
+    if let Ok(value) = client.pack_status_pills(vertical_id, cwd).await {
+        let _ = tx.send(UiEvent::StatusPills {
+            scope: scope.clone(),
+            vertical: vertical_id.to_string(),
+            status_pills_seq,
+            value,
+        });
+    }
+}
+
+/// Refresh status pills and pack-scoped settings for one active vertical.
+pub(super) async fn refresh_vertical_pack(
+    client: &DaemonClient,
+    tx: &mpsc::SyncSender<UiEvent>,
+    scope: &SelectionScope,
+    vertical_id: &str,
+    cwd: &str,
+    status_pills_seq: u64,
+) {
+    refresh_vertical_pills(client, tx, scope, vertical_id, cwd, status_pills_seq).await;
+    if let Ok(value) = client.pack_settings(vertical_id).await {
+        let _ = tx.send(UiEvent::PackSettings {
+            scope: scope.clone(),
+            vertical: vertical_id.to_string(),
+            value,
+        });
     }
 }
 
@@ -864,6 +1034,343 @@ mod tests {
             Some(1),
             "transient poll failure must not clear the live MCP view"
         );
+    }
+
+    #[test]
+    fn snapshot_applies_the_selected_sessions_vertical_ownership() {
+        let mut state = AppState {
+            session: Some("session-b".into()),
+            selection_generation: 4,
+            ..Default::default()
+        };
+        let snapshot = client::PollSnapshot {
+            session_id: Some("session-b".into()),
+            generation: 4,
+            session_vertical: Some(serde_json::json!({
+                "vertical": {
+                    "id": "pack-b",
+                    "display_name": "Pack B",
+                    "accent_hex": "#30A46C"
+                },
+                "mode": {"id": "review"},
+                "permission_mode": "plan"
+            })),
+            ..Default::default()
+        };
+        apply_ui_event(
+            &mut state,
+            UiEvent::Snapshot(Box::new(snapshot)),
+            &Arc::new(Mutex::new(Some("session-b".into()))),
+        );
+        assert_eq!(state.active_vertical_id.as_deref(), Some("pack-b"));
+        assert_eq!(state.active_vertical.as_deref(), Some("Pack B"));
+        assert_eq!(state.active_vertical_accent.as_deref(), Some("#30A46C"));
+        assert_eq!(state.active_mode.as_deref(), Some("review"));
+        assert_eq!(state.permission_mode, "plan");
+    }
+
+    #[test]
+    fn turn_end_refreshes_declared_turn_end_pills_without_vertical_change() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 2,
+            active_vertical_id: Some("pack-a".to_string()),
+            vertical_packs: vec![serde_json::json!({
+                "id": "pack-a",
+                "status_pills": [{"id": "health", "label": "Health", "refresh_on": "turn_end"}]
+            })],
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::PromptDone {
+                ok: true,
+                paused: false,
+                cancelled: false,
+                session: "s1".to_string(),
+                message: String::new(),
+            },
+            &active,
+        );
+        assert_eq!(state.active_vertical_id.as_deref(), Some("pack-a"));
+        assert_eq!(
+            vertical_refresh_for_event(&state, Some("pack-a"), true),
+            Some(VerticalRefresh::Pills),
+            "a turn_end pill must refresh even when the active vertical id is unchanged"
+        );
+        assert_eq!(
+            vertical_refresh_for_event(&state, Some("pack-a"), false),
+            None
+        );
+        state.vertical_packs = vec![serde_json::json!({
+            "id": "pack-a",
+            "status_pills": [{"id": "health", "label": "Health", "refresh_on": "manual"}]
+        })];
+        assert_eq!(
+            vertical_refresh_for_event(&state, Some("pack-a"), true),
+            None,
+            "manual pills do not auto-refresh at turn_end"
+        );
+        assert_eq!(
+            vertical_refresh_for_event(&state, Some("pack-b"), false),
+            Some(VerticalRefresh::Pack),
+            "vertical id changes still refresh the whole pack"
+        );
+    }
+
+    #[test]
+    fn stale_vertical_responses_are_bound_to_their_originating_selection() {
+        let mut state = AppState {
+            session: Some("session-a".to_string()),
+            selection_generation: 1,
+            active_vertical_id: Some("pack-a".to_string()),
+            active_vertical: Some("Pack A".to_string()),
+            active_mode: Some("focus".to_string()),
+            ..Default::default()
+        };
+        let stale_scope = SelectionScope::new(Some("session-a".to_string()), 1);
+        let active = Arc::new(Mutex::new(Some("session-b".to_string())));
+        state.switch_session("session-b".to_string());
+        let current_scope =
+            SelectionScope::new(Some("session-b".to_string()), state.selection_generation);
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::SessionVertical {
+                scope: stale_scope.clone(),
+                value: serde_json::json!({
+                    "vertical": {"id": "pack-a", "display_name": "Pack A"},
+                    "mode": {"id": "focus"}
+                }),
+            },
+            &active,
+        );
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_mode, None);
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::SessionVertical {
+                scope: current_scope.clone(),
+                value: serde_json::json!({
+                    "vertical": {"id": "pack-b", "display_name": "Pack B"},
+                    "mode": {"id": "review"}
+                }),
+            },
+            &active,
+        );
+        assert_eq!(state.active_vertical_id.as_deref(), Some("pack-b"));
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::SessionVertical {
+                scope: stale_scope.clone(),
+                value: serde_json::json!({
+                    "vertical": {"id": "pack-a", "display_name": "Pack A"},
+                    "mode": {"id": "focus"}
+                }),
+            },
+            &active,
+        );
+        assert_eq!(state.active_vertical_id.as_deref(), Some("pack-b"));
+
+        let pills = serde_json::json!({
+            "vertical": "pack-b",
+            "status_pills": [{
+                "id": "health",
+                "label": "Health",
+                "text": "ok",
+                "tone": "ok",
+                "ok": true
+            }]
+        });
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: stale_scope.clone(),
+                vertical: "pack-b".to_string(),
+                status_pills_seq: 1,
+                value: pills.clone(),
+            },
+            &active,
+        );
+        assert!(state.status_pills.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: current_scope.clone(),
+                vertical: "pack-a".to_string(),
+                status_pills_seq: 2,
+                value: pills.clone(),
+            },
+            &active,
+        );
+        assert!(state.status_pills.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: current_scope.clone(),
+                vertical: "pack-b".to_string(),
+                status_pills_seq: 3,
+                value: pills.clone(),
+            },
+            &active,
+        );
+        assert_eq!(state.status_pills.len(), 1);
+        assert_eq!(state.status_pills[0].text, "ok");
+
+        let newer = serde_json::json!({
+            "status_pills": [{
+                "id": "health",
+                "label": "Health",
+                "text": "newer",
+                "tone": "ok",
+                "ok": true
+            }]
+        });
+        let older = serde_json::json!({
+            "status_pills": [{
+                "id": "health",
+                "label": "Health",
+                "text": "older",
+                "tone": "ok",
+                "ok": true
+            }]
+        });
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: current_scope.clone(),
+                vertical: "pack-b".to_string(),
+                status_pills_seq: 5,
+                value: newer,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: current_scope.clone(),
+                vertical: "pack-b".to_string(),
+                status_pills_seq: 4,
+                value: older,
+            },
+            &active,
+        );
+        assert_eq!(state.status_pills.len(), 1);
+        assert_eq!(
+            state.status_pills[0].text, "newer",
+            "an older refresh response must not overwrite a newer one"
+        );
+
+        let settings = serde_json::json!({
+            "vertical": "pack-b",
+            "settings": [{
+                "key": "endpoint",
+                "label": "Endpoint",
+                "kind": "string",
+                "value": "https://new.test",
+                "persisted": true
+            }]
+        });
+        apply_ui_event(
+            &mut state,
+            UiEvent::PackSettings {
+                scope: stale_scope,
+                vertical: "pack-b".to_string(),
+                value: settings.clone(),
+            },
+            &active,
+        );
+        assert!(state.pack_settings.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::PackSettings {
+                scope: current_scope.clone(),
+                vertical: "pack-a".to_string(),
+                value: settings.clone(),
+            },
+            &active,
+        );
+        assert!(state.pack_settings.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::PackSettings {
+                scope: SelectionScope::new(Some("session-b".to_string()), 1),
+                vertical: "pack-b".to_string(),
+                value: settings.clone(),
+            },
+            &active,
+        );
+        assert!(state.pack_settings.is_empty());
+        apply_ui_event(
+            &mut state,
+            UiEvent::PackSettings {
+                scope: current_scope,
+                vertical: "pack-b".to_string(),
+                value: settings,
+            },
+            &active,
+        );
+        assert_eq!(state.pack_settings.len(), 1);
+        assert_eq!(state.pack_settings[0].value, "https://new.test");
+    }
+
+    #[test]
+    fn stale_panels_display_is_discarded_after_session_or_vertical_change() {
+        let mut state = AppState {
+            session: Some("session-a".to_string()),
+            selection_generation: 1,
+            active_vertical_id: Some("pack-a".to_string()),
+            panels_rows: vec!["previous rows".to_string()],
+            ..Default::default()
+        };
+        let stale_scope = SelectionScope::new(Some("session-a".to_string()), 1);
+        let active = Arc::new(Mutex::new(Some("session-b".to_string())));
+        state.switch_session("session-b".to_string());
+        apply_ui_event(
+            &mut state,
+            UiEvent::Panels {
+                rows: vec!["session A pack settings".to_string()],
+                scope: stale_scope,
+                vertical: Some("pack-a".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.panels_rows, vec!["previous rows".to_string()]);
+        assert_eq!(
+            state.mode,
+            Mode::Chat,
+            "a stale settings response must not open the Panels overlay"
+        );
+
+        state.active_vertical_id = Some("pack-b".to_string());
+        let current_scope =
+            SelectionScope::new(Some("session-b".to_string()), state.selection_generation);
+        apply_ui_event(
+            &mut state,
+            UiEvent::Panels {
+                rows: vec!["pack A settings".to_string()],
+                scope: current_scope.clone(),
+                vertical: Some("pack-a".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.panels_rows, vec!["previous rows".to_string()]);
+        assert_eq!(state.mode, Mode::Chat);
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::Panels {
+                rows: vec!["pack B settings".to_string()],
+                scope: current_scope,
+                vertical: Some("pack-b".to_string()),
+            },
+            &active,
+        );
+        assert_eq!(state.panels_rows, vec!["pack B settings".to_string()]);
+        assert_eq!(state.mode, Mode::Panels);
     }
 
     #[test]

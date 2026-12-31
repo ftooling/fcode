@@ -423,6 +423,7 @@ async fn panel_data(
                     "label": action.label,
                     "command": action.command,
                     "args": action.args,
+                    "fields": action.fields,
                 })
             })
             .collect();
