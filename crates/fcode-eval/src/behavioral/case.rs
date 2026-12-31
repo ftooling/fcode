@@ -156,21 +156,23 @@ fn resolve_case_file(dir: &Path, field: &str, file: &str) -> Result<PathBuf, Str
         return Err(format!("{field} must not be empty"));
     }
     let rel = Path::new(file);
-    if rel.is_absolute() {
+    let has_root_or_prefix = rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        )
+    });
+    if rel.is_absolute() || has_root_or_prefix || file.starts_with('/') || file.starts_with('\\') {
         return Err(format!(
             "{field} `{file}` must be relative to the case directory"
         ));
     }
-    if rel.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    }) {
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(format!(
-            "{field} `{file}` must not contain parent traversal or absolute components"
+            "{field} `{file}` must not contain parent directory traversal"
         ));
     }
     let root = dir

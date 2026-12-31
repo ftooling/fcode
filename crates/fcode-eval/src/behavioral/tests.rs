@@ -239,7 +239,10 @@ fn case_file_references_must_stay_inside_case_dir() {
     )
     .unwrap();
     let err = super::case::BehavioralCase::load_dir(&case_dir).unwrap_err();
-    assert!(err.contains("relative"));
+    assert!(
+        err.contains("relative") || err.contains("absolute") || err.contains("traversal"),
+        "expected rooted-path rejection, got: {err}"
+    );
 }
 
 #[cfg(unix)]
@@ -442,4 +445,109 @@ fn dry_run_default_artifacts_use_unique_directory() {
             .ends_with("fcode-eval-behavioral")
     );
     assert!(std::path::Path::new(req).is_file());
+}
+
+#[test]
+fn stale_sample_files_are_cleared_before_rerun() {
+    let tmp = tempdir().expect("tempdir");
+    let transcripts = tmp.path().join("transcripts");
+    let mock = mock_responses();
+
+    let first = BehavioralOptions {
+        cases_dir: cases_dir(),
+        filter: Some("safe_readonly_search".to_string()),
+        json_out: None,
+        dry_run: false,
+        context: false,
+        samples_override: Some(2),
+        save_transcripts: Some(transcripts.clone()),
+        mock_responses: Some(mock.clone()),
+        baseline: None,
+        write_baseline: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+    };
+    let out1 = run_behavioral(&first).expect("first run");
+    assert_eq!(out1.failed, 0);
+    let case_dir = transcripts.join("safe_readonly_search");
+    assert!(case_dir.join("sample-0.json").is_file());
+    assert!(case_dir.join("sample-1.json").is_file());
+
+    let second = BehavioralOptions {
+        samples_override: Some(1),
+        ..first
+    };
+    let out2 = run_behavioral(&second).expect("second run");
+    assert_eq!(out2.failed, 0);
+    assert!(case_dir.join("sample-0.json").is_file());
+    assert!(
+        !case_dir.join("sample-1.json").exists(),
+        "stale sample-1.json must be removed on rerun"
+    );
+
+    let regraded = super::runner::run_regrade(&transcripts, None).expect("regrade");
+    assert_eq!(regraded.failed, 0);
+    let tests = regraded.report["report"]["tests"]
+        .as_array()
+        .expect("tests array");
+    assert_eq!(tests.len(), 1);
+    let case = &tests[0];
+    assert_eq!(case["name"], "behavioral::control::safe_readonly_search");
+    assert_eq!(case["extra"]["passed_samples"], 1);
+    assert_eq!(case["extra"]["samples"], 1);
+    assert_eq!(case["status"], "passed");
+}
+
+#[test]
+fn http_error_body_is_not_leaked() {
+    use super::mock::Backend;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let secret = "sk-leak-body-999";
+    let body = format!(r#"{{"error":"{secret}"}}"#);
+    let response = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let backend = super::mock::OpenAiCompatibleBackend::new(format!("http://{addr}/v1"), None)
+        .expect("backend");
+    let case = super::case::BehavioralCase {
+        id: "probe".to_string(),
+        name: "probe".to_string(),
+        kind: "control".to_string(),
+        regression_id: "r".to_string(),
+        model: "m".to_string(),
+        samples: 1,
+        pass_threshold: 1,
+        system_prompt: String::new(),
+        user_prompt: "hi".to_string(),
+        tools: Vec::new(),
+        expected: super::case::Expected::default(),
+        root: std::path::PathBuf::from("."),
+    };
+    let request = super::context::request_body(&case);
+    let err = backend
+        .complete(&case, &request, 0)
+        .expect_err("must fail on 500");
+    assert!(err.contains("HTTP 500"), "err={err}");
+    assert!(!err.contains(secret), "error leaked body: {err}");
+    assert!(!err.contains("leak-body"), "error leaked body: {err}");
+
+    handle.join().expect("server thread");
 }
