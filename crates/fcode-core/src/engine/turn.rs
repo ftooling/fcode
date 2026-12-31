@@ -122,7 +122,7 @@ impl SessionEngine {
             Err(error) => {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, 0, None));
+                    return Ok(cancelled_outcome(turn_id, 0, 0, None));
                 }
                 let protocol = error.protocol_error();
                 let _transition = self
@@ -299,6 +299,7 @@ impl SessionEngine {
                 &turn_model,
                 Err(CoreError::InvalidRequest(reason)),
                 0,
+                0,
                 None,
             );
         }
@@ -334,12 +335,26 @@ impl SessionEngine {
         let mut final_step = None;
         let mut paused_limit = None;
         let mut step_count: u32 = 0;
+        let mut attempts_total: u32 = 0;
         let mut usage_total: Option<TokenUsage> = None;
+        let retry_sink: RetrySink = {
+            let engine = self.clone();
+            Arc::new(move |notice: RetryNotice| {
+                if let Err(error) = engine.record_provider_retry(session_id, turn_id, notice) {
+                    tracing::warn!(%error, "retry status event could not be journaled");
+                }
+            })
+        };
 
         for round in 0..step_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id, &state)?;
-                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                return Ok(cancelled_outcome(
+                    turn_id,
+                    step_count,
+                    attempts_total,
+                    usage_total,
+                ));
             }
             let request = ModelRequest {
                 history: history.clone(),
@@ -350,16 +365,17 @@ impl SessionEngine {
             let span_for_task = span.clone();
             let step_started = Instant::now();
             let delta_sink = Some(self.delta_sink(session_id, turn_id, &state));
+            let retry_sink = Some(Arc::clone(&retry_sink));
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.step_streaming(request, delta_sink))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(CoreError::Backend("model backend panicked".into()))
-                        })
+                    AssertUnwindSafe(
+                        backend.step_streaming_with_retry(request, delta_sink, retry_sink),
+                    )
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(CoreError::Backend("model backend panicked".into())))
                 }
                 .instrument(span_for_task),
             );
@@ -379,6 +395,7 @@ impl SessionEngine {
                         &turn_model,
                         Err(error),
                         step_count,
+                        attempts_total,
                         usage_total,
                     );
                 }
@@ -392,19 +409,26 @@ impl SessionEngine {
                             "model backend task failed: {error}"
                         ))),
                         step_count,
+                        attempts_total,
                         usage_total,
                     );
                 }
                 None => {
                     abort_and_join(&mut backend_task).await;
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    ));
                 }
             };
             telemetry::record_step(&span, &step, capture, &turn_model);
             let step_duration_ms =
                 u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             step_count = step_count.saturating_add(1);
+            attempts_total = attempts_total.saturating_add(step.attempts.max(1));
             accumulate_usage(&mut usage_total, step.usage);
             if let Err(error) = self.record_step_completed(
                 session_id,
@@ -414,6 +438,7 @@ impl SessionEngine {
                 step.usage.unwrap_or_default(),
                 u32::try_from(step.calls.len()).unwrap_or(u32::MAX),
                 step_duration_ms,
+                step.attempts.max(1),
             ) {
                 tracing::warn!(%error, "step telemetry event could not be journaled");
             }
@@ -441,6 +466,7 @@ impl SessionEngine {
                         &turn_model,
                         Err(CoreError::InvalidRequest(reason)),
                         step_count,
+                        attempts_total,
                         usage_total,
                     );
                 }
@@ -466,6 +492,7 @@ impl SessionEngine {
                     &turn_model,
                     Err(error),
                     step_count,
+                    attempts_total,
                     usage_total,
                 );
             };
@@ -477,7 +504,12 @@ impl SessionEngine {
             for call in &step.calls {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    ));
                 }
                 let result = self
                     .execute_provider_tool(
@@ -507,7 +539,12 @@ impl SessionEngine {
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id, &state)?;
-                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                return Ok(cancelled_outcome(
+                    turn_id,
+                    step_count,
+                    attempts_total,
+                    usage_total,
+                ));
             }
             let mut wrap_context = tool_context;
             wrap_context.push(ModelTurn::user(WRAP_UP_INSTRUCTION));
@@ -521,16 +558,21 @@ impl SessionEngine {
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
             let wrap_delta = Some(self.delta_sink(session_id, turn_id, &state));
+            let wrap_retry = Some(Arc::clone(&retry_sink));
             let mut wrap_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.complete_streaming(wrap_request, wrap_delta))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(CoreError::Backend(
-                                "model backend panicked while writing the wrap-up summary".into(),
-                            ))
-                        })
+                    AssertUnwindSafe(backend.complete_streaming_with_retry(
+                        wrap_request,
+                        wrap_delta,
+                        wrap_retry,
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CoreError::Backend(
+                            "model backend panicked while writing the wrap-up summary".into(),
+                        ))
+                    })
                 }
                 .instrument(span_for_task),
             );
@@ -544,10 +586,16 @@ impl SessionEngine {
                 None => {
                     abort_and_join(&mut wrap_task).await;
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    Ok(cancelled_outcome(turn_id, step_count, usage_total))
+                    Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    ))
                 }
                 Some(Ok(Ok(reply))) => {
                     step_count = step_count.saturating_add(1);
+                    attempts_total = attempts_total.saturating_add(reply.attempts.max(1));
                     accumulate_usage(&mut usage_total, reply.usage);
                     if let Err(error) = self.record_step_completed(
                         session_id,
@@ -557,6 +605,7 @@ impl SessionEngine {
                         reply.usage.unwrap_or_default(),
                         0,
                         0,
+                        reply.attempts.max(1),
                     ) {
                         tracing::warn!(%error, "wrap-up step telemetry event could not be journaled");
                     }
@@ -568,6 +617,7 @@ impl SessionEngine {
                         limit,
                         Ok(reply),
                         step_count,
+                        attempts_total,
                         usage_total,
                     )
                 }
@@ -579,6 +629,7 @@ impl SessionEngine {
                     limit,
                     Err(error),
                     step_count,
+                    attempts_total,
                     usage_total,
                 ),
                 Some(Err(error)) => self.finish_paused(
@@ -589,6 +640,7 @@ impl SessionEngine {
                     limit,
                     Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
                     step_count,
+                    attempts_total,
                     usage_total,
                 ),
             };
@@ -602,6 +654,7 @@ impl SessionEngine {
                 &turn_model,
                 Ok(step),
                 step_count,
+                attempts_total,
                 usage_total,
             ),
             None => self.finish_backend(
@@ -613,6 +666,7 @@ impl SessionEngine {
                     "agent loop ended without a final answer".into(),
                 )),
                 step_count,
+                attempts_total,
                 usage_total,
             ),
         }
@@ -628,6 +682,7 @@ impl SessionEngine {
         usage: TokenUsage,
         tool_calls: u32,
         duration_ms: u64,
+        attempts: u32,
     ) -> Result<(), CoreError> {
         let _transition = self
             .inner
@@ -654,6 +709,48 @@ impl SessionEngine {
                     usage,
                     tool_calls,
                     duration_ms,
+                    attempts,
+                },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        self.publish_event(update)
+    }
+
+    /// Journal one retry notice so clients can show the upcoming wait.
+    fn record_provider_retry(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        notice: RetryNotice,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                return Ok(());
+            }
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::ProviderRetry {
+                    turn_id,
+                    attempt: notice.attempt,
+                    max_attempts: notice.max_attempts,
+                    delay_ms: notice.delay_ms,
+                    reason: notice.reason,
                 },
             )?;
             JournalUpdate {
@@ -675,6 +772,7 @@ impl SessionEngine {
         step_limit: usize,
         reply: Result<crate::backend::ModelReply, CoreError>,
         step_count: u32,
+        attempts_total: u32,
         usage_total: Option<TokenUsage>,
     ) -> Result<TurnOutcome, CoreError> {
         let _transition = self
@@ -689,7 +787,12 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -704,7 +807,12 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         projected.status = SessionStatus::Idle;
         let (summary_text, reasoning, usage) = match reply {
@@ -779,6 +887,7 @@ impl SessionEngine {
             pause_reason: Some(TurnPauseReason::MaxStepsReached),
             step_limit: Some(limit),
             step_count,
+            attempts: attempts_total,
             usage: usage_total,
         })
     }
@@ -797,6 +906,7 @@ impl SessionEngine {
         model: &str,
         reply: Result<crate::backend::ModelStep, CoreError>,
         step_count: u32,
+        attempts_total: u32,
         usage_total: Option<TokenUsage>,
     ) -> Result<TurnOutcome, CoreError> {
         let _transition = self
@@ -811,7 +921,12 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -826,7 +941,12 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         projected.status = SessionStatus::Idle;
         match reply {
@@ -836,6 +956,7 @@ impl SessionEngine {
                     reasoning,
                     usage,
                     calls: _,
+                    attempts: _,
                 } = reply;
                 let kind = SessionEventKind::AssistantMessage {
                     turn_id,
@@ -876,6 +997,7 @@ impl SessionEngine {
                     pause_reason: None,
                     step_limit: None,
                     step_count,
+                    attempts: attempts_total,
                     usage: usage_total,
                 })
             }
@@ -978,7 +1100,12 @@ fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<TokenUsage>) {
     };
 }
 
-fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>) -> TurnOutcome {
+fn cancelled_outcome(
+    turn_id: TurnId,
+    step_count: u32,
+    attempts: u32,
+    usage: Option<TokenUsage>,
+) -> TurnOutcome {
     TurnOutcome {
         turn_id,
         stop: TurnStop::Cancelled,
@@ -986,6 +1113,7 @@ fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>
         pause_reason: None,
         step_limit: None,
         step_count,
+        attempts,
         usage,
     }
 }

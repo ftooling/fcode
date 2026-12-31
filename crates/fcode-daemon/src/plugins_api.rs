@@ -817,6 +817,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -829,6 +830,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }

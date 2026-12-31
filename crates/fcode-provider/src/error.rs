@@ -53,6 +53,17 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// Safe, credential-free reason suitable for a retry status event.
+    #[must_use]
+    pub fn retry_reason(&self) -> String {
+        match self {
+            Self::Http { status: 429, .. } => "rate limited (HTTP 429)".to_string(),
+            Self::Http { status, .. } => format!("HTTP {status}"),
+            Self::Transport(_) => "transport error".to_string(),
+            other => other.to_string(),
+        }
+    }
+
     /// Whether the caller may retry the same request unchanged.
     #[must_use]
     pub fn is_retryable(&self) -> bool {

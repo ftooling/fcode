@@ -29,6 +29,7 @@ impl fcode_core::ModelBackend for TestBackend {
             text: format!("test reply: {}", request.prompt),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 }
@@ -503,6 +504,7 @@ impl fcode_core::ModelBackend for GatedStreamingBackend {
             text: format!("test reply: {}", request.prompt),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -526,6 +528,7 @@ impl fcode_core::ModelBackend for GatedStreamingBackend {
             reasoning: None,
             usage: None,
             calls: Vec::new(),
+            attempts: 1,
         })
     }
 }
@@ -1281,12 +1284,14 @@ fn approval_harness() -> ApprovalHarness {
                         arguments: json!({"path": "src/lib.rs"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 fcode_core::ModelStep {
                     text: "final".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1532,12 +1537,14 @@ async fn approved_write_file_reaches_the_real_dispatcher_in_ask_mode() {
                         arguments: json!({"path": "approved.txt", "content": "approved by engine\n"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 fcode_core::ModelStep {
                     text: "final".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1715,6 +1722,7 @@ impl fcode_core::ModelBackend for SlowBackend {
             text: "title".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -1733,6 +1741,7 @@ impl fcode_core::ModelBackend for SlowBackend {
             reasoning: None,
             usage: None,
             calls: Vec::new(),
+            attempts: 1,
         })
     }
 }

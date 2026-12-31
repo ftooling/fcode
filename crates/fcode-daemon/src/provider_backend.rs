@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fcode_core::{
     CoreError, DeltaSink, ModelBackend, ModelDelta, ModelReply, ModelRequest, ModelStep,
-    ModelToolCall, ModelTurn, PromptImage,
+    ModelToolCall, ModelTurn, PromptImage, RetryNotice, RetrySink,
 };
 use fcode_provider::config_store::{
     ProvidersDocument, StoredProviderConfig, load_providers_from, load_secrets_env, providers_path,
@@ -24,8 +24,8 @@ use fcode_provider::config_store::{
 use fcode_provider::key_pool::SelectedKey;
 use fcode_provider::wire::ImageAttachment;
 use fcode_provider::{
-    ApiKey, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver, FunctionCall,
-    HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
+    ApiKey, BackoffPolicy, ChatMessage, ChatRequest, ChatResponse, ChatRole, DialectDriver,
+    FunctionCall, HttpRequest, HttpResponse, HttpTransport, ModelPolicy, OpenAiChatDriver, PRESETS,
     ProviderError, ProviderId, ToolCall, ToolDefinition, VULTR_BASE_URL, VertexAuth, WireKind,
     model_output_limit,
 };
@@ -325,6 +325,7 @@ pub struct ProviderBackend {
     max_tokens: Option<u32>,
     vertex_auth: Arc<VertexAuth>,
     mcp: Option<Arc<McpSessionRegistry>>,
+    backoff: BackoffPolicy,
 }
 
 impl Clone for ProviderBackend {
@@ -339,6 +340,7 @@ impl Clone for ProviderBackend {
             max_tokens: self.max_tokens,
             vertex_auth: Arc::clone(&self.vertex_auth),
             mcp: self.mcp.clone(),
+            backoff: self.backoff,
         }
     }
 }
@@ -377,7 +379,15 @@ impl ProviderBackend {
             max_tokens: max_tokens_from_env(),
             vertex_auth: Arc::new(VertexAuth::from_env()),
             mcp: None,
+            backoff: BackoffPolicy::default(),
         }
+    }
+
+    /// Override the retry backoff policy (tests and explicit tuning).
+    #[must_use]
+    pub fn with_backoff_policy(mut self, backoff: BackoffPolicy) -> Self {
+        self.backoff = backoff;
+        self
     }
 
     /// Attach the shared per-session external MCP registry.
@@ -962,7 +972,8 @@ impl ProviderBackend {
         tools: Vec<ToolDefinition>,
         max_tokens: u32,
         delta: Option<DeltaSink>,
-    ) -> Result<ChatResponse, CoreError> {
+        retry: Option<RetrySink>,
+    ) -> Result<(ChatResponse, u32), CoreError> {
         let is_vertex = self.provider_wire(provider)? == WireKind::Vertex;
         let pool = if is_vertex {
             None
@@ -973,6 +984,7 @@ impl ProviderBackend {
         // One bounded retry is allowed for transient transport/5xx failures even
         // with a single configured key.
         let max_attempts = pool_attempts + 1;
+        let max_attempts_u32 = u32::try_from(max_attempts).unwrap_or(u32::MAX);
         let mut transient_retry_used = false;
         let mut last_err: Option<CoreError> = None;
         let mut last_meta: Option<ProviderErrorMeta> = None;
@@ -1028,10 +1040,11 @@ impl ProviderBackend {
                     if let (Some(sel), Some(p)) = (&selected, &pool) {
                         p.report_success(&sel.id, Timestamp::now());
                     }
-                    return Ok(response);
+                    return Ok((response, u32::try_from(attempt).unwrap_or(u32::MAX)));
                 }
                 Err(err) => {
                     let meta = provider_error_meta(&err);
+                    let retry_reason = err.retry_reason();
                     let status_opt = meta.status;
                     let retry_after = match &err {
                         ProviderError::Http {
@@ -1064,9 +1077,22 @@ impl ProviderBackend {
                     if !pool_retry && !extra_transient {
                         break;
                     }
+                    let retry_index = u32::try_from(attempt).unwrap_or(u32::MAX);
+                    let delay_ms = self.backoff.delay(retry_index, retry_after);
+                    let next_attempt = retry_index.saturating_add(1);
+                    if let Some(sink) = &retry {
+                        sink(RetryNotice {
+                            attempt: next_attempt,
+                            max_attempts: max_attempts_u32,
+                            delay_ms,
+                            reason: retry_reason,
+                        });
+                    }
                     if extra_transient {
                         transient_retry_used = true;
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                 }
             }
@@ -1168,6 +1194,7 @@ impl ProviderBackend {
         request: ModelRequest,
         with_tools: bool,
         delta: Option<DeltaSink>,
+        retry: Option<RetrySink>,
     ) -> Result<ModelStep, CoreError> {
         let (provider, model, variant) = parse_model(&request.model)?;
         self.policy(&provider)?
@@ -1189,7 +1216,7 @@ impl ProviderBackend {
         }
         let messages = self.messages(&request);
         let resolved_max_tokens = self.resolve_max_tokens(&provider, &model, request.max_tokens);
-        let response = self
+        let (response, attempts) = self
             .infer(
                 &provider,
                 &model,
@@ -1198,6 +1225,7 @@ impl ProviderBackend {
                 tools,
                 resolved_max_tokens,
                 delta,
+                retry,
             )
             .await?;
         let message = response.assistant_message().map_err(provider_error)?;
@@ -1224,6 +1252,7 @@ impl ProviderBackend {
             reasoning: message.reasoning_content,
             usage,
             calls,
+            attempts,
         })
     }
 }
@@ -1231,7 +1260,7 @@ impl ProviderBackend {
 #[async_trait]
 impl ModelBackend for ProviderBackend {
     async fn complete(&self, request: ModelRequest) -> Result<ModelReply, CoreError> {
-        let step = self.step_internal(request, false, None).await?;
+        let step = self.step_internal(request, false, None, None).await?;
         if !step.calls.is_empty() {
             return Err(CoreError::Backend(
                 "provider requested tools outside the engine-owned loop".to_string(),
@@ -1241,11 +1270,12 @@ impl ModelBackend for ProviderBackend {
             text: step.text,
             reasoning: step.reasoning,
             usage: step.usage,
+            attempts: step.attempts,
         })
     }
 
     async fn step(&self, request: ModelRequest) -> Result<ModelStep, CoreError> {
-        self.step_internal(request, true, None).await
+        self.step_internal(request, true, None, None).await
     }
 
     async fn complete_streaming(
@@ -1253,7 +1283,7 @@ impl ModelBackend for ProviderBackend {
         request: ModelRequest,
         delta: Option<DeltaSink>,
     ) -> Result<ModelReply, CoreError> {
-        let step = self.step_internal(request, false, delta).await?;
+        let step = self.step_internal(request, false, delta, None).await?;
         if !step.calls.is_empty() {
             return Err(CoreError::Backend(
                 "provider requested tools outside the engine-owned loop".to_string(),
@@ -1263,6 +1293,27 @@ impl ModelBackend for ProviderBackend {
             text: step.text,
             reasoning: step.reasoning,
             usage: step.usage,
+            attempts: step.attempts,
+        })
+    }
+
+    async fn complete_streaming_with_retry(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+        retry: Option<RetrySink>,
+    ) -> Result<ModelReply, CoreError> {
+        let step = self.step_internal(request, false, delta, retry).await?;
+        if !step.calls.is_empty() {
+            return Err(CoreError::Backend(
+                "provider requested tools outside the engine-owned loop".to_string(),
+            ));
+        }
+        Ok(ModelReply {
+            text: step.text,
+            reasoning: step.reasoning,
+            usage: step.usage,
+            attempts: step.attempts,
         })
     }
 
@@ -1271,7 +1322,16 @@ impl ModelBackend for ProviderBackend {
         request: ModelRequest,
         delta: Option<DeltaSink>,
     ) -> Result<ModelStep, CoreError> {
-        self.step_internal(request, true, delta).await
+        self.step_internal(request, true, delta, None).await
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+        retry: Option<RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        self.step_internal(request, true, delta, retry).await
     }
 
     async fn generate_title(&self, model: &str, prompt: &str) -> Result<String, CoreError> {
@@ -1293,7 +1353,7 @@ impl ModelBackend for ProviderBackend {
             ),
         ];
         let max_tokens = self.resolve_max_tokens(&provider, &model, None);
-        let response = self
+        let (response, _) = self
             .infer(
                 &provider,
                 &model,
@@ -1301,6 +1361,7 @@ impl ModelBackend for ProviderBackend {
                 messages,
                 Vec::new(),
                 max_tokens,
+                None,
                 None,
             )
             .await?;
@@ -2799,13 +2860,57 @@ mod tests {
                 Vec::new(),
             )
             .expect("custom provider")
-            .with_key("FCODE_TEST_API_KEY", "test-key");
+            .with_key("FCODE_TEST_API_KEY", "test-key")
+            .with_backoff_policy(BackoffPolicy::new(1, 5, 0.0));
         let step = backend
             .step(request("mock-provider/mock-model-fast", "hello"))
             .await
             .expect("retry succeeds");
         assert_eq!(step.text, "ok");
+        assert_eq!(step.attempts, 2);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_notice_is_reported_before_the_second_attempt() {
+        let transport = Arc::new(FlakyTransport {
+            calls: AtomicUsize::new(0),
+        });
+        let backend = ProviderBackend::new(transport.clone())
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key")
+            .with_backoff_policy(BackoffPolicy::new(2, 10, 0.0));
+        let notices = Arc::new(Mutex::new(Vec::<RetryNotice>::new()));
+        let sink: RetrySink = {
+            let notices = Arc::clone(&notices);
+            Arc::new(move |notice| notices.lock().expect("notices").push(notice))
+        };
+        let step = backend
+            .step_streaming_with_retry(
+                request("mock-provider/mock-model-fast", "hello"),
+                None,
+                Some(sink),
+            )
+            .await
+            .expect("retry succeeds");
+        assert_eq!(step.attempts, 2);
+        let notices = notices.lock().expect("notices");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].attempt, 2);
+        assert_eq!(notices[0].max_attempts, 2);
+        assert_eq!(notices[0].delay_ms, 2);
+        assert!(
+            notices[0].reason.contains("transport"),
+            "{}",
+            notices[0].reason
+        );
     }
 
     struct DelayedStreamTransport {

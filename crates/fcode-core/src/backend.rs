@@ -254,6 +254,19 @@ pub struct ModelRequest {
     pub workspace_baseline: Option<crate::workspace::WorkspaceBaseline>,
 }
 
+/// Retry progress reported by a backend before the next provider attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryNotice {
+    /// Upcoming attempt number, starting at 2 after the first failure.
+    pub attempt: u32,
+    /// Maximum attempts allowed for this request.
+    pub max_attempts: u32,
+    /// Wait before the upcoming attempt in milliseconds.
+    pub delay_ms: u64,
+    /// Safe, credential-free reason for the retry.
+    pub reason: String,
+}
+
 /// One provider inference step.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModelStep {
@@ -265,6 +278,8 @@ pub struct ModelStep {
     pub usage: Option<TokenUsage>,
     /// Tool calls requested by this step. Empty means the answer is final.
     pub calls: Vec<ModelToolCall>,
+    /// Total provider attempts used by this step, including retries.
+    pub attempts: u32,
 }
 
 impl ModelStep {
@@ -284,6 +299,8 @@ pub struct ModelReply {
     pub reasoning: Option<String>,
     /// Token accounting when reported.
     pub usage: Option<TokenUsage>,
+    /// Total provider attempts used by this reply, including retries.
+    pub attempts: u32,
 }
 
 /// Incremental assistant output emitted before a model step completes.
@@ -297,6 +314,9 @@ pub struct ModelDelta {
 
 /// Callback receiving incremental model output before the final step.
 pub type DeltaSink = Arc<dyn Fn(ModelDelta) + Send + Sync>;
+
+/// Callback receiving retry progress notices before the next provider attempt.
+pub type RetrySink = Arc<dyn Fn(RetryNotice) + Send + Sync>;
 
 /// Async model backend.
 #[async_trait]
@@ -322,6 +342,7 @@ pub trait ModelBackend: Send + Sync + 'static {
             reasoning: reply.reasoning,
             usage: reply.usage,
             calls: Vec::new(),
+            attempts: reply.attempts,
         })
     }
 
@@ -357,6 +378,42 @@ pub trait ModelBackend: Send + Sync + 'static {
     ) -> Result<ModelStep, CoreError> {
         let _ = delta;
         self.step(request).await
+    }
+
+    /// Perform one inference step while forwarding deltas and retry notices.
+    ///
+    /// Backends that do not report retry progress keep the default behavior
+    /// and ignore the retry sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the provider fails or emits an invalid step.
+    async fn step_streaming_with_retry(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+        retry: Option<RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        let _ = retry;
+        self.step_streaming(request, delta).await
+    }
+
+    /// Complete one prompt while forwarding deltas and retry notices.
+    ///
+    /// Backends that do not report retry progress keep the default behavior
+    /// and ignore the retry sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the provider fails.
+    async fn complete_streaming_with_retry(
+        &self,
+        request: ModelRequest,
+        delta: Option<DeltaSink>,
+        retry: Option<RetrySink>,
+    ) -> Result<ModelReply, CoreError> {
+        let _ = retry;
+        self.complete_streaming(request, delta).await
     }
 
     /// Generate a short human title for a first user prompt without touching

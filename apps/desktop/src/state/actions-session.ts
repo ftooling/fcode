@@ -316,6 +316,16 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       }
+      case "provider_retry": {
+        const attempt = Number(data.attempt ?? 1);
+        const maxAttempts = Number(data.max_attempts ?? attempt);
+        const delaySeconds = Number(data.delay_ms ?? 0) / 1000;
+        const reason = String(data.reason ?? "provider error");
+        pushSystemNote(
+          `retrying in ${delaySeconds.toFixed(1)}s (attempt ${attempt}/${maxAttempts}): ${reason}`,
+        );
+        break;
+      }
       case "turn_paused": {
         const pausedTurn = String(data.turn_id ?? "");
         const streamedTurn = provisionalStreamingTurn();

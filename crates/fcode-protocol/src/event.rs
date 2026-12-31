@@ -224,6 +224,9 @@ pub enum SessionEventKind {
         tool_calls: u32,
         /// Wall-clock duration of the provider step in milliseconds.
         duration_ms: u64,
+        /// Total provider attempts used by this step, including retries.
+        #[serde(default)]
+        attempts: u32,
     },
     /// A tool call finished successfully or with a captured error.
     ToolCallCompleted {
@@ -275,6 +278,23 @@ pub enum SessionEventKind {
         reason: TurnPauseReason,
         /// Step budget that was reached.
         step_limit: u32,
+    },
+    /// A failed provider attempt will be retried after a visible wait.
+    ProviderRetry {
+        /// Turn waiting for the next provider attempt.
+        turn_id: TurnId,
+        /// Upcoming attempt number, starting at 2 after the first failure.
+        #[serde(default)]
+        attempt: u32,
+        /// Maximum attempts allowed for this request.
+        #[serde(default)]
+        max_attempts: u32,
+        /// Wait before the upcoming attempt in milliseconds.
+        #[serde(default)]
+        delay_ms: u64,
+        /// Safe, credential-free reason for the retry.
+        #[serde(default)]
+        reason: String,
     },
     /// A recoverable or fatal error was surfaced to the client.
     Error {

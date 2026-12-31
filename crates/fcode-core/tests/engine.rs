@@ -93,6 +93,43 @@ impl ModelBackend for FailingBackend {
     }
 }
 
+struct RetryingBackend;
+
+#[async_trait]
+impl ModelBackend for RetryingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(ModelReply {
+            text: "recovered".to_string(),
+            reasoning: None,
+            usage: None,
+            attempts: 2,
+        })
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        if let Some(sink) = retry {
+            sink(fcode_core::RetryNotice {
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 250,
+                reason: "rate limited (HTTP 429)".to_string(),
+            });
+        }
+        Ok(ModelStep {
+            text: "recovered".to_string(),
+            reasoning: None,
+            usage: None,
+            calls: Vec::new(),
+            attempts: 2,
+        })
+    }
+}
+
 struct BlockingBackend {
     started: Arc<Notify>,
 }
@@ -106,6 +143,7 @@ impl ModelBackend for BlockingBackend {
             text: "never".into(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 }
@@ -120,6 +158,7 @@ fn reply(text: &str) -> ModelReply {
             reasoning_tokens: Some(1),
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -385,6 +424,50 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
 }
 
 #[tokio::test]
+async fn turn_outcome_tracks_retry_attempts_and_journals_retry_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), Arc::new(RetryingBackend));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "retry please".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.step_count, 1);
+    assert_eq!(outcome.attempts, 2);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let retry = snapshot
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            SessionEventKind::ProviderRetry {
+                turn_id,
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => Some((*turn_id, *attempt, *max_attempts, *delay_ms, reason.clone())),
+            _ => None,
+        })
+        .expect("provider retry event");
+    assert_eq!(retry.0, outcome.turn_id);
+    assert_eq!(retry.1, 2);
+    assert_eq!(retry.2, 3);
+    assert_eq!(retry.3, 250);
+    assert_eq!(retry.4, "rate limited (HTTP 429)");
+
+    let step_attempts = snapshot.events.iter().find_map(|event| match &event.kind {
+        SessionEventKind::StepCompleted { attempts, .. } => Some(*attempts),
+        _ => None,
+    });
+    assert_eq!(step_attempts, Some(2));
+}
+
+#[tokio::test]
 async fn overlapping_prompts_are_rejected_and_cancel_returns_to_idle() {
     let dir = tempfile::tempdir().expect("tempdir");
     let started_gate = Arc::new(Notify::new());
@@ -639,6 +722,7 @@ async fn oversized_backend_output_is_replaced_by_a_bounded_error_event() {
         text: "x".repeat(5 * 1024 * 1024),
         reasoning: None,
         usage: None,
+        attempts: 1,
     }]);
     let engine = engine(dir.path(), backend);
     let started = engine
@@ -1242,6 +1326,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         arguments: serde_json::json!({"path": "README.md"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "final answer".to_string(),
@@ -1253,6 +1338,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         cached_input_tokens: None,
                     }),
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1356,6 +1442,7 @@ impl ModelBackend for LimitLoopBackend {
             text: "wrapped up at the step limit".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -1372,6 +1459,7 @@ impl ModelBackend for LimitLoopBackend {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })
     }
 }
@@ -1589,6 +1677,7 @@ async fn cancelled_turn_closes_its_claimed_tool_during_stalled_bind() {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })),
     });
     let engine = SessionEngine::open_with_dispatcher(
@@ -1673,6 +1762,7 @@ async fn cancelled_turn_closes_its_claimed_tool_exactly_once() {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })),
     });
     let engine = SessionEngine::open_with_dispatcher(
@@ -1814,12 +1904,14 @@ fn gate_engine(
                         arguments: serde_json::json!({"path": "src/lib.rs"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 fcode_core::ModelStep {
                     text: "final".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -2045,6 +2137,7 @@ fn usage_reply(text: &str, input_tokens: u64, output_tokens: u64) -> ModelReply 
             reasoning_tokens: None,
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -2074,6 +2167,7 @@ fn usage_step(
         } else {
             Vec::new()
         },
+        attempts: 1,
     }
 }
 
@@ -2357,6 +2451,7 @@ impl ModelBackend for StreamingBackend {
             text: "Hello".to_string(),
             reasoning: Some("think ".to_string()),
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -2381,6 +2476,7 @@ impl ModelBackend for StreamingBackend {
             reasoning: Some("think ".to_string()),
             usage: None,
             calls: Vec::new(),
+            attempts: 1,
         })
     }
 }
@@ -2554,6 +2650,7 @@ impl ModelBackend for AbortedStreamBackend {
             text: "never".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -2664,6 +2761,7 @@ impl ModelBackend for PartialStreamBackend {
             text: "never".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 

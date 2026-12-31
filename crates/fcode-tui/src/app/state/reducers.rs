@@ -441,6 +441,18 @@ impl AppState {
                     });
                     self.follow = true;
                 }
+                Some("provider_retry") => {
+                    let attempt = data["attempt"].as_u64().unwrap_or(1);
+                    let max_attempts = data["max_attempts"].as_u64().unwrap_or(attempt);
+                    let delay_ms = data["delay_ms"].as_u64().unwrap_or(0);
+                    let reason = data["reason"].as_str().unwrap_or("provider error");
+                    let text = format!(
+                        "retrying in {:.1}s (attempt {attempt}/{max_attempts}): {reason}",
+                        delay_ms as f64 / 1000.0
+                    );
+                    self.status = text.clone();
+                    self.push_system(text);
+                }
                 Some("turn_paused") => {
                     if let Some(turn_id) = data["turn_id"].as_str() {
                         self.finalize_turn(turn_id);
@@ -1397,6 +1409,39 @@ mod tests {
                 .count(),
             1,
             "the durable error is still deduped against the shown note"
+        );
+    }
+
+    #[test]
+    fn provider_retry_event_formats_wait_attempt_and_reason() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        let note = state.messages.last().expect("retry note");
+        assert_eq!(note.role, Role::System);
+        assert_eq!(
+            note.text,
+            "retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)"
+        );
+        assert_eq!(state.status, note.text);
+        assert!(
+            state.pending,
+            "retry status must not settle the active turn"
         );
     }
 }
