@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Furkan Köykıran
 
-//! Bounded, read-only lifecycle hooks for sessions, folders, compaction, and
-//! sub-agent completion.
+//! Bounded, read-only lifecycle hooks for sessions, compaction, and sub-agent
+//! completion.
 //!
 //! Hooks are declared in `fcode-plugin.toml` and run as isolated child
 //! processes with a strict timeout, bounded payload and output, a cleared
@@ -10,6 +10,8 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -142,25 +144,35 @@ impl HookDispatchReport {
     }
 
     /// Build a visible internal-error report for a failed dispatcher.
+    ///
+    /// When `fail_closed` is set on `before_compaction`, the report is marked
+    /// blocked so a guard cannot be bypassed by a host-side dispatch failure.
     #[must_use]
     pub fn internal_error(
         event: &str,
         plugin: &str,
         hook: &str,
         message: impl Into<String>,
+        fail_closed: bool,
     ) -> Self {
-        let message = bound_message(&message.into());
+        let blocked = fail_closed && event == "before_compaction";
+        let raw = message.into();
+        let message = if blocked {
+            bound_message(&format!("blocked {event}: {raw}"))
+        } else {
+            bound_message(&raw)
+        };
         Self {
             event: event.to_string(),
-            blocked: false,
+            blocked,
             results: vec![HookResult {
                 plugin: plugin.to_string(),
                 hook: hook.to_string(),
                 event: event.to_string(),
-                action: "observe".to_string(),
+                action: if blocked { "block" } else { "observe" }.to_string(),
                 status: HookOutcomeKind::Failed,
                 ok: false,
-                blocked: false,
+                blocked,
                 exit_code: None,
                 message: Some(message),
                 stdout: String::new(),
@@ -268,7 +280,18 @@ pub fn run_lifecycle_hooks(
     }
 
     for target in targets {
-        let result = run_one_hook(target, event, &payload_bytes, workspace);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_one_hook(target, event, &payload_bytes, workspace)
+        })) {
+            Ok(result) => result,
+            Err(_) => hook_error_result(
+                target,
+                event,
+                HookOutcomeKind::Failed,
+                "hook panicked while executing".to_string(),
+                HookErrorDetails::empty(0),
+            ),
+        };
         if result.blocked {
             report.blocked = true;
         }
@@ -534,7 +557,15 @@ fn hook_error_result(
 ) -> HookResult {
     let blocked = target.hook.action == "block" && event == "before_compaction";
     let message = if blocked {
-        format!("blocked {event}: {message}")
+        let configured = target.hook.message.trim();
+        let detail = message.trim();
+        let reason = match (configured.is_empty(), detail.is_empty()) {
+            (true, _) => detail.to_string(),
+            (false, true) => configured.to_string(),
+            (false, false) if configured == detail => configured.to_string(),
+            (false, false) => format!("{configured}: {detail}"),
+        };
+        format!("blocked {event}: {reason}")
     } else {
         message
     };
@@ -562,6 +593,116 @@ struct ProcessOutcome {
     stderr: Vec<u8>,
 }
 
+struct ChildGuard {
+    #[cfg(unix)]
+    pid: u32,
+    child: Option<std::process::Child>,
+    #[cfg(windows)]
+    job: Option<fcode_winjob::JobObject>,
+}
+
+impl ChildGuard {
+    #[cfg(not(windows))]
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            #[cfg(unix)]
+            pid: child.id(),
+            child: Some(child),
+        }
+    }
+
+    #[cfg(windows)]
+    fn new(child: std::process::Child, job: fcode_winjob::JobObject) -> Self {
+        Self {
+            child: Some(child),
+            job: Some(job),
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.child.as_mut().expect("hook child handle")
+    }
+
+    fn terminate_descendants(&self) {
+        #[cfg(unix)]
+        {
+            let _ = fcode_winjob::kill_process_group(self.pid);
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate();
+        }
+    }
+
+    fn kill_and_reap(&mut self) -> Option<std::process::ExitStatus> {
+        self.terminate_descendants();
+        let mut child = self.child.take()?;
+        let _ = child.kill();
+        child.wait().ok()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.terminate_descendants();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn failed_outcome(message: String) -> ProcessOutcome {
+    ProcessOutcome {
+        kind: HookOutcomeKind::Failed,
+        exit_code: None,
+        message: Some(message),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    }
+}
+
+fn early_failure(
+    guard: &mut ChildGuard,
+    writer: &mut Option<std::thread::JoinHandle<()>>,
+    message: String,
+) -> ProcessOutcome {
+    let status = guard.kill_and_reap();
+    if let Some(handle) = writer.take() {
+        let _ = handle.join();
+    }
+    ProcessOutcome {
+        kind: HookOutcomeKind::Failed,
+        exit_code: status.and_then(|status| status.code()),
+        message: Some(message),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    }
+}
+
+fn spawn_reader<R>(
+    name: &str,
+    reader: R,
+    cap: usize,
+    tx: std::sync::mpsc::Sender<(Vec<u8>, bool)>,
+    exceeded: Arc<AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _ = tx.send(drain_capped(reader, cap, &exceeded));
+        })
+}
+
+fn join_reader(handle: std::thread::JoinHandle<()>, received: bool) {
+    if received || handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
 fn run_hook_process(
     target: &LifecycleHookTarget,
     event: &str,
@@ -584,140 +725,157 @@ fn run_hook_process(
         command.process_group(0);
     }
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    #[cfg(windows)]
+    let job = match fcode_winjob::JobObject::create() {
+        Ok(job) => job,
         Err(error) => {
-            return ProcessOutcome {
-                kind: HookOutcomeKind::Failed,
-                exit_code: None,
-                message: Some(format!("hook failed to start: {error}")),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            };
+            return failed_outcome(format!("hook Windows job setup failed: {error}"));
         }
     };
     #[cfg(windows)]
-    let job = {
-        use std::os::windows::io::AsRawHandle as _;
-        match fcode_winjob::JobObject::create().and_then(|job| {
-            job.assign(child.as_raw_handle())?;
-            Ok(job)
-        }) {
-            Ok(job) => Some(job),
+    let mut guard = {
+        if let Err(error) = fcode_winjob::clear_standard_handle_inheritance() {
+            return failed_outcome(format!("hook Windows handle setup failed: {error}"));
+        }
+        match job.spawn_suspended(&mut command) {
+            Ok(child) => ChildGuard::new(child, job),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return ProcessOutcome {
-                    kind: HookOutcomeKind::Failed,
-                    exit_code: None,
-                    message: Some(format!("hook Windows job setup failed: {error}")),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                };
+                drop(job);
+                return failed_outcome(format!("hook failed to start: {error}"));
             }
         }
     };
-
-    let stdin = child.stdin.take();
-    let payload_owned = payload.to_vec();
-    let _writer = stdin.map(|mut stdin| {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload_owned);
-            let _ = stdin.flush();
-        })
-    });
-    let stdout = match child.stdout.take() {
-        Some(stream) => stream,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return ProcessOutcome {
-                kind: HookOutcomeKind::Failed,
-                exit_code: None,
-                message: Some("hook stdout unavailable".to_string()),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            };
+    #[cfg(not(windows))]
+    let mut guard = match command.spawn() {
+        Ok(child) => ChildGuard::new(child),
+        Err(error) => {
+            return failed_outcome(format!("hook failed to start: {error}"));
         }
     };
-    let stderr = match child.stderr.take() {
+
+    let stdin = guard.child_mut().stdin.take();
+    let mut writer = match stdin {
+        Some(mut stdin) => {
+            let payload_owned = payload.to_vec();
+            match std::thread::Builder::new()
+                .name("fcode-hook-stdin".to_string())
+                .spawn(move || {
+                    let _ = stdin.write_all(&payload_owned);
+                    let _ = stdin.flush();
+                }) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    let status = guard.kill_and_reap();
+                    return ProcessOutcome {
+                        kind: HookOutcomeKind::Failed,
+                        exit_code: status.and_then(|status| status.code()),
+                        message: Some(format!("hook stdin writer thread failed to start: {error}")),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    };
+                }
+            }
+        }
+        None => None,
+    };
+    let stdout = match guard.child_mut().stdout.take() {
         Some(stream) => stream,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return ProcessOutcome {
-                kind: HookOutcomeKind::Failed,
-                exit_code: None,
-                message: Some("hook stderr unavailable".to_string()),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            };
+            return early_failure(
+                &mut guard,
+                &mut writer,
+                "hook stdout unavailable".to_string(),
+            );
+        }
+    };
+    let stderr = match guard.child_mut().stderr.take() {
+        Some(stream) => stream,
+        None => {
+            return early_failure(
+                &mut guard,
+                &mut writer,
+                "hook stderr unavailable".to_string(),
+            );
         }
     };
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    let _stdout_reader = std::thread::spawn(move || {
-        let _ = stdout_tx.send(drain_capped(stdout, MAX_HOOK_OUTPUT_BYTES));
-    });
-    let _stderr_reader = std::thread::spawn(move || {
-        let _ = stderr_tx.send(drain_capped(stderr, MAX_HOOK_OUTPUT_BYTES));
-    });
+    let output_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_reader = match spawn_reader(
+        "fcode-hook-stdout",
+        stdout,
+        MAX_HOOK_OUTPUT_BYTES,
+        stdout_tx,
+        Arc::clone(&output_exceeded),
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return early_failure(
+                &mut guard,
+                &mut writer,
+                format!("hook stdout reader thread failed to start: {error}"),
+            );
+        }
+    };
+    let stderr_reader = match spawn_reader(
+        "fcode-hook-stderr",
+        stderr,
+        MAX_HOOK_OUTPUT_BYTES,
+        stderr_tx,
+        Arc::clone(&output_exceeded),
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let status = guard.kill_and_reap();
+            let _ = stdout_reader.join();
+            if let Some(handle) = writer.take() {
+                let _ = handle.join();
+            }
+            return ProcessOutcome {
+                kind: HookOutcomeKind::Failed,
+                exit_code: status.and_then(|status| status.code()),
+                message: Some(format!(
+                    "hook stderr reader thread failed to start: {error}"
+                )),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut output_limit_hit = false;
+    let mut wait_error = None;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+        match guard.child_mut().try_wait() {
+            Ok(Some(exit)) => {
+                guard.child = None;
+                break Some(exit);
+            }
+            Ok(None) if output_exceeded.load(Ordering::Acquire) => {
+                output_limit_hit = true;
+                break guard.kill_and_reap();
+            }
             Ok(None) if Instant::now() >= deadline => {
                 timed_out = true;
-                #[cfg(unix)]
-                {
-                    let _ = fcode_winjob::kill_process_group(child.id());
-                }
-                #[cfg(windows)]
-                if let Some(job) = &job {
-                    let _ = job.terminate();
-                }
-                let _ = child.kill();
-                break child.wait().ok();
+                break guard.kill_and_reap();
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
-                #[cfg(unix)]
-                {
-                    let _ = fcode_winjob::kill_process_group(child.id());
-                }
-                #[cfg(windows)]
-                if let Some(job) = &job {
-                    let _ = job.terminate();
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return ProcessOutcome {
-                    kind: HookOutcomeKind::Failed,
-                    exit_code: None,
-                    message: Some(format!("hook wait failed: {error}")),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                };
+                wait_error = Some(error);
+                break guard.kill_and_reap();
             }
         }
     };
-    #[cfg(windows)]
-    if let Some(job) = &job {
-        let _ = job.terminate();
-    }
-    #[cfg(windows)]
-    drop(job);
+    // Kill any background descendant still holding inherited pipes after a
+    // normal exit or teardown so readers reach EOF promptly.
+    guard.terminate_descendants();
 
-    // Bound reader joins by the hook deadline (with a short grace window after
-    // timeout teardown) so a child that escaped its process group cannot keep
-    // the host waiting on an inherited pipe.
-    let reader_deadline = if timed_out {
-        Instant::now() + Duration::from_millis(50)
-    } else {
-        deadline
-    };
+    // Bound reader receives after teardown so a descendant that escaped the
+    // process group can never stall the host or turn a clean exit into a
+    // false timeout.
+    let reader_deadline = Instant::now() + Duration::from_millis(100);
     let receive = |rx: &std::sync::mpsc::Receiver<(Vec<u8>, bool)>| {
         let now = Instant::now();
         if now >= reader_deadline {
@@ -728,16 +886,27 @@ fn run_hook_process(
     };
     let stdout_result = receive(&stdout_rx);
     let stderr_result = receive(&stderr_rx);
-    if !timed_out && (stdout_result.is_none() || stderr_result.is_none()) {
-        timed_out = true;
+    join_reader(stdout_reader, stdout_result.is_some());
+    join_reader(stderr_reader, stderr_result.is_some());
+    if let Some(handle) = writer.take() {
+        let _ = handle.join();
     }
+
     let (stdout_bytes, stdout_exceeded) = stdout_result.unwrap_or_default();
     let (stderr_bytes, stderr_exceeded) = stderr_result.unwrap_or_default();
     let exit_code = status.and_then(|status| status.code());
-    let succeeded = !timed_out
-        && !stdout_exceeded
-        && !stderr_exceeded
-        && status.is_some_and(|status| status.success());
+    if let Some(error) = wait_error {
+        return ProcessOutcome {
+            kind: HookOutcomeKind::Failed,
+            exit_code,
+            message: Some(format!("hook wait failed: {error}")),
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        };
+    }
+    let output_exceeded_hit = output_limit_hit || stdout_exceeded || stderr_exceeded;
+    let succeeded =
+        !timed_out && !output_exceeded_hit && status.is_some_and(|status| status.success());
 
     if timed_out {
         return ProcessOutcome {
@@ -748,7 +917,7 @@ fn run_hook_process(
             stderr: stderr_bytes,
         };
     }
-    if stdout_exceeded || stderr_exceeded {
+    if output_exceeded_hit {
         return ProcessOutcome {
             kind: HookOutcomeKind::OutputExceeded,
             exit_code,
@@ -806,25 +975,30 @@ fn configure_isolated_environment(
     command.env("FCODE_HOOK_NAME", &target.hook.name);
 }
 
-fn drain_capped<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+fn drain_capped<R: std::io::Read>(
+    mut reader: R,
+    cap: usize,
+    exceeded: &AtomicBool,
+) -> (Vec<u8>, bool) {
     let mut output = Vec::new();
-    let mut exceeded = false;
+    let mut over = false;
     let mut buffer = [0u8; 4096];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(read) => {
                 if output.len().saturating_add(read) > cap {
-                    exceeded = true;
+                    over = true;
                     let remaining = cap.saturating_sub(output.len());
                     output.extend_from_slice(&buffer[..remaining.min(read)]);
-                } else {
-                    output.extend_from_slice(&buffer[..read]);
+                    exceeded.store(true, Ordering::Release);
+                    break;
                 }
+                output.extend_from_slice(&buffer[..read]);
             }
         }
     }
-    (output, exceeded)
+    (output, over)
 }
 
 fn unsafe_executable(exec: &str) -> bool {
@@ -836,7 +1010,18 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 fn bound_message(message: &str) -> String {
-    let trimmed = message.trim();
+    let sanitized: String = message
+        .chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if code <= 0x1f || (0x7f..=0x9f).contains(&code) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
     let mut end = trimmed.len().min(MAX_HOOK_MESSAGE_BYTES);
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
@@ -1185,5 +1370,242 @@ mod tests {
                 .stdout
                 .contains("FCODE_HOOK_NAME=env-check")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_descendant_is_killed_and_normal_exit_is_not_timed_out() {
+        let started = Instant::now();
+        let report = run_lifecycle_hooks(
+            &[target(
+                "background",
+                "session_start",
+                "observe",
+                Some("sh"),
+                &["-c", "sleep 30 & echo $!; exit 0"],
+                Some(5_000),
+                &["hooks.lifecycle", "process"],
+            )],
+            "session_start",
+            &json!({}),
+            Path::new("."),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "normal exit with a background descendant stalled: {elapsed:?}"
+        );
+        assert_eq!(
+            report.results[0].status,
+            HookOutcomeKind::Ok,
+            "{:?}",
+            report.results[0]
+        );
+        assert_eq!(report.results[0].exit_code, Some(0));
+        assert!(!report.results[0].blocked);
+        let pid: u32 = report.results[0]
+            .stdout
+            .trim()
+            .parse()
+            .expect("background descendant pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fcode_winjob::process_exists(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alive = fcode_winjob::process_exists(pid);
+        if alive {
+            let _ = fcode_winjob::terminate_process(pid);
+        }
+        assert!(!alive, "background descendant {pid} survived hook teardown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_hook_exit_zero_does_not_block_compaction() {
+        let report = run_lifecycle_hooks(
+            &[target(
+                "guard",
+                "before_compaction",
+                "block",
+                Some("sh"),
+                &["-c", "exit 0"],
+                None,
+                &["hooks.lifecycle", "process"],
+            )],
+            "before_compaction",
+            &json!({}),
+            Path::new("."),
+        );
+        assert!(!report.blocked);
+        assert!(!report.results[0].blocked);
+        assert_eq!(report.results[0].status, HookOutcomeKind::Ok);
+        assert_eq!(report.results[0].exit_code, Some(0));
+        assert!(!report.has_errors());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_hook_uses_configured_message_with_failure_details() {
+        let mut guard = target(
+            "guard",
+            "before_compaction",
+            "block",
+            Some("sh"),
+            &["-c", "echo no-room >&2; exit 1"],
+            None,
+            &["hooks.lifecycle", "process"],
+        );
+        guard.hook.message = "stop compaction".to_string();
+        let report = run_lifecycle_hooks(&[guard], "before_compaction", &json!({}), Path::new("."));
+        assert!(report.blocked);
+        let message = report.results[0].message.as_deref().expect("block message");
+        assert!(
+            message.contains("blocked before_compaction: stop compaction: no-room"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endless_output_is_stopped_promptly_as_output_exceeded() {
+        let started = Instant::now();
+        let report = run_lifecycle_hooks(
+            &[target(
+                "endless",
+                "before_compaction",
+                "observe",
+                Some("sh"),
+                &["-c", "yes x"],
+                Some(10_000),
+                &["hooks.lifecycle", "process"],
+            )],
+            "before_compaction",
+            &json!({}),
+            Path::new("."),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "endless writer stalled until deadline: {elapsed:?}"
+        );
+        assert_eq!(report.results[0].status, HookOutcomeKind::OutputExceeded);
+        assert!(report.results[0].stdout.len() <= MAX_HOOK_OUTPUT_BYTES);
+        assert!(report.has_errors());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_cap_is_enforced_per_stream() {
+        let report = run_lifecycle_hooks(
+            &[target(
+                "noisy-stderr",
+                "after_compaction",
+                "observe",
+                Some("sh"),
+                &["-c", "head -c 20000 /dev/zero | tr '\\0' x >&2"],
+                None,
+                &["hooks.lifecycle", "process"],
+            )],
+            "after_compaction",
+            &json!({}),
+            Path::new("."),
+        );
+        assert_eq!(report.results[0].status, HookOutcomeKind::OutputExceeded);
+        assert!(report.results[0].stderr.len() <= MAX_HOOK_OUTPUT_BYTES);
+        assert!(report.results[0].stdout.is_empty());
+        assert!(
+            report.results[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("output exceeded"))
+        );
+    }
+
+    #[test]
+    fn bound_message_bounds_utf8_and_sanitizes_control_characters() {
+        let long = "é".repeat(MAX_HOOK_MESSAGE_BYTES);
+        let bounded = bound_message(&long);
+        assert!(!bounded.is_empty());
+        assert!(bounded.len() <= MAX_HOOK_MESSAGE_BYTES);
+        assert!(bounded.chars().all(|ch| ch == 'é'));
+
+        let dirty = bound_message("\u{1b}[31mboom\u{07}\nnext\r\u{9b}tail");
+        assert!(dirty.contains("boom"));
+        assert!(
+            !dirty.chars().any(char::is_control),
+            "control characters leaked: {dirty:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_stderr_messages_are_sanitized_for_display() {
+        let report = run_lifecycle_hooks(
+            &[target(
+                "dirty-stderr",
+                "subagent_end",
+                "observe",
+                Some("sh"),
+                &["-c", "printf '\\033[31mboom\\007\\nnext' >&2; exit 1"],
+                None,
+                &["hooks.lifecycle", "process"],
+            )],
+            "subagent_end",
+            &json!({}),
+            Path::new("."),
+        );
+        let message = report.results[0]
+            .message
+            .as_deref()
+            .expect("failure message");
+        assert!(message.contains("boom"), "{message:?}");
+        assert!(
+            !message.chars().any(char::is_control),
+            "control characters leaked into message: {message:?}"
+        );
+        for visible in report.visible_messages() {
+            assert!(
+                !visible.chars().any(char::is_control),
+                "control characters leaked into visible message: {visible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn internal_error_fails_closed_only_for_before_compaction() {
+        let blocked = HookDispatchReport::internal_error(
+            "before_compaction",
+            "host",
+            "dispatch",
+            "dispatch panicked",
+            true,
+        );
+        assert!(blocked.blocked);
+        assert!(blocked.results[0].blocked);
+        assert_eq!(blocked.results[0].status, HookOutcomeKind::Failed);
+        assert!(
+            blocked
+                .block_message()
+                .is_some_and(|message| message.contains("blocked before_compaction"))
+        );
+
+        let other_event = HookDispatchReport::internal_error(
+            "prompt_sent",
+            "host",
+            "dispatch",
+            "dispatch panicked",
+            true,
+        );
+        assert!(!other_event.blocked);
+        assert!(!other_event.results[0].blocked);
+
+        let not_fail_closed = HookDispatchReport::internal_error(
+            "before_compaction",
+            "host",
+            "dispatch",
+            "dispatch panicked",
+            false,
+        );
+        assert!(!not_fail_closed.blocked);
     }
 }

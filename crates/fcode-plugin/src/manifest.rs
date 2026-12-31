@@ -239,10 +239,12 @@ pub struct PluginHookDef {
     pub event: String,
     /// Action to take: `observe`, `annotate`, `warn`, or `block`.
     pub action: String,
-    /// Visible note attached for `annotate`, `warn`, or a blocked hook.
+    /// Visible note for `annotate` and `warn`; on a blocked `block` hook it
+    /// prefixes the block reason derived from stderr or exit details.
     #[serde(default)]
     pub message: String,
-    /// Bare executable name; when omitted the hook is declarative only.
+    /// Bare executable name; required for `block`, when omitted the hook is
+    /// declarative only.
     #[serde(default)]
     pub executable: Option<String>,
     /// Arguments passed verbatim to the executable.
@@ -298,7 +300,8 @@ pub struct PluginManifest {
     /// Declarative, host-rendered UI panels (v2 manifests).
     #[serde(default)]
     pub ui_panels: Vec<PluginUiPanelDef>,
-    /// Bounded lifecycle hooks for sessions, files, compaction, and sub-agents.
+    /// Bounded lifecycle hooks for sessions, files, compaction, and sub-agents
+    /// (at most [`MAX_PLUGIN_HOOKS`] per manifest).
     #[serde(default)]
     pub hooks: Vec<PluginHookDef>,
 }
@@ -1465,46 +1468,119 @@ action = "{action}"
             )
         };
         let hook_cap = r#""hooks.lifecycle", "process""#;
-        let invalid = [
-            hook("bad-event", "turn_end", "observe", ""),
-            hook("bad-action", "session_start", "mutate", ""),
-            hook(
-                "block-unsafe",
-                "file_changed",
-                "block",
-                r#"executable = "sh""#,
+        let long_name = format!("a{}", "b".repeat(48));
+        let long_message = format!("message = \"{}\"", "m".repeat(1025));
+        let too_many_args = format!(
+            "args = [{}]",
+            (0..=MAX_HOOK_ARGS)
+                .map(|index| format!("\"a{index}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let long_arg = format!("args = [\"{}\"]", "a".repeat(MAX_HOOK_ARG_BYTES + 1));
+        let invalid: Vec<(String, &str)> = vec![
+            (
+                hook("bad-event", "turn_end", "observe", ""),
+                "unknown lifecycle hook event",
             ),
-            hook("block-no-exec", "before_compaction", "block", ""),
-            hook(
-                "unsafe-exec",
-                "session_start",
-                "observe",
-                r#"executable = "../sh""#,
+            (
+                hook("bad-action", "session_start", "mutate", ""),
+                "unknown hook action",
             ),
-            hook("too-fast", "session_start", "observe", "timeout_ms = 99"),
-            hook("too-slow", "session_start", "observe", "timeout_ms = 15001"),
-        ];
-        for extra in invalid {
-            assert!(
-                matches!(
-                    parse_manifest(&base(hook_cap, &extra)),
-                    Err(PluginError::Manifest(_))
+            (
+                hook(
+                    "block-unsafe",
+                    "file_changed",
+                    "block",
+                    r#"executable = "sh""#,
                 ),
-                "expected manifest rejection for:\n{extra}"
-            );
+                "may only block",
+            ),
+            (
+                hook("block-no-exec", "before_compaction", "block", ""),
+                "requires an executable",
+            ),
+            (
+                hook(
+                    "unsafe-exec",
+                    "session_start",
+                    "observe",
+                    r#"executable = "../sh""#,
+                ),
+                "unsafe executable",
+            ),
+            (
+                hook("too-fast", "session_start", "observe", "timeout_ms = 99"),
+                "timeout_ms must be",
+            ),
+            (
+                hook("too-slow", "session_start", "observe", "timeout_ms = 15001"),
+                "timeout_ms must be",
+            ),
+            (
+                hook("bad name", "session_start", "observe", ""),
+                "invalid or duplicate hook name",
+            ),
+            (
+                hook(&long_name, "session_start", "observe", ""),
+                "invalid or duplicate hook name",
+            ),
+            (
+                hook(
+                    "control-message",
+                    "session_start",
+                    "observe",
+                    r#"message = "bad\u001bvalue""#,
+                ),
+                "invalid message for hook",
+            ),
+            (
+                hook("long-message", "session_start", "observe", &long_message),
+                "invalid message for hook",
+            ),
+            (
+                hook("many-args", "session_start", "observe", &too_many_args),
+                "invalid args for hook",
+            ),
+            (
+                hook("long-arg", "session_start", "observe", &long_arg),
+                "invalid args for hook",
+            ),
+            (
+                hook(
+                    "nul-arg",
+                    "session_start",
+                    "observe",
+                    r#"args = ["bad\u0000arg"]"#,
+                ),
+                "invalid args for hook",
+            ),
+        ];
+        for (extra, wanted) in invalid {
+            match parse_manifest(&base(hook_cap, &extra)) {
+                Err(PluginError::Manifest(message)) => {
+                    assert!(
+                        message.contains(wanted),
+                        "expected reason containing {wanted:?}, got {message:?} for:\n{extra}"
+                    );
+                }
+                other => panic!("expected manifest rejection for:\n{extra}, got {other:?}"),
+            }
         }
         let duplicate = format!(
             "{}{}",
             hook("duplicate", "session_start", "observe", ""),
             hook("duplicate", "prompt_sent", "observe", "")
         );
-        assert!(
-            matches!(
-                parse_manifest(&base(hook_cap, &duplicate)),
-                Err(PluginError::Manifest(_))
-            ),
-            "duplicate hook names must be rejected"
-        );
+        match parse_manifest(&base(hook_cap, &duplicate)) {
+            Err(PluginError::Manifest(message)) => {
+                assert!(
+                    message.contains("invalid or duplicate hook name"),
+                    "{message}"
+                );
+            }
+            other => panic!("duplicate hook names must be rejected, got {other:?}"),
+        }
 
         let mut many = String::new();
         for index in 0..=MAX_PLUGIN_HOOKS {
@@ -1512,10 +1588,12 @@ action = "{action}"
                 "[[hooks]]\nname = \"h{index}\"\nevent = \"session_start\"\naction = \"observe\"\n"
             ));
         }
-        assert!(matches!(
-            parse_manifest(&base(hook_cap, &many)),
-            Err(PluginError::Manifest(_))
-        ));
+        match parse_manifest(&base(hook_cap, &many)) {
+            Err(PluginError::Manifest(message)) => {
+                assert!(message.contains("too many extensions"), "{message}");
+            }
+            other => panic!("too many hooks must be rejected, got {other:?}"),
+        }
     }
 
     #[test]

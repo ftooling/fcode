@@ -417,7 +417,7 @@ Daemon endpoints:
 
 See `examples/plugins/example-vertical` and ADR 0017.
 
-## 11. Lifecycle hooks (sessions, folders, compaction, sub-agents)
+## 11. Lifecycle hooks (sessions, compaction, sub-agents)
 
 Plugins may declare bounded, read-only lifecycle hooks. Hooks are declared in
 the manifest, require the `hooks.lifecycle` capability, and executable hooks
@@ -447,13 +447,15 @@ Hook fields:
 
 | Key | Type | Required | Meaning |
 |---|---|---|---|
-| `name` | string | yes | Unique hook name within the plugin. |
+| `name` | string | yes | Unique hook name within the plugin (`[A-Za-z0-9_.-]`, max 48 bytes). |
 | `event` | string | yes | One of the six lifecycle events below. |
 | `action` | `observe` \| `annotate` \| `warn` \| `block` | yes | What the hook does with its result. |
-| `message` | string | no | Bounded visible note for `annotate`, `warn`, or a blocked hook. |
-| `executable` | string | no | Bare program name; omitted means declarative only. |
+| `message` | string | no | Bounded visible note for `annotate` and `warn` (max 1024 bytes, control characters rejected); on a blocked `block` hook it prefixes the block reason derived from stderr or exit details. |
+| `executable` | string | no | Bare program name; required for `block`, omitted means declarative only. |
 | `args` | string array | no | Arguments passed verbatim to the executable (max 32, 1024 bytes each). |
 | `timeout_ms` | integer | no | Per-hook timeout in `100..=15000`; defaults to `5000`. |
+
+A manifest may declare at most 64 hooks (`MAX_PLUGIN_HOOKS`).
 
 Isolation and limits:
 
@@ -464,16 +466,17 @@ Isolation and limits:
   with the workspace as its current directory.
 - Each of stdout and stderr is capped at 16 KiB; visible messages are capped at
   2 KiB. Exceeding a limit is a visible error.
-- On timeout the host kills the process group (a Windows Job Object on
-  Windows) and reports the timeout visibly.
+- On timeout, output overflow, and once the direct hook process exits, the
+  host kills remaining descendants with the process group (a Windows Job
+  Object on Windows) so inherited pipes are released.
 - Matching hooks run in deterministic order: plugin name ascending, then hook
   name ascending. Every error, timeout, output overflow, annotation, warning,
   and block is visible in the dispatch report and host logs.
 - Only `action = "block"` on `before_compaction` can deny a lifecycle point.
-  The hook is a guard: exit 0 allows compaction, and any failure, timeout,
-  output overflow, or missing capability blocks compaction with a visible
-  `hook_blocked` error. `block` on any other event is rejected at manifest
-  validation.
+  The hook is a guard: exit 0 allows compaction without blocking, and any
+  failure, timeout, output overflow, payload too large, or missing capability
+  blocks compaction with a visible `hook_blocked` error. `block` requires an
+  `executable` and is rejected on any other event at manifest validation.
 
 Every stdin payload is a JSON object with the canonical `event` field plus
 these event-specific fields:

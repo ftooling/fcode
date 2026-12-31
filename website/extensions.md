@@ -102,13 +102,14 @@ hints, not a broken-manifest listing.
   `[a-z0-9_-]` and fit in 1..=48 bytes
 - `capabilities` must be one of: `process`, `files`, `network`,
   `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
-  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`, and each
-  contributed extension (tools, commands, panels, modes, bridges, triggers,
-  middleware) must declare its capability
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`,
+  `hooks.lifecycle`, and each contributed extension (tools, commands, panels,
+  modes, bridges, triggers, hooks, middleware) must declare its capability
 - command names must match `[a-zA-Z0-9_-]`
 - executables must be bare program names: a path separator or `..` is rejected
 - manifest is capped at 256 KiB, and each manifest declares bounded numbers of
-  commands, tools, middlewares, triggers, bridges, modes and panels
+  commands, tools, middlewares, triggers, bridges, modes, panels and hooks
+  (at most 64 hooks, `MAX_PLUGIN_HOOKS`)
 - `version` follows semver
 - files a manifest references (`vertical.system_prompt_file`) must exist, stay
   inside the plugin directory, not be a symlink, fit the size cap and be
@@ -175,15 +176,16 @@ demonstration of `[[middlewares]]` for cross-cutting concerns.
 
 ### Lifecycle hooks
 
-Plugins may declare bounded, read-only lifecycle hooks for sessions, folders,
+Plugins may declare bounded, read-only lifecycle hooks for sessions,
 compaction, and sub-agent completion. They require the `hooks.lifecycle`
 capability; executable hooks also require `process`. Hooks run with a cleared
 environment (only `PATH`, `HOME`, Windows essentials, and `FCODE_HOOK_EVENT`,
 `FCODE_HOOK_PLUGIN`, `FCODE_HOOK_NAME`), receive the event JSON on stdin (max
 32 KiB), have a per-hook timeout of 100..15000 ms (default 5000), keep at most
 16 KiB per output stream, and are torn down with their process group (or
-Windows Job Object) on timeout. They run in deterministic plugin-name then
-hook-name order and can never widen permissions, approvals, or capabilities.
+Windows Job Object) on timeout and once the direct hook process exits. They run
+in deterministic plugin-name then hook-name order and can never widen
+permissions, approvals, or capabilities.
 
 ```toml
 capabilities = ["hooks.lifecycle", "process"]
@@ -197,12 +199,17 @@ args = ["-c", "exit 0"]
 timeout_ms = 5000
 ```
 
-Fields: `name` (unique), `event`, `action` (`observe`, `annotate`, `warn`, or
-`block`), optional `message`, optional bare `executable`, optional `args`, and
-optional `timeout_ms`. Only `block` on `before_compaction` is allowed: exit 0
-allows compaction, and any failure, timeout, output overflow, or missing
-capability blocks it with a visible `hook_blocked` error. Errors, timeouts,
-warnings, annotations, and blocks are always reported visibly.
+Fields: `name` (unique, at most 48 bytes, `[A-Za-z0-9_.-]`), `event`, `action`
+(`observe`, `annotate`, `warn`, or `block`), optional `message` (at most 1024
+bytes, safe display text; a visible note for `annotate`/`warn` and a prefix for
+the reason when a `block` hook blocks), optional bare `executable` (required
+for `block`), optional `args` (at most 32 arguments, 1024 bytes each), and
+optional `timeout_ms` (100..15000, default 5000). A manifest may declare at most
+64 hooks (`MAX_PLUGIN_HOOKS`). Only `block` on `before_compaction` is allowed:
+exit 0 allows compaction without blocking, and any failure, timeout, output
+overflow, payload too large, or missing capability blocks it with a visible
+`hook_blocked` error. Errors, timeouts, warnings, annotations, and blocks are
+always reported visibly.
 
 Every payload includes the canonical `event` field:
 
@@ -213,7 +220,7 @@ Every payload includes the canonical `event` field:
 | `file_changed` | `session_id`, `cwd`, `tool`, `operation` (`edited`, `written`, `deleted`), `path`, `turn_id`, `call_id` |
 | `before_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`before`) |
 | `after_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`after`) |
-| `subagent_end` | `run_id`, `agent_id`, `role`, `session_id`, `cwd`, `model`, `goal` (max 2000 chars), `status` (`completed`, `cancelled`, `failed`), `stop`, `tool_count`, `touched_files` (max 200), `text` (max 4000 chars), `duration_ms` |
+| `subagent_end` | `run_id`, `agent_id`, `role`, `session_id`, `cwd`, `model`, `goal` (max 2000 chars), `status` (`completed`, `cancelled`, `failed`), `stop`, `tool_count`, `touched_files` (max 200, 512 chars each), `text` (max 4000 chars), `duration_ms` |
 
 Reports contain ordered per-hook results with `plugin`, `hook`, `event`,
 `action`, `status` (`ok`, `failed`, `timed_out`, `output_exceeded`,

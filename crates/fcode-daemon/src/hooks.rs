@@ -66,17 +66,20 @@ pub async fn dispatch_plugin_hooks(
     .await;
     let report = match outcome {
         Ok(report) => report,
-        Err(error) => {
-            let report = HookDispatchReport::internal_error(
-                event,
-                "host",
-                "dispatch",
-                format!("lifecycle hook dispatch failed: {error}"),
-            );
-            log_report(&report);
-            return report;
-        }
+        Err(error) => return internal_dispatch_error(event, error),
     };
+    log_report(&report);
+    report
+}
+
+fn internal_dispatch_error(event: &str, error: impl std::fmt::Display) -> HookDispatchReport {
+    let report = HookDispatchReport::internal_error(
+        event,
+        "host",
+        "dispatch",
+        format!("lifecycle hook dispatch failed: {error}"),
+        event == "before_compaction",
+    );
     log_report(&report);
     report
 }
@@ -544,5 +547,81 @@ args = ["-c", "echo no-room >&2; exit 1"]
         assert_eq!(before["results"][0]["status"], json!("failed"));
         assert_eq!(before["results"][0]["blocked"], json!(true));
         assert_eq!(state.permissions.mode(session_id), PermissionMode::Plan);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn before_compaction_block_exit_zero_allows_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let manifest = r#"
+name = "hook-allow"
+version = "0.1.0"
+description = "Allows compaction"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "guard"
+event = "before_compaction"
+action = "block"
+message = "guard active"
+executable = "sh"
+args = ["-c", "exit 0"]
+"#;
+        let runtime = runtime_from_manifest(manifest, dir.path());
+        let plugins = Arc::new(RwLock::new(runtime));
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("engine");
+        let state = Arc::new(DaemonState::new(engine).with_plugins(plugins));
+        let app = crate::http::router(Arc::clone(&state));
+        let (status, created) = request_json(
+            &app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.display().to_string(),
+                "model": "mock/model-x",
+                "permission": "plan",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let session_id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse::<SessionId>()
+            .expect("uuid");
+
+        let (status, compacted) = request_json(
+            &app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/compact"),
+            Some(json!({"dropped_messages": 1, "retained_messages": 2})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{compacted}");
+        assert_eq!(compacted["compacted"], json!(true));
+        let before = &compacted["hooks"]["before_compaction"];
+        assert_eq!(before["blocked"], json!(false));
+        assert_eq!(before["results"][0]["status"], json!("ok"));
+        assert_eq!(before["results"][0]["blocked"], json!(false));
+        assert_eq!(before["results"][0]["exit_code"], json!(0));
+    }
+
+    #[test]
+    fn internal_dispatch_error_fails_closed_on_before_compaction() {
+        let blocked = internal_dispatch_error("before_compaction", "join error");
+        assert!(blocked.blocked);
+        assert!(blocked.results[0].blocked);
+        assert!(
+            blocked.results[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("dispatch failed"))
+        );
+        let allowed = internal_dispatch_error("prompt_sent", "join error");
+        assert!(!allowed.blocked);
+        assert!(!allowed.results[0].blocked);
     }
 }
