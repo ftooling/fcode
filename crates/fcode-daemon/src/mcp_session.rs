@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ const MANIFEST_CACHE_FUTURE_SKEW_SECONDS: i64 = 5 * 60;
 /// Bound on waiting for pending background discovery before retrying a
 /// namespaced tool lookup.
 const PENDING_DISCOVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on waiting for initial background discovery before the first model
+/// step of a session builds its provider tool list.
+const INITIAL_DISCOVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for pending background MCP discovery.
 const PENDING_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Serializes read-modify-write cycles for the shared manifest cache file.
@@ -63,6 +66,7 @@ struct NamespacedTool {
 #[derive(Debug, Clone)]
 struct AdvertisedTool {
     server: String,
+    original: String,
     schema_sha256: String,
 }
 
@@ -70,6 +74,11 @@ struct AdvertisedTool {
 enum ToolCallOrigin {
     Model,
     Direct,
+}
+
+enum LiveToolProblem {
+    Stale(String),
+    Disabled(String),
 }
 
 struct ServerEntry {
@@ -328,6 +337,7 @@ struct SessionEntry {
     servers: Vec<Arc<ServerEntry>>,
     failed_servers: BTreeMap<String, String>,
     advertised_tools: StdMutex<HashMap<String, AdvertisedTool>>,
+    initial_discovery_waited: AtomicBool,
 }
 
 impl Default for SessionEntry {
@@ -336,6 +346,7 @@ impl Default for SessionEntry {
             servers: Vec::new(),
             failed_servers: BTreeMap::new(),
             advertised_tools: StdMutex::new(HashMap::new()),
+            initial_discovery_waited: AtomicBool::new(false),
         }
     }
 }
@@ -355,6 +366,7 @@ pub struct McpSessionRegistry {
     manifest_cache_path: RwLock<Option<PathBuf>>,
     connect_limiter: Arc<Semaphore>,
     publish_lock: Arc<StdMutex<()>>,
+    finished_background_connections: Arc<AtomicUsize>,
 }
 
 impl Default for McpSessionRegistry {
@@ -364,6 +376,7 @@ impl Default for McpSessionRegistry {
             manifest_cache_path: RwLock::new(None),
             connect_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             publish_lock: Arc::new(StdMutex::new(())),
+            finished_background_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -498,12 +511,14 @@ impl McpSessionRegistry {
             let cache_path = cache_path.clone();
             let limiter = Arc::clone(&self.connect_limiter);
             let publish_lock = Arc::clone(&self.publish_lock);
+            let finished = Arc::clone(&self.finished_background_connections);
             tokio::spawn(async move {
                 run_background_connect(
                     sessions,
                     cache_path,
                     limiter,
                     publish_lock,
+                    finished,
                     session_id,
                     entry,
                 )
@@ -753,6 +768,7 @@ impl McpSessionRegistry {
                     tool.namespaced.clone(),
                     AdvertisedTool {
                         server: server.config.name.clone(),
+                        original: tool.original.clone(),
                         schema_sha256: schema_digest(&tool.parameters),
                     },
                 );
@@ -805,6 +821,39 @@ impl McpSessionRegistry {
                 .await;
         }
         self.is_tool_trusted(session_id, namespaced_tool)
+    }
+
+    /// Wait once per session, up to a bounded duration, for background MCP
+    /// discovery before the first model step builds its provider tool list.
+    ///
+    /// Session creation stays non-blocking for offline servers. Waiting only
+    /// on the first model step gives a healthy uncached server the chance to
+    /// contribute its tools to the initial provider request while keeping the
+    /// delay bounded for servers that remain offline or unresponsive.
+    pub async fn wait_for_initial_discovery(&self, session_id: SessionId) {
+        let should_wait = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sessions
+                .get(&session_id)
+                .is_some_and(|entry| !entry.initial_discovery_waited.swap(true, Ordering::SeqCst))
+        };
+        if !should_wait {
+            return;
+        }
+        let deadline = Instant::now() + INITIAL_DISCOVERY_WAIT_TIMEOUT;
+        while self.has_pending_discovery(session_id).await && Instant::now() < deadline {
+            tokio::time::sleep(PENDING_DISCOVERY_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Number of background MCP connection tasks that have finished since this
+    /// registry was created.
+    #[must_use]
+    pub fn finished_background_connections(&self) -> usize {
+        self.finished_background_connections.load(Ordering::SeqCst)
     }
 
     /// Update the default trust policy for ephemeral host-injected servers
@@ -881,13 +930,19 @@ impl McpSessionRegistry {
         let expected_schema = match origin {
             ToolCallOrigin::Model => {
                 let advertised = self.advertised_tool(session_id, namespaced);
-                if let Some(advertised) = &advertised
-                    && advertised.server != server.config.name
-                {
-                    return Err(format!(
-                        "MCP server `{}` tool `{original}`: cached manifest is stale because the tool was advertised by server `{}`; the manifest was refreshed, retry with the updated tool definitions",
-                        server.config.name, advertised.server
-                    ));
+                if let Some(advertised) = &advertised {
+                    if advertised.server != server.config.name {
+                        return Err(format!(
+                            "MCP server `{}` tool `{original}`: cached manifest is stale because the tool was advertised by server `{}`; the manifest was refreshed, retry with the updated tool definitions",
+                            server.config.name, advertised.server
+                        ));
+                    }
+                    if advertised.original != original {
+                        return Err(format!(
+                            "MCP server `{}` tool `{original}`: cached manifest is stale because advertised alias `{namespaced}` no longer maps to tool `{}`; the manifest was refreshed, retry with the updated tool definitions",
+                            server.config.name, advertised.original
+                        ));
+                    }
                 }
                 advertised
                     .map(|tool| tool.schema_sha256)
@@ -921,22 +976,37 @@ impl McpSessionRegistry {
             // dispatch against a mismatch. The client lock keeps this check
             // consistent with the client that will receive the call because
             // install_fresh_client updates server.tools under the same lock.
-            let manifest_mismatch = {
+            let live_tool_check = {
                 let guard = server.tools.read().unwrap_or_else(|p| p.into_inner());
                 match guard.iter().find(|tool| tool.original == original) {
-                    None => Some("the tool is no longer advertised"),
-                    Some(tool) if schema_digest(&tool.parameters) != expected_schema => {
-                        Some("the tool input schema changed")
+                    None => Err(LiveToolProblem::Stale(
+                        "the tool is no longer advertised".to_string(),
+                    )),
+                    Some(tool) if is_tool_disabled(&server.config, tool) => {
+                        Err(LiveToolProblem::Disabled(format!(
+                            "MCP tool `{namespaced}` is disabled for server `{}`",
+                            server.config.name
+                        )))
                     }
-                    Some(_) => None,
+                    Some(tool) if schema_digest(&tool.parameters) != expected_schema => Err(
+                        LiveToolProblem::Stale("the tool input schema changed".to_string()),
+                    ),
+                    Some(_) => Ok(()),
                 }
             };
-            if let Some(reason) = manifest_mismatch {
-                drop(guard);
-                return Err(format!(
-                    "MCP server `{}` tool `{original}`: cached manifest is stale because {reason}; the manifest was refreshed, retry with the updated tool definitions",
-                    server.config.name
-                ));
+            match live_tool_check {
+                Ok(()) => {}
+                Err(LiveToolProblem::Stale(reason)) => {
+                    drop(guard);
+                    return Err(format!(
+                        "MCP server `{}` tool `{original}`: cached manifest is stale because {reason}; the manifest was refreshed, retry with the updated tool definitions",
+                        server.config.name
+                    ));
+                }
+                Err(LiveToolProblem::Disabled(message)) => {
+                    drop(guard);
+                    return Err(message);
+                }
             }
             break guard;
         };
@@ -1394,14 +1464,24 @@ async fn install_fresh_client(
     true
 }
 
+struct FinishedBackgroundConnect(Arc<AtomicUsize>);
+
+impl Drop for FinishedBackgroundConnect {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 async fn run_background_connect(
     sessions: Arc<RwLock<HashMap<SessionId, SessionEntry>>>,
     cache_path: Option<PathBuf>,
     limiter: Arc<Semaphore>,
     publish_lock: Arc<StdMutex<()>>,
+    finished: Arc<AtomicUsize>,
     session_id: SessionId,
     server: Arc<ServerEntry>,
 ) {
+    let _finished = FinishedBackgroundConnect(finished);
     let Ok(_permit) = limiter.acquire_owned().await else {
         return;
     };

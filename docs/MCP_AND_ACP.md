@@ -104,11 +104,15 @@ the daemon session registry (`crates/fcode-daemon/src/mcp_session.rs`):
 - Startup and manifest cache: enabled static `mcp.json` servers are registered
   immediately and connect concurrently in the background (bounded by a
   per-registry connection limit), so an offline or hanging optional server
-  never blocks session creation, ACP prompts, or daemon HTTP replies. Validated
-  tool manifests are cached in `mcp_manifest_cache.json` next to `mcp.json`
-  with the full JSON input schema, its SHA-256 digest, and a SHA-256
-  fingerprint of the server's connection settings; secret values (env,
-  headers, bearer tokens) are only hashed and never stored in plain text.
+  never blocks session creation or daemon HTTP replies. The first model step
+  of a session waits up to 5 seconds for pending background discovery so a
+  healthy uncached server can contribute its tools to the initial provider
+  request; a server still offline after that bound does not block later
+  steps. Validated tool manifests are cached in `mcp_manifest_cache.json` next
+  to `mcp.json` with the full JSON input schema, its SHA-256 digest, and a
+  SHA-256 fingerprint of the server's connection settings; secret values
+  (env, headers, bearer tokens) are only hashed and never stored in plain
+  text.
   Entries older than 30 days, future-dated entries, corrupt entries, schema
   digest mismatches, and fingerprint mismatches are ignored, and live
   discovery replaces the cached list. Toggles (`enabled`, `trusted`,
@@ -131,8 +135,11 @@ the daemon session registry (`crates/fcode-daemon/src/mcp_session.rs`):
   first tool invocation under a per-server gate with at most 3 attempts and
   short bounded backoff (100 ms, then 200 ms), reporting the underlying timeout
   or transport error when all attempts fail. If the refreshed manifest no
-  longer contains the tool or its input schema changed since the cached
-  descriptor, the call fails before dispatch with a clear refresh message.
+  longer contains the tool, its input schema changed since the cached
+  descriptor, the advertised alias now maps to a different original tool, or
+  the refreshed tool is disabled, the call fails before dispatch with a clear
+  refresh or disabled-tool message. Advertised aliases are validated against
+  the original tool name as well as the server and schema digest.
   A transport drop during a call is never replayed automatically; the stale
   connection is cleared and the next invocation reconnects lazily.
 - Toggles: `disabled_tools` accepts original or namespaced tool names. Disabled

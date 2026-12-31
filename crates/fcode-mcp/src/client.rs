@@ -474,6 +474,30 @@ struct SseTransport {
     task: tokio::task::JoinHandle<()>,
 }
 
+struct AbortTaskOnDrop {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AbortTaskOnDrop {
+    fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self { task: Some(task) }
+    }
+
+    fn disarm(mut self) -> tokio::task::JoinHandle<()> {
+        self.task
+            .take()
+            .expect("SSE reader task handle is present until disarmed")
+    }
+}
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 impl McpClient {
     /// Connect, initialize, and discover tools from one external server.
     ///
@@ -1272,38 +1296,38 @@ impl SseTransport {
             }
             let _ = message_tx.send(Err("SSE stream closed".to_string()));
         });
+        // Cancelling `McpClient::connect` drops this future without running
+        // cleanup in the task itself, so the guard aborts the reader on every
+        // early return and on cancellation until `SseTransport` owns it.
+        let task_guard = AbortTaskOnDrop::new(task);
         let endpoint = match tokio::time::timeout(timeout, endpoint_rx).await {
             Ok(Ok(Ok(endpoint))) => endpoint,
             Ok(Ok(Err(error))) => {
-                task.abort();
                 return Err(McpClientError::Transport(error));
             }
             Ok(Err(_)) => {
-                task.abort();
                 return Err(McpClientError::Transport(
                     "SSE stream closed before endpoint".to_string(),
                 ));
             }
             Err(_) => {
-                task.abort();
                 return Err(McpClientError::Timeout("SSE endpoint event".to_string()));
             }
         };
         let endpoint = match validate_mcp_url_syntax(endpoint.as_ref()) {
             Ok((endpoint, _)) => endpoint,
             Err(error) => {
-                task.abort();
                 return Err(error);
             }
         };
         if !same_origin(&url, &endpoint) {
-            task.abort();
             return Err(McpClientError::Url(
                 "SSE message endpoint must share the original server origin".to_string(),
             ));
         }
         // Drain control channel for the lifetime of the task without buffering.
         tokio::spawn(async move { while message_rx.recv().await.is_some() {} });
+        let task = task_guard.disarm();
         Ok(Self {
             client,
             post_url: endpoint,
@@ -1606,5 +1630,60 @@ mod tests {
         assert_eq!(output, "hi from mcp");
         client.close().await;
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn sse_reader_task_aborts_when_connect_future_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (headers_sent_tx, headers_sent_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .expect("write headers");
+            let _ = headers_sent_tx.send(());
+            let (mut reader, mut writer) = socket.into_split();
+            let frame = "data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n\n";
+            let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+            let closed = async {
+                let mut buffer = [0u8; 64];
+                loop {
+                    match reader.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return true,
+                        Ok(_) => {}
+                    }
+                }
+            };
+            let keep_streaming = async {
+                loop {
+                    if writer.write_all(chunk.as_bytes()).await.is_err() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                _ = closed => true,
+                _ = keep_streaming => true,
+                () = tokio::time::sleep(Duration::from_secs(3)) => false,
+            }
+        });
+        let connect = tokio::spawn(async move {
+            McpClient::connect(test_config("sse", format!("http://127.0.0.1:{port}/sse"))).await
+        });
+        headers_sent_rx.await.expect("SSE headers sent");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        connect.abort();
+        let _ = connect.await;
+        assert!(
+            server.await.expect("server task"),
+            "SSE reader task must be aborted when the connect future is dropped"
+        );
     }
 }

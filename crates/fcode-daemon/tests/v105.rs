@@ -650,6 +650,8 @@ enum MockCacheMode {
 struct MockCacheMcpState {
     mode: Mutex<MockCacheMode>,
     schema: Mutex<Value>,
+    tools: Mutex<Vec<String>>,
+    discover_delay_ms: AtomicUsize,
     requests: AtomicUsize,
     initialize_requests: AtomicUsize,
     calls: AtomicUsize,
@@ -675,6 +677,10 @@ async fn mock_cache_mcp_handler(
         }
         MockCacheMode::Online => {}
     }
+    let delay_ms = state.discover_delay_ms.load(Ordering::SeqCst);
+    if delay_ms > 0 && matches!(method, "initialize" | "tools/list") {
+        tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
+    }
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     match method {
         "initialize" => json_response(json!({
@@ -689,15 +695,29 @@ async fn mock_cache_mcp_handler(
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             let schema = state.schema.lock().expect("schema").clone();
+            let tools: Vec<Value> = state
+                .tools
+                .lock()
+                .expect("tools")
+                .iter()
+                .map(|name| {
+                    let description = if name == "echo" {
+                        "Echo from mock cache server".to_string()
+                    } else {
+                        format!("Mock tool {name}")
+                    };
+                    json!({
+                        "name": name,
+                        "description": description,
+                        "inputSchema": schema
+                    })
+                })
+                .collect();
             json_response(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "tools": [{
-                        "name": "echo",
-                        "description": "Echo from mock cache server",
-                        "inputSchema": schema
-                    }]
+                    "tools": tools
                 }
             }))
         }
@@ -730,6 +750,8 @@ async fn spawn_mock_cache_mcp() -> (String, Arc<MockCacheMcpState>) {
             "properties": {"text": {"type": "string"}},
             "required": ["text"]
         })),
+        tools: Mutex::new(vec!["echo".to_string()]),
+        discover_delay_ms: AtomicUsize::new(0),
         requests: AtomicUsize::new(0),
         initialize_requests: AtomicUsize::new(0),
         calls: AtomicUsize::new(0),
@@ -1180,6 +1202,7 @@ async fn hanging_static_server_does_not_block_startup_or_teardown() {
         "background connection must reach the hanging server before teardown"
     );
 
+    let finished_before = state.mcp.finished_background_connections();
     let end_started = Instant::now();
     let (status, outcome) = request_json(
         &app,
@@ -1196,9 +1219,19 @@ async fn hanging_static_server_does_not_block_startup_or_teardown() {
     );
     assert!(state.mcp.session_view(session).is_none());
     let requests_after_end = mock.requests.load(Ordering::SeqCst);
-    // Wait longer than one request timeout (500 ms) plus the first retry
-    // backoff (100 ms) so a missing cancellation token would trigger a retry.
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    // Synchronize with actual worker completion instead of sleeping: if
+    // cancellation regressed, the worker would finish only after its timeout
+    // and retry attempts, which the request counter assertion then catches.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.mcp.finished_background_connections() <= finished_before
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        state.mcp.finished_background_connections() > finished_before,
+        "cancelled background connection worker must finish"
+    );
     assert_eq!(
         mock.requests.load(Ordering::SeqCst),
         requests_after_end,
@@ -1208,6 +1241,203 @@ async fn hanging_static_server_does_not_block_startup_or_teardown() {
         state.mcp.session_view(session).is_none(),
         "a cancelled background connection must not resurrect the session"
     );
+}
+
+#[tokio::test]
+async fn first_model_request_waits_for_bounded_cold_cache_discovery() {
+    let (app, state, llm_requests, _mcp_calls, _mcp_url, mcp) = harness_with_urls().await;
+    let (url, mock) = spawn_mock_cache_mcp().await;
+    mock.discover_delay_ms.store(200, Ordering::SeqCst);
+    let mut server = static_http_server(&url, false);
+    server["name"] = json!("fake");
+    server["timeout_ms"] = json!(2000);
+    write_static_mcp_server(&state, server);
+
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    assert_eq!(
+        created["mcp"]["tool_count"],
+        json!(0),
+        "cold-cache session creation must not wait for discovery"
+    );
+    let session_id = created["session"]["id"].as_str().expect("id").to_string();
+    let (status, outcome) = request_json(
+        &app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/prompt"),
+        Some(json!({
+            "text": "use the MCP tool discovered from a cold cache",
+            "max_steps": 4
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prompt failed: {outcome}");
+    assert_eq!(outcome["stop"], json!("completed"));
+    assert_eq!(outcome["assistantText"], json!("final answer after mcp"));
+    let all_requests = llm_requests.lock().expect("llm requests").clone();
+    let first_tools = all_requests
+        .iter()
+        .find_map(|request| {
+            request["tools"]
+                .as_array()
+                .filter(|tools| !tools.is_empty())
+        })
+        .expect("provider request with tools");
+    assert!(
+        first_tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "mcp__fake__echo"),
+        "first provider request must include the discovered MCP tool: {first_tools:?}"
+    );
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    mcp.disconnect_session(fcode_protocol::SessionId::from_str(&session_id).expect("uuid"))
+        .await;
+}
+
+#[tokio::test]
+async fn model_call_rejects_alias_that_now_maps_to_a_different_tool() {
+    let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
+    let (url, mock) = spawn_mock_cache_mcp().await;
+    *mock.tools.lock().expect("tools") = vec!["read/file".to_string(), "read_file".to_string()];
+    write_static_mcp_server(&state, static_http_server(&url, false));
+
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    let session_one =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(
+        &state.mcp,
+        session_one,
+        "connected",
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(
+        state
+            .mcp
+            .session_view(session_one)
+            .expect("view")
+            .tool_count
+            == 2
+    );
+    state.mcp.disconnect_session(session_one).await;
+
+    *mock.tools.lock().expect("tools") = vec!["read_file".to_string(), "read/file".to_string()];
+    *mock.mode.lock().expect("mode") = MockCacheMode::Offline;
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "offline create failed: {created}");
+    let session_two =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(30)).await;
+    let advertised = state.mcp.tool_definitions(session_two);
+    assert!(
+        advertised
+            .iter()
+            .any(|tool| tool.name == "mcp__cachefake__read_file"),
+        "cached alias should exist before refresh: {advertised:?}"
+    );
+    let suffixed_alias = advertised
+        .iter()
+        .map(|tool| tool.name.clone())
+        .find(|name| name.starts_with("mcp__cachefake__read_file_"))
+        .expect("second colliding tool alias");
+
+    *mock.mode.lock().expect("mode") = MockCacheMode::Online;
+    state
+        .mcp
+        .call_tool_direct(session_two, &suffixed_alias, json!({"text": "refresh"}))
+        .await
+        .expect("direct call should reconnect and refresh the manifest");
+    let refreshed = state.mcp.session_view(session_two).expect("view");
+    assert_eq!(refreshed.tool_count, 2);
+    let calls_before = mock.calls.load(Ordering::SeqCst);
+    let error = state
+        .mcp
+        .call_tool(
+            session_two,
+            "mcp__cachefake__read_file",
+            json!({"text": "stale alias"}),
+        )
+        .await
+        .expect_err("alias that now maps to another original tool must be rejected");
+    assert!(
+        error.contains("advertised alias") && error.contains("no longer maps"),
+        "unexpected stale alias error: {error}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        calls_before,
+        "stale alias must not dispatch a different tool"
+    );
+    state.mcp.disconnect_session(session_two).await;
+}
+
+#[tokio::test]
+async fn lazy_reconnect_rechecks_disabled_tool_after_manifest_refresh() {
+    let (app, state, _llm_requests, _mcp_calls, _mcp_url, _mcp) = harness_with_urls().await;
+    let (url, mock) = spawn_mock_cache_mcp().await;
+    *mock.tools.lock().expect("tools") = vec!["read/file".to_string(), "read_file".to_string()];
+    let mut server = static_http_server(&url, false);
+    server["disabled_tools"] = json!(["mcp__cachefake__read_file"]);
+    write_static_mcp_server(&state, server);
+
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    let session_one =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(
+        &state.mcp,
+        session_one,
+        "connected",
+        Duration::from_secs(30),
+    )
+    .await;
+    state.mcp.disconnect_session(session_one).await;
+
+    *mock.tools.lock().expect("tools") = vec!["read_file".to_string()];
+    *mock.mode.lock().expect("mode") = MockCacheMode::Offline;
+    let (status, created) = create_static_session(&app).await;
+    assert_eq!(status, StatusCode::OK, "offline create failed: {created}");
+    let session_two =
+        fcode_protocol::SessionId::from_str(created["session"]["id"].as_str().expect("id"))
+            .expect("uuid");
+    wait_for_server_status(&state.mcp, session_two, "error", Duration::from_secs(30)).await;
+    let advertised = state.mcp.tool_definitions(session_two);
+    assert_eq!(
+        advertised.len(),
+        1,
+        "unexpected definitions: {advertised:?}"
+    );
+    let suffixed_alias = advertised[0].name.clone();
+    assert!(
+        suffixed_alias.starts_with("mcp__cachefake__read_file_"),
+        "second colliding tool should use its suffixed alias: {suffixed_alias}"
+    );
+
+    *mock.mode.lock().expect("mode") = MockCacheMode::Online;
+    let calls_before = mock.calls.load(Ordering::SeqCst);
+    let error = state
+        .mcp
+        .call_tool(
+            session_two,
+            &suffixed_alias,
+            json!({"text": "disabled after refresh"}),
+        )
+        .await
+        .expect_err("refreshed tool that becomes disabled must be rejected");
+    assert!(
+        error.contains("is disabled for server"),
+        "unexpected disabled-after-refresh error: {error}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        calls_before,
+        "disabled refreshed tool must not be dispatched"
+    );
+    state.mcp.disconnect_session(session_two).await;
 }
 
 #[cfg(unix)]
