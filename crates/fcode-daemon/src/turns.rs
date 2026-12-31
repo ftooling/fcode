@@ -564,6 +564,9 @@ impl TurnRuntime {
             .engine
             .begin_prompt_with_images(session_id, turn_id, &text, &images)?;
         apply_prompt_options(&mut ticket, &options)?;
+        if let Some(working_dir) = state.session_instruction_working_dir(session_id) {
+            ticket.set_instruction_working_dir(working_dir);
+        }
         let generation = self.begin_turn_generation(session_id);
 
         let (tx, rx) = watch::channel(None);

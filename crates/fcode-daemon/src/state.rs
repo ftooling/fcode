@@ -18,6 +18,7 @@ use fcode_swarm::SwarmHub;
 use crate::active_repo::ActiveRepoRegistry;
 use crate::approval::ApprovalBroker;
 use crate::checkpoints::CheckpointStore;
+use crate::config_raw::ConfigRoots;
 use crate::dispatcher::ReadFileHashes;
 use crate::environments::EnvironmentRegistry;
 use crate::mcp_session::McpSessionRegistry;
@@ -74,6 +75,8 @@ pub struct DaemonState {
     pub mcp: Arc<McpSessionRegistry>,
     /// Static `mcp.json` file loaded for new sessions.
     pub mcp_config_file: std::path::PathBuf,
+    /// Resolved config roots shared by raw config, plugins, and session defaults.
+    config_roots: ConfigRoots,
     /// Per-session runtime mode, telemetry surface, and MCP trust policy.
     pub policies: Arc<SessionPolicyRegistry>,
     /// Explicitly authorized `(environment_id, workspace_scope)` pairs for
@@ -177,6 +180,7 @@ impl DaemonState {
             active_repos: Arc::new(ActiveRepoRegistry::new()),
             mcp: McpSessionRegistry::new(),
             mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
+            config_roots: ConfigRoots::production(),
             policies: Arc::new(SessionPolicyRegistry::new()),
             authorized_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             shutdown: tokio_util::sync::CancellationToken::new(),
@@ -410,6 +414,60 @@ impl DaemonState {
     pub fn with_mcp_config_file(mut self, path: std::path::PathBuf) -> Self {
         self.mcp_config_file = path;
         self
+    }
+
+    /// Override the resolved configuration roots used by non-HTTP session
+    /// creators (IPC, scheduler, swarm, automation planner, ACP).
+    #[must_use]
+    pub fn with_config_roots(mut self, roots: ConfigRoots) -> Self {
+        self.config_roots = roots;
+        self
+    }
+
+    /// Resolved configuration roots for this daemon state.
+    #[must_use]
+    pub fn config_roots(&self) -> &ConfigRoots {
+        &self.config_roots
+    }
+
+    /// Default `workspace_instructions` session option from the resolved
+    /// `plugins.json`: `Some(false)` when globally disabled, otherwise `None`.
+    #[must_use]
+    pub fn default_workspace_instructions(&self) -> Option<bool> {
+        crate::extensions::default_workspace_instructions(&self.config_roots.plugins_file)
+    }
+
+    /// Whether turn discovery treats the session workspace as remote.
+    ///
+    /// Uses the engine's persisted remote-workspace marker so status endpoints
+    /// match what the next turn actually sends. Switching the active default
+    /// environment must not retroactively hide daemon-host instructions from an
+    /// unbound local session whose turns still discover them.
+    #[must_use]
+    pub fn session_uses_remote_workspace(&self, session_id: fcode_protocol::SessionId) -> bool {
+        self.engine.session_is_remote(session_id)
+    }
+
+    /// Effective local sub-repository selected for repository instruction
+    /// discovery, or `None` when the session is remote or the selection points
+    /// at the workspace root itself.
+    ///
+    /// Multi-repo sessions keep the parent workspace as `summary.cwd` while
+    /// `/api/v1/sessions/{id}/cwd` stores the active child repository in
+    /// [`Self::active_repos`]. Repository instructions must be discovered from
+    /// the parent workspace root down to that selected child so both status
+    /// payloads and turns agree.
+    #[must_use]
+    pub fn session_instruction_working_dir(
+        &self,
+        session_id: fcode_protocol::SessionId,
+    ) -> Option<String> {
+        if self.session_uses_remote_workspace(session_id) {
+            return None;
+        }
+        let selected = self.active_repos.get(session_id)?;
+        let workspace_cwd = self.engine.snapshot(session_id).ok()?.summary.cwd;
+        (selected != workspace_cwd).then_some(selected)
     }
 
     /// Attach the shared session policy registry.
