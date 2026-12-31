@@ -801,6 +801,10 @@ fn help_reply(topic: Option<&str>) -> HelpReply {
 /// The unknown-command error, shared by the dispatch fallback and
 /// `fcode help <unknown topic>`; the caller prefixes it with `fcode: `.
 fn unknown_command_error(name: &str) -> String {
+    if name == "extensions" {
+        return "unknown command `extensions`; use `fcode plugins ...` instead (run `fcode plugins --help`)"
+            .to_string();
+    }
     match closest_command(name) {
         Some(suggestion) => {
             format!("unknown command `{name}`; did you mean `{suggestion}`? try --help")
@@ -1831,6 +1835,21 @@ mod tests {
                 assert_eq!(error, "unknown command `zzz-nothing`; try --help")
             }
             other => panic!("fcode help zzz-nothing must be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extensions_command_error_points_at_plugins() {
+        assert_eq!(
+            unknown_command_error("extensions"),
+            "unknown command `extensions`; use `fcode plugins ...` instead (run `fcode plugins --help`)"
+        );
+        match help_reply(Some("extensions")) {
+            HelpReply::Unknown(error) => assert!(
+                error.contains("fcode plugins"),
+                "fcode help extensions must point at plugins: {error}"
+            ),
+            other => panic!("fcode help extensions must be rejected, got {other:?}"),
         }
     }
 

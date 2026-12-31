@@ -78,7 +78,46 @@ pub(super) fn cmd_skills(mut args: Vec<String>) -> Result<(), String> {
 /// Render the `fcode plugins list` output for one discovery run: every valid
 /// plugin, every broken manifest, the reason a workspace plugin cannot run,
 /// and, when a user plugin is installed but off, the command that starts it.
+#[cfg(test)]
 fn plugin_list_lines(discovery: &extensions::PluginDiscovery) -> Vec<String> {
+    plugin_list_lines_with_pending(discovery, &BTreeMap::new())
+}
+
+/// Capture the file-derived enabled state of user plugins before the running
+/// daemon's state replaces it, so a pending restart can be reported.
+fn configured_user_plugin_state(discovery: &extensions::PluginDiscovery) -> BTreeMap<String, bool> {
+    discovery
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.scope == "user")
+        .map(|plugin| (plugin.manifest.name.clone(), plugin.enabled))
+        .collect()
+}
+
+/// Names of user plugins whose shared enabled-state file differs from the
+/// live daemon state, mapped to the configured state waiting for a restart.
+fn pending_plugin_changes(
+    discovery: &extensions::PluginDiscovery,
+    configured: &BTreeMap<String, bool>,
+) -> BTreeMap<String, bool> {
+    discovery
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.scope == "user")
+        .filter_map(|plugin| {
+            let configured_enabled = configured.get(&plugin.manifest.name)?;
+            (*configured_enabled != plugin.enabled)
+                .then(|| (plugin.manifest.name.clone(), *configured_enabled))
+        })
+        .collect()
+}
+
+/// Render the text list with pending-restart annotations on user plugins whose
+/// configured state differs from the running daemon.
+fn plugin_list_lines_with_pending(
+    discovery: &extensions::PluginDiscovery,
+    pending: &BTreeMap<String, bool>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     if discovery.plugins.is_empty() && discovery.broken.is_empty() {
         lines.push("no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml".to_string());
@@ -92,6 +131,12 @@ fn plugin_list_lines(discovery: &extensions::PluginDiscovery) -> Vec<String> {
             plugin.manifest.version,
             plugin.manifest.description
         );
+        if let Some(configured_enabled) = pending.get(&plugin.manifest.name) {
+            line.push_str(&format!(
+                "  · pending restart (configured {})",
+                if *configured_enabled { "on" } else { "off" }
+            ));
+        }
         if let Some(reason) = &plugin.reason {
             line.push_str("  · ");
             line.push_str(reason);
@@ -112,7 +157,47 @@ fn plugin_list_lines(discovery: &extensions::PluginDiscovery) -> Vec<String> {
                 .to_string(),
         );
     }
+    if !pending.is_empty() {
+        lines.push(
+            "pending  the enabled-state file differs from the running daemon; restart the daemon to apply"
+                .to_string(),
+        );
+    }
     lines
+}
+
+/// Build the `fcode plugins list --json` payload. `enabled` keeps reflecting
+/// the live daemon state, while user plugins also report `configured_enabled`
+/// and `pending_restart` so scripts can see a toggle waiting for a restart.
+fn plugin_list_json(
+    discovery: &extensions::PluginDiscovery,
+    configured: &BTreeMap<String, bool>,
+) -> Result<Value, String> {
+    let plugins = discovery
+        .plugins
+        .iter()
+        .map(|plugin| {
+            let mut value = serde_json::to_value(plugin).map_err(|error| error.to_string())?;
+            if plugin.scope == "user"
+                && let Some(object) = value.as_object_mut()
+            {
+                let configured_enabled = configured
+                    .get(&plugin.manifest.name)
+                    .copied()
+                    .unwrap_or(plugin.enabled);
+                object.insert("configured_enabled".to_string(), json!(configured_enabled));
+                object.insert(
+                    "pending_restart".to_string(),
+                    json!(configured_enabled != plugin.enabled),
+                );
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(json!({
+        "plugins": plugins,
+        "broken_plugins": discovery.broken,
+    }))
 }
 
 /// Fetch the running daemon's plugin overview, using the same `Api::new()` URL
@@ -263,21 +348,20 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
             let json = args.iter().any(|arg| arg == "--json");
             run_async(async move {
                 let mut discovery = extensions::discover_plugins_detailed(&cwd);
+                let configured = configured_user_plugin_state(&discovery);
                 let api = Api::new()?;
                 if let Some(warning) = refresh_daemon_plugin_state(&api, &mut discovery).await {
                     eprintln!("{warning}");
                 }
                 if json {
+                    let payload = plugin_list_json(&discovery, &configured)?;
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "plugins": discovery.plugins,
-                            "broken_plugins": discovery.broken,
-                        }))
-                        .map_err(|error| error.to_string())?
+                        serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())?
                     );
                 } else {
-                    for line in plugin_list_lines(&discovery) {
+                    let pending = pending_plugin_changes(&discovery, &configured);
+                    for line in plugin_list_lines_with_pending(&discovery, &pending) {
                         println!("{line}");
                     }
                 }
@@ -1067,6 +1151,95 @@ mod tests {
         );
         let user = plugin_install_message(Path::new("/plugins/demo"), false);
         assert_eq!(user, "installed plugin at /plugins/demo");
+    }
+
+    #[test]
+    fn list_shows_pending_restart_when_configured_state_differs_from_daemon() {
+        let mut discovery = extensions::PluginDiscovery {
+            plugins: vec![listed("quiet", false), listed("loud", true)],
+            broken: Vec::new(),
+        };
+        let configured = configured_user_plugin_state(&discovery);
+        let overview = json!({
+            "snapshot": { "plugins": [
+                { "name": "quiet", "scope": "user", "enabled": true },
+                { "name": "loud", "scope": "user", "enabled": false }
+            ] }
+        });
+        apply_daemon_plugin_state(&mut discovery, &overview);
+        let pending = pending_plugin_changes(&discovery, &configured);
+        assert_eq!(pending.get("quiet"), Some(&false));
+        assert_eq!(pending.get("loud"), Some(&true));
+
+        let lines = plugin_list_lines_with_pending(&discovery, &pending);
+        let quiet = lines
+            .iter()
+            .find(|line| line.starts_with("quiet"))
+            .expect("quiet line");
+        assert!(
+            quiet.contains("on")
+                && quiet.contains("pending restart")
+                && quiet.contains("configured off"),
+            "quiet must show live daemon state and pending configured off: {quiet}"
+        );
+        let loud = lines
+            .iter()
+            .find(|line| line.starts_with("loud"))
+            .expect("loud line");
+        assert!(
+            loud.contains("off")
+                && loud.contains("pending restart")
+                && loud.contains("configured on"),
+            "loud must show live daemon state and pending configured on: {loud}"
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.starts_with("pending  ")),
+            "the summary must tell the user to restart the daemon: {lines:?}"
+        );
+
+        let payload = plugin_list_json(&discovery, &configured).expect("json");
+        let plugins = payload["plugins"].as_array().expect("plugins array");
+        let quiet_json = plugins
+            .iter()
+            .find(|plugin| plugin["manifest"]["name"] == "quiet")
+            .expect("quiet json");
+        assert_eq!(quiet_json["enabled"], json!(true));
+        assert_eq!(quiet_json["configured_enabled"], json!(false));
+        assert_eq!(quiet_json["pending_restart"], json!(true));
+        let loud_json = plugins
+            .iter()
+            .find(|plugin| plugin["manifest"]["name"] == "loud")
+            .expect("loud json");
+        assert_eq!(loud_json["enabled"], json!(false));
+        assert_eq!(loud_json["configured_enabled"], json!(true));
+        assert_eq!(loud_json["pending_restart"], json!(true));
+    }
+
+    #[test]
+    fn list_reports_no_pending_restart_when_file_and_daemon_agree() {
+        let mut discovery = extensions::PluginDiscovery {
+            plugins: vec![listed("quiet", true)],
+            broken: Vec::new(),
+        };
+        let configured = configured_user_plugin_state(&discovery);
+        let overview = json!({
+            "snapshot": { "plugins": [
+                { "name": "quiet", "scope": "user", "enabled": true }
+            ] }
+        });
+        apply_daemon_plugin_state(&mut discovery, &overview);
+        let pending = pending_plugin_changes(&discovery, &configured);
+        assert!(pending.is_empty(), "{pending:?}");
+        let lines = plugin_list_lines_with_pending(&discovery, &pending);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].contains("pending"), "{lines:?}");
+        let payload = plugin_list_json(&discovery, &configured).expect("json");
+        let quiet_json = &payload["plugins"][0];
+        assert_eq!(quiet_json["enabled"], json!(true));
+        assert_eq!(quiet_json["configured_enabled"], json!(true));
+        assert_eq!(quiet_json["pending_restart"], json!(false));
     }
 
     #[tokio::test]
