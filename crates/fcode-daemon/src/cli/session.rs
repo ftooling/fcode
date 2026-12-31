@@ -707,18 +707,33 @@ fn print_swarm_event(event: &Value) {
     }
 }
 
-pub(super) async fn cmd_sessions(_args: Vec<String>) -> Result<(), String> {
-    let api = ensure_daemon().await?;
-    let sessions = api.get("/api/v1/sessions").await?;
+/// Render the `fcode sessions` list for one daemon response. An empty plain
+/// text list says `no sessions` instead of printing nothing; `--json` keeps
+/// its existing output untouched.
+fn session_list_lines(sessions: &Value, json: bool) -> Vec<String> {
+    let mut lines = Vec::new();
     for session in sessions["sessions"].as_array().into_iter().flatten() {
-        println!(
+        let id = session["id"].as_str().unwrap_or("");
+        lines.push(format!(
             "{}  {:<10} {}  {}",
-            &session["id"].as_str().unwrap_or("")
-                [..8.min(session["id"].as_str().unwrap_or("").len())],
+            &id[..8.min(id.len())],
             session["status"].as_str().unwrap_or(""),
             session["model"].as_str().unwrap_or(""),
             session["title"].as_str().unwrap_or("")
-        );
+        ));
+    }
+    if lines.is_empty() && !json {
+        lines.push("no sessions".to_string());
+    }
+    lines
+}
+
+pub(super) async fn cmd_sessions(args: Vec<String>) -> Result<(), String> {
+    let json = args.iter().any(|arg| arg == "--json");
+    let api = ensure_daemon().await?;
+    let sessions = api.get("/api/v1/sessions").await?;
+    for line in session_list_lines(&sessions, json) {
+        println!("{line}");
     }
     Ok(())
 }
@@ -872,6 +887,31 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_list_prints_no_sessions_when_empty_in_plain_text() {
+        let empty = json!({ "sessions": [] });
+        assert_eq!(session_list_lines(&empty, false), vec!["no sessions"]);
+        assert!(
+            session_list_lines(&empty, true).is_empty(),
+            "--json output must stay untouched"
+        );
+    }
+
+    #[test]
+    fn sessions_list_renders_rows_when_sessions_exist() {
+        let sessions = json!({
+            "sessions": [{
+                "id": "1234567890abcdef",
+                "status": "active",
+                "model": "openai/gpt-5",
+                "title": "Fix the bug"
+            }]
+        });
+        let lines = session_list_lines(&sessions, false);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], "12345678  active     openai/gpt-5  Fix the bug");
+    }
 
     #[test]
     fn parse_run_accepts_stream_json_and_max_steps() {
