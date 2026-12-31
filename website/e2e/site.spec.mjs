@@ -759,6 +759,89 @@ test("search opens from docs, returns results, and navigates to mcp and benchmar
   await expectNoOverflow(page, "benchmarks desktop");
 });
 
+test("provider catalog searches, filters, paginates, and copies commands in EN and TR", async ({ page }) => {
+  const tracker = trackPage(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(`${BASE}providers`, { waitUntil: "networkidle" });
+  const catalog = page.locator(".provider-catalog");
+  await expect(catalog).toBeVisible();
+  await expect(catalog).toHaveAttribute("data-locale", "en");
+  const cards = catalog.locator(".pc-card");
+  const summary = catalog.locator(".pc-summary");
+  const search = catalog.locator('input[type="search"]');
+
+  await expect(cards).toHaveCount(24);
+  await expect(summary).toHaveText("Showing 24 of 330 providers · 2596 models");
+  await expect(search).toHaveAttribute("aria-label", "Search providers and models");
+  await expect(catalog.locator('[data-tier-filter]')).toHaveCount(5);
+  await expect(catalog.locator("[data-capability]")).toHaveCount(4);
+
+  await search.fill("google-vertex-anthropic");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "google-vertex-anthropic");
+  await expect(summary).toHaveText("Showing 1 of 1 providers · 12 models");
+  await expect(cards.first().locator(".pc-reason")).toContainText("Vertex Anthropic rawPredict");
+
+  await search.fill("qwen2.5-coder:7b");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toHaveAttribute("data-provider", "ollama");
+  await expect(cards.first()).toContainText("zero key");
+
+  await catalog.locator('[data-copy-provider="ollama"]').click();
+  await expect(catalog.locator('[data-copy-provider="ollama"]')).toHaveText("Copied");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    "fcode providers connect ollama",
+  );
+
+  await search.fill("OPENAI_API_KEY");
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first().locator(".pc-model")).toHaveCount(4);
+  await cards.first().locator(".pc-more").click();
+  await expect(cards.first().locator(".pc-model")).toHaveCount(12);
+  await expect(cards.first().locator(".pc-more")).toHaveAttribute("aria-expanded", "true");
+
+  await catalog.locator(".pc-clear").click();
+  await expect(cards).toHaveCount(24);
+  await catalog.locator('[data-tier-filter="popular"]').click();
+  await expect(cards).toHaveCount(14);
+  await catalog.locator('[data-capability="supported"]').click();
+  await expect(cards).toHaveCount(12);
+  await catalog.locator('[data-tier-filter="all"]').click();
+  await catalog.locator('[data-capability="supported"]').click();
+  await catalog.locator('[data-capability="local"]').click();
+  await expect(cards).toHaveCount(5);
+  await catalog.locator(".pc-clear").click();
+
+  await catalog.locator(".pc-load").first().click();
+  await expect(cards).toHaveCount(48);
+  await catalog.locator(".pc-load-all").click();
+  await expect(cards).toHaveCount(330);
+  await search.fill("google-vertex-anthropic");
+  await expect(cards).toHaveCount(1);
+  await expect(summary).toHaveText("Showing 1 of 1 providers · 12 models");
+
+  await page.setViewportSize({ width: 375, height: 844 });
+  await page.goto(`${BASE}providers`, { waitUntil: "networkidle" });
+  await expectNoOverflow(page, "providers EN mobile");
+  await page.goto(`${BASE}tr/providers`, { waitUntil: "networkidle" });
+  await expectNoOverflow(page, "providers TR mobile");
+  const trCatalog = page.locator(".provider-catalog");
+  await expect(trCatalog).toHaveAttribute("data-locale", "tr");
+  await expect(trCatalog.locator(".pc-summary")).toHaveText(
+    "24 / 330 sağlayıcı gösteriliyor · 2596 model",
+  );
+  const trSearch = trCatalog.locator('input[type="search"]');
+  await expect(trSearch).toHaveAttribute("aria-label", "Sağlayıcı ve model ara");
+  await trSearch.fill("qwen2.5-coder:7b");
+  await expect(trCatalog.locator(".pc-card")).toHaveCount(1);
+  await expect(trCatalog.locator(".pc-card").first()).toContainText("anahtarsız");
+  await expect(trCatalog.locator(".pc-card").first().locator(".pc-copy")).toHaveText("Komutu kopyala");
+
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
 test("theme toggle, code copy, nav/sidebar navigation, and mobile menus work", async ({ page }) => {
   const tracker = trackPage(page);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
