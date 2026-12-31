@@ -290,6 +290,16 @@ export interface SessionSpendView {
   estimated_cost_usd: number;
 }
 
+export interface WorkspaceBaselineView {
+  git: boolean;
+  branch?: string;
+  head?: string;
+  head_ref?: string;
+  dirty_files: string[];
+  dirty_paths_truncated?: boolean;
+  dirty_state_known?: boolean;
+}
+
 export interface UiState {
   cwd: string;
   branch: string;
@@ -300,6 +310,8 @@ export interface UiState {
   locale: Locale;
   session: string | null;
   sessionSummary: Json | null;
+  /** Workspace baseline captured once at the session's first local turn. */
+  workspaceBaseline: WorkspaceBaselineView | null;
   /** Cumulative journal-reconstructed spend of the active session, when known. */
   sessionSpend: SessionSpendView | null;
   sessionStatus: string;

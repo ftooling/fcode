@@ -2305,3 +2305,376 @@ async fn http_session_stream_normalizes_a_cursor_beyond_the_tail() {
         "live deltas must keep streaming for a normalized cursor: {text}"
     );
 }
+
+#[tokio::test]
+async fn bind_environment_endpoint_rejects_unknown_session_without_mutating_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state.clone());
+
+    let missing_id = "00000000-0000-0000-0000-000000000000";
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{missing_id}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("bind");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let payload = body_json(response).await;
+    assert_eq!(payload["code"], "not_found");
+    assert_eq!(
+        state
+            .environments
+            .for_session(missing_id.parse().expect("id")),
+        "local"
+    );
+}
+
+#[tokio::test]
+async fn bind_environment_endpoint_syncs_remote_workspace_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state.clone());
+
+    let create = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "cwd": dir.path(),
+                        "model": "mock-provider/mock-model-fast",
+                        "title": "local"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create");
+    let created = body_json(create).await;
+    let id = created["session"]["id"].as_str().expect("session id");
+    let session_id: fcode_protocol::SessionId = id.parse().expect("session id parse");
+
+    // Force remote marker (simulates a prior remote bind) then rebind to local.
+    state
+        .engine
+        .set_remote_workspace(session_id, true)
+        .expect("set remote");
+    assert!(state.engine.session_is_remote(session_id));
+
+    let rebound = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rebind");
+    assert_eq!(rebound.status(), StatusCode::OK);
+    let rebound_json = body_json(rebound).await;
+    assert_eq!(rebound_json["environment_id"], "local");
+    assert_eq!(rebound_json["remote_workspace"], false);
+    assert!(!state.engine.session_is_remote(session_id));
+
+    // Flipping back to remote via engine then local again keeps preflight local.
+    state
+        .engine
+        .set_remote_workspace(session_id, true)
+        .expect("set remote again");
+    let rebound_local = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{id}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rebind local");
+    assert_eq!(rebound_local.status(), StatusCode::OK);
+    assert!(!state.engine.session_is_remote(session_id));
+}
+
+#[tokio::test]
+async fn branch_and_handoff_from_remote_session_preserve_remote_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(DaemonState::new(engine(dir.path())));
+    let app = http::router(state.clone());
+
+    let started = state
+        .engine
+        .start_session_remote(fcode_core::StartSessionRequest {
+            cwd: "/nonexistent/remote/workspace".to_string(),
+            model: "mock-provider/mock-model-fast".to_string(),
+            title: Some("remote parent".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("remote start");
+    let parent_id = started.summary.id.to_string();
+    state
+        .environments
+        .bind_session(started.summary.id, "ssh:remote-test");
+
+    let branched = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent_id}/branch"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "remote branch" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("branch");
+    assert_eq!(branched.status(), StatusCode::OK);
+    let branched_json = body_json(branched).await;
+    let branch_id: fcode_protocol::SessionId = branched_json["session"]["id"]
+        .as_str()
+        .expect("branch id")
+        .parse()
+        .expect("parse branch id");
+    assert!(state.engine.session_is_remote(branch_id));
+    assert_eq!(state.environments.for_session(branch_id), "ssh:remote-test");
+
+    let handoff = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent_id}/handoff"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "remote handoff" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("handoff");
+    assert_eq!(handoff.status(), StatusCode::OK);
+    let handoff_json = body_json(handoff).await;
+    let child_id: fcode_protocol::SessionId = handoff_json["session"]["id"]
+        .as_str()
+        .expect("handoff id")
+        .parse()
+        .expect("parse handoff id");
+    assert!(state.engine.session_is_remote(child_id));
+    assert_eq!(handoff_json["remote_workspace"], true);
+    assert_eq!(state.environments.for_session(child_id), "ssh:remote-test");
+
+    // Turns on both children skip local workspace preflight.
+    state
+        .engine
+        .submit_prompt(branch_id, "branch prompt".to_string())
+        .await
+        .expect("branch turn");
+    state
+        .engine
+        .submit_prompt(child_id, "handoff prompt".to_string())
+        .await
+        .expect("handoff turn");
+    assert_eq!(state.engine.session_baseline(branch_id), None);
+    assert_eq!(state.engine.session_baseline(child_id), None);
+
+    // Remote marker survives restart/reopen.
+    let db = dir.path().join("daemon.sqlite3");
+    drop(app);
+    drop(state);
+    let reopened = SessionEngine::open(&db, Arc::new(TestBackend)).expect("reopen");
+    assert!(reopened.session_is_remote(branch_id));
+    assert!(reopened.session_is_remote(child_id));
+}
+
+#[tokio::test]
+async fn branch_and_handoff_reject_remote_marker_without_binding_after_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("daemon.sqlite3");
+    let engine = SessionEngine::open(&db, Arc::new(TestBackend)).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let parent = state
+        .engine
+        .start_session_remote(fcode_core::StartSessionRequest {
+            cwd: "/srv/remote/repo".to_string(),
+            model: "mock-provider/mock-model-fast".to_string(),
+            title: Some("remote parent".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("start remote parent")
+        .summary
+        .id;
+
+    // Simulate restart: persisted remote marker remains, but no explicit in-memory binding.
+    state.environments.unbind_session(parent);
+    assert!(state.engine.session_is_remote(parent));
+    assert_eq!(state.environments.explicit_for_session(parent), None);
+
+    let app = http::router(Arc::clone(&state));
+
+    let branched = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/branch"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "child" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("branch");
+    assert_eq!(branched.status(), StatusCode::CONFLICT);
+    let branched_json = body_json(branched).await;
+    assert_eq!(branched_json["code"], "environment_rebind_required");
+    assert!(
+        state
+            .engine
+            .list_sessions(20)
+            .expect("list")
+            .iter()
+            .all(|s| s.id == parent)
+    );
+
+    let handoff = app
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/handoff"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "handoff" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("handoff");
+    assert_eq!(handoff.status(), StatusCode::CONFLICT);
+    let handoff_json = body_json(handoff).await;
+    assert_eq!(handoff_json["code"], "environment_rebind_required");
+    assert!(
+        state
+            .engine
+            .list_sessions(20)
+            .expect("list")
+            .iter()
+            .all(|s| s.id == parent)
+    );
+}
+
+#[tokio::test]
+async fn restarted_remote_session_without_binding_rejects_prompt_branch_handoff_until_rebound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let db = dir.path().join("daemon.sqlite3");
+    let engine = SessionEngine::open(&db, Arc::new(TestBackend)).expect("engine");
+    let state = Arc::new(DaemonState::new(engine));
+    let app = http::router(Arc::clone(&state));
+
+    let parent = state
+        .engine
+        .start_session(fcode_core::StartSessionRequest {
+            cwd: workspace.display().to_string(),
+            model: "mock-provider/mock-model-fast".to_string(),
+            title: Some("remote parent".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions::default(),
+        })
+        .await
+        .expect("start session")
+        .summary
+        .id;
+
+    // Simulate a restored remote session that lost its explicit environment binding.
+    // Mark remote in the engine and bind/unbind to leave no explicit binding.
+    state
+        .engine
+        .set_remote_workspace(parent, true)
+        .expect("mark remote");
+    state.environments.bind_session(parent, "ssh:B");
+    state.environments.unbind_session(parent);
+    state.environments.set_active("ssh:B");
+    assert!(state.engine.session_is_remote(parent));
+    assert_eq!(state.environments.explicit_for_session(parent), None);
+
+    let prompt = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "text": "hello" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt");
+    assert_eq!(prompt.status(), StatusCode::CONFLICT);
+    let prompt_json = body_json(prompt).await;
+    assert_eq!(prompt_json["code"], "environment_rebind_required");
+    assert_eq!(
+        prompt_json["details"]["session_id"].as_str(),
+        Some(parent.to_string().as_str())
+    );
+
+    let branched = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/branch"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "child" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("branch");
+    assert_eq!(branched.status(), StatusCode::CONFLICT);
+    let branched_json = body_json(branched).await;
+    assert_eq!(branched_json["code"], "environment_rebind_required");
+
+    let handoff = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/handoff"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "title": "handoff" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("handoff");
+    assert_eq!(handoff.status(), StatusCode::CONFLICT);
+    let handoff_json = body_json(handoff).await;
+    assert_eq!(handoff_json["code"], "environment_rebind_required");
+
+    let rebound = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/environment"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "environment_id": "local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("rebind");
+    assert_eq!(rebound.status(), StatusCode::OK);
+    let rebound_json = body_json(rebound).await;
+    assert_eq!(rebound_json["remote_workspace"], false);
+    assert_eq!(
+        state.environments.explicit_for_session(parent),
+        Some("local".to_string())
+    );
+    assert!(!state.engine.session_is_remote(parent));
+
+    let prompt_after = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/sessions/{parent}/prompt"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "text": "hello after rebind", "async": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("prompt after rebind");
+    assert_eq!(prompt_after.status(), StatusCode::OK);
+    let prompt_after_json = body_json(prompt_after).await;
+    assert_eq!(prompt_after_json["accepted"], true);
+    let turn_id = prompt_after_json["turnId"].as_str().expect("turn id");
+    assert!(!turn_id.is_empty());
+}
