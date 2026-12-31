@@ -102,9 +102,14 @@ hints, not a broken-manifest listing.
   `[a-z0-9_-]` and fit in 1..=48 bytes
 - `capabilities` must be one of: `process`, `files`, `network`,
   `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
-  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`, and each
-  contributed extension (tools, commands, panels, modes, bridges, triggers,
-  middleware) must declare its capability
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`
+- each contributed extension must declare its capability: `[[commands]]`
+  passes manifest validation with `commands.register` alone, but executing a
+  command requires `process` and returns a capability denial without it, while
+  `process` alone supports execution. Tools, middleware, triggers, bridges,
+  modes, panels and settings UI require `tools.register`, `middleware.tool`,
+  `automation.trigger`, `mcp.bridge`, `vertical.mode`, `ui.panels` and
+  `ui.settings` respectively
 - command names must match `[a-zA-Z0-9_-]`
 - executables must be bare program names: a path separator or `..` is rejected
 - manifest is capped at 256 KiB, and each manifest declares bounded numbers of
@@ -126,15 +131,18 @@ reason.
 | workspace | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | user | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Enabled state lives in `~/.config/fcode/plugins-enabled.json`: one file that
-`fcode plugins enable|disable` and the daemon's enable/disable API write, which
-the daemon reads when it starts. `fcode plugins list` reads enabled state from
-the running daemon when one is reachable at the same daemon URL that
-`enable` and `disable` use; when no daemon runs it reads the file. A user
+User plugin enable and disable state lives in
+`~/.config/fcode/plugins-enabled.json`. `fcode plugins enable|disable` and the
+daemon's enable/disable API write that file, and the daemon reads it when it
+starts. Built-in plugin toggles live in `~/.config/fcode/plugins.json`; a
+missing entry means enabled. `fcode plugins list` reads enabled state from the
+running daemon when one is reachable at the same daemon URL that
+`enable` and `disable` use; when no daemon runs it reads the files. A user
 plugin that is discovered but not enabled is listed as `off` and never runs
 until you enable it with `fcode plugins enable <name>`; the CLI listing and
 `GET /api/v1/plugins` both name that command while a user plugin is off. A
-plugin name in the file enables the **user** plugin of that name only.
+plugin name in `plugins-enabled.json` enables the **user** plugin of that name
+only.
 
 Workspace plugins under `<workspace>/.fcode/plugins/` are listed but not
 started yet. `fcode plugins list` and `GET /api/v1/extensions` show such a
