@@ -147,17 +147,20 @@ scrubbed issue bundle locally on demand.
 ## How is the HTTP API protected?
 
 By default it binds to loopback (`127.0.0.1:8899`) and targets a single user on
-one machine. Every request goes through a token and loopback guard: if
-`FCODE_API_TOKEN` holds a non-blank value, all requests on every bind require
-`Authorization: Bearer <token>`. The guard also accepts only loopback `Host`
-values (`127.0.0.1`, `localhost`, `[::1]`), rejects cross-site `Sec-Fetch-Site`
-and non-loopback `Origin` values, and sends no permissive CORS header. Do not
-expose port `8899` to a network.
+one machine. Every request goes through a guard: if `FCODE_API_TOKEN` holds a
+non-blank value, all requests on every bind require
+`Authorization: Bearer <token>`. Loopback mode accepts only loopback `Host`
+values (`127.0.0.1`, `localhost`, `[::1]`). With authenticated remote mode
+(`FCODE_ALLOW_REMOTE_API=1` plus a non-blank `FCODE_API_TOKEN`), the guard also
+accepts well-formed non-loopback `Host` values such as Tailscale names, LAN
+IPs, and custom hostnames. It still rejects malformed Host headers, cross-site
+`Sec-Fetch-Site` and non-loopback `Origin` values, and sends no permissive CORS
+header. Do not expose port `8899` to a network.
 
 Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
-non-blank `FCODE_API_TOKEN` are configured, but the loopback `Host` guard still
-applies. Use an SSH tunnel to the loopback port when you need remote access
-today; encrypted device pairing ([#125](https://github.com/ftooling/fcode/issues/125))
+non-blank `FCODE_API_TOKEN` are configured, and they then use the same
+authenticated remote Host guard. Use an SSH tunnel to the loopback port when
+you do not want to enable remote mode; encrypted device pairing ([#125](https://github.com/ftooling/fcode/issues/125))
 is planned in the [Roadmap](https://github.com/ftooling/fcode/blob/main/docs/ROADMAP.md).
 See the [Security Model](https://github.com/ftooling/fcode/blob/main/docs/SECURITY_MODEL.md).
 
