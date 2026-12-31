@@ -401,6 +401,7 @@ fn dirty_files(
         .status(gix::progress::Discard)
         .map_err(|error| workspace_error(cwd, "cannot inspect git status at", error))?;
     platform = platform.untracked_files(gix::status::UntrackedFiles::Files);
+    platform = platform.tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled);
     let iter = platform
         .into_iter(Vec::<gix::bstr::BString>::new())
         .map_err(|error| workspace_error(cwd, "cannot inspect git status at", error))?;
@@ -544,11 +545,15 @@ fn check_workspace_sync(cwd: &Path, baseline: &WorkspaceBaseline) -> Result<(), 
     })?;
     let head = read_head(&opened.repo, cwd)?;
     if baseline.head.is_some() && head.head.is_none() {
-        return Err(CoreError::Workspace(format!(
-            "git HEAD in `{}` no longer resolves to a commit (baseline had `{}`); restore the repository or start a new session",
-            cwd.display(),
-            baseline.head.as_deref().unwrap_or_default()
-        )));
+        let switched_to_different_unborn_ref =
+            head.head_ref.is_some() && head.head_ref != baseline.head_ref;
+        if !switched_to_different_unborn_ref {
+            return Err(CoreError::Workspace(format!(
+                "git HEAD in `{}` no longer resolves to a commit (baseline had `{}`); restore the repository or start a new session",
+                cwd.display(),
+                baseline.head.as_deref().unwrap_or_default()
+            )));
+        }
     }
     let actual = repository_identity(&opened.repo)?;
     if let Some(expected_git_dir) = baseline.git_dir.as_deref()
@@ -1001,6 +1006,87 @@ mod tests {
         assert!(
             !msg.contains("workspace is missing"),
             "must not degrade to missing workspace: {msg}"
+        );
+    }
+
+    #[test]
+    fn capture_baseline_reports_staged_rename_source_deletion_in_subdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_repo(dir.path());
+        let sub = dir.path().join("sub");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&sub).expect("subdir");
+        fs::create_dir_all(&other).expect("other dir");
+        fs::write(sub.join("a.txt"), "hello\n").expect("write a");
+        git(dir.path(), &["add", "sub/a.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "add sub file"]);
+
+        git(dir.path(), &["mv", "sub/a.txt", "other/a.txt"]);
+
+        let baseline = capture_baseline(&sub).expect("baseline");
+        assert!(baseline.git);
+        assert!(baseline.dirty_state_known);
+        assert!(
+            baseline.dirty_files.iter().any(|path| path == "a.txt"),
+            "staged rename must report removed source path in workspace subdir: {:?}",
+            baseline.dirty_files
+        );
+    }
+
+    #[test]
+    fn check_workspace_allows_valid_orphan_branch_switch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_repo(dir.path());
+
+        let baseline = capture_baseline(dir.path()).expect("baseline");
+        assert!(baseline.head.is_some());
+        assert!(baseline.head_ref.is_some());
+
+        git(dir.path(), &["checkout", "--orphan", "fresh"]);
+        check_workspace(dir.path(), &baseline)
+            .expect("switching to a different valid unborn branch should be allowed");
+
+        // Detached HEAD baseline: orphan switch should also be allowed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_repo(dir.path());
+        git(dir.path(), &["checkout", "--detach"]);
+        let baseline = capture_baseline(dir.path()).expect("baseline");
+        assert!(baseline.head.is_some());
+        assert!(baseline.head_ref.is_none());
+
+        git(dir.path(), &["checkout", "--orphan", "fresh-detached"]);
+        check_workspace(dir.path(), &baseline)
+            .expect("orphan switch from detached HEAD should be allowed");
+    }
+
+    #[test]
+    fn check_workspace_rejects_unresolved_recorded_ref() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_repo(dir.path());
+        let baseline = capture_baseline(dir.path()).expect("baseline");
+        let head_ref = baseline
+            .head_ref
+            .clone()
+            .expect("baseline should record symbolic head ref");
+
+        // Keep HEAD pointing at the same recorded ref but remove the ref target so it becomes
+        // an unresolved/unborn ref with the same name.
+        fs::write(dir.path().join(".git/HEAD"), format!("ref: {head_ref}\n")).expect("write HEAD");
+        let ref_path = dir.path().join(".git").join(&head_ref);
+        if ref_path.exists() {
+            fs::remove_file(&ref_path).expect("remove ref file");
+        }
+        let packed_refs = dir.path().join(".git/packed-refs");
+        if packed_refs.exists() {
+            fs::remove_file(&packed_refs).expect("remove packed refs");
+        }
+
+        let err = check_workspace(dir.path(), &baseline)
+            .expect_err("unresolved recorded ref must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no longer resolves to a commit"),
+            "expected unresolved-head rejection, got: {msg}"
         );
     }
 }
