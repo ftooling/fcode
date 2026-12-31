@@ -315,7 +315,14 @@ pub fn persist_builtin_plugin_enabled(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| "plugins.json `plugins` must be an object".to_string())?;
-    map.insert(name.to_string(), Value::Bool(enabled));
+    match map.get_mut(name) {
+        Some(Value::Object(entry)) => {
+            entry.insert("enabled".to_string(), Value::Bool(enabled));
+        }
+        _ => {
+            map.insert(name.to_string(), Value::Bool(enabled));
+        }
+    }
     let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
     crate::config_raw::atomic_write(plugins_json, &format!("{text}\n"))
 }
@@ -3035,6 +3042,33 @@ executable = "echo"
             vec!["user-plugin".to_string()],
             "a built-in toggle must never touch the user plugin state file"
         );
+    }
+
+    #[test]
+    fn builtin_plugin_toggle_preserves_object_entry_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins_json = dir.path().join("plugins.json");
+        std::fs::write(
+            &plugins_json,
+            r#"{"plugins":{"swarm":{"enabled":true,"keep":1},"legacy":true}}"#,
+        )
+        .expect("write plugins.json");
+
+        super::persist_builtin_plugin_enabled(&plugins_json, "swarm", false)
+            .expect("disable object-form builtin");
+        super::persist_builtin_plugin_enabled(&plugins_json, "legacy", false)
+            .expect("disable boolean-form builtin");
+        let value: Value = serde_json::from_str(
+            &std::fs::read_to_string(&plugins_json).expect("read plugins.json"),
+        )
+        .expect("plugins.json");
+        assert_eq!(
+            value["plugins"]["swarm"],
+            json!({"enabled": false, "keep": 1})
+        );
+        assert_eq!(value["plugins"]["legacy"], json!(false));
+        assert!(!super::builtin_feature_enabled(&plugins_json, "swarm"));
+        assert!(!super::builtin_feature_enabled(&plugins_json, "legacy"));
     }
 
     #[test]

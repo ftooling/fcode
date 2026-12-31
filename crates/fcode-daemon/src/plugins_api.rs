@@ -499,12 +499,17 @@ async fn disable_plugin(
             ))
         }
         Some(plugin) => {
+            // Older enable handlers stored built-in names in
+            // plugins-enabled.json. Clear any stored user name, but only treat
+            // it as a stale user-plugin request when a same-named user plugin
+            // directory is still present; otherwise the built-in itself must
+            // still be disabled.
+            let stale_user_entry = stored_user_name && root.join(&name).is_dir();
             if stored_user_name {
-                // A broken or removed user plugin with this name leaves a
-                // stored user entry; clear it instead of toggling the
-                // same-named built-in plugin the runtime fell back to.
                 crate::extensions::persist_plugin_enabled(&state_path, &name, false)
                     .map_err(|err| ApiError::internal(err.to_string()))?;
+            }
+            if stale_user_entry {
                 let snapshot = runtime.snapshot();
                 return Ok(Json(json!({ "ok": true, "snapshot": snapshot })));
             }
@@ -1935,6 +1940,113 @@ source_command = "status_json"
         assert!(
             !user_plugin.enabled,
             "turning a built-in off must not enable a same-name user plugin later"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_of_legacy_builtin_stored_name_also_disables_the_builtin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled plugin discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(Arc::clone(&state));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/custom-statusline-plugin/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["ok"], json!(true));
+        assert!(
+            crate::extensions::load_plugin_state_from(&state_path).is_empty(),
+            "the legacy stored name must be cleared"
+        );
+        assert!(
+            !snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                .expect("builtin registered")
+                .enabled,
+            "the built-in must still be disabled in the runtime"
+        );
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&plugins_json).expect("plugins.json"))
+                .expect("plugins.json json");
+        assert_eq!(
+            value["plugins"]["custom-statusline-plugin"],
+            json!(false),
+            "the built-in disable must be persisted in plugins.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_of_stale_user_entry_does_not_toggle_same_named_builtin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_root = tmp.path().join("plugins");
+        let shadow_dir = user_root.join("custom-statusline-plugin");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        let state_path = tmp.path().join("plugins-enabled.json");
+        let plugins_json = tmp.path().join("plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["custom-statusline-plugin"]}"#).unwrap();
+        std::fs::write(shadow_dir.join("fcode-plugin.toml"), "not = [valid").unwrap();
+
+        let engine = test_state(tmp.path());
+        let runtime = discover_and_load_runtime_in(&user_root, &state_path);
+        assert!(
+            snapshot_plugin(&runtime, "custom-statusline-plugin")
+                .expect("bundled fallback discovered")
+                .enabled
+        );
+        let state = Arc::new(
+            DaemonState::new(engine.engine.as_ref().clone())
+                .with_plugins(Arc::new(std::sync::RwLock::new(runtime))),
+        );
+        let app = router_with_root(user_root).with_state(Arc::clone(&state));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plugins/custom-statusline-plugin/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(
+            crate::extensions::load_plugin_state_from(&state_path).is_empty(),
+            "the stale user name must be cleared"
+        );
+        assert!(
+            snapshot_plugin(&state.plugins.read().unwrap(), "custom-statusline-plugin")
+                .expect("builtin registered")
+                .enabled,
+            "clearing a stale user entry must not disable the same-named built-in"
+        );
+        assert!(
+            !plugins_json.exists(),
+            "clearing a stale user entry must not write built-in state"
         );
     }
 

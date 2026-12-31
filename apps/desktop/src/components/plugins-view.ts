@@ -131,9 +131,9 @@ function pluginCard(plugin: any, index: number): string {
       </div>
       <div class="plugin-card-actions">
         ${!workspace ? `<button type="button" class="ghost-button small" data-plugin-toggle data-plugin-name="${escapeHtml(name)}" data-enabled="${enabled ? "1" : "0"}" ${MIN}>${escapeHtml(enabled ? t("cordis.disable") : t("cordis.enable"))}</button>` : ""}
-        ${!builtin ? `<button type="button" class="ghost-button small" data-plugin-reload data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.reload"))}</button>` : ""}
-        ${hasCommands ? `<button type="button" class="ghost-button small" data-plugin-execute data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.runCommand"))}</button>` : ""}
-        ${!builtin ? `<button type="button" class="ghost-button small danger" data-plugin-delete data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("common.delete"))}</button>` : ""}
+        ${!builtin && !workspace ? `<button type="button" class="ghost-button small" data-plugin-reload data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.reload"))}</button>` : ""}
+        ${hasCommands && !workspace ? `<button type="button" class="ghost-button small" data-plugin-execute data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("plugins.runCommand"))}</button>` : ""}
+        ${!builtin && !workspace ? `<button type="button" class="ghost-button small danger" data-plugin-delete data-plugin-name="${escapeHtml(name)}" ${MIN}>${escapeHtml(t("common.delete"))}</button>` : ""}
       </div>
     </div>
     <div class="meta">${escapeHtml(description)}</div>

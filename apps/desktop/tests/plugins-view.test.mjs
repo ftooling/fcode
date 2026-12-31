@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Furkan Köykıran
 
 // Behavioural tests for plugin cards: workspace plugins show the daemon's
-// reason and never expose a toggle button that the daemon would refuse.
+// reason and never expose runtime-only actions the daemon would refuse.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -108,7 +108,7 @@ test("workspace plugin cards show the daemon reason and hide the toggle", () => 
             version: "1.2.0",
             description: "Global plugin",
             capabilities: [],
-            commands: [],
+            commands: [{ name: "status", description: "Status", executable: "echo" }],
           },
           path: "~/.config/fcode/plugins/global-one",
           scope: "user",
@@ -146,6 +146,9 @@ test("workspace plugin cards show the daemon reason and hide the toggle", () => 
     /data-plugin-toggle/,
     "workspace plugin cards must not expose an Enable or Disable button",
   );
+  assert.doesNotMatch(workspace, /data-plugin-reload/);
+  assert.doesNotMatch(workspace, /data-plugin-delete/);
+  assert.doesNotMatch(workspace, /data-plugin-execute/);
 
   const runtimeWorkspace = cards(html).find((card) =>
     card.includes('data-plugin-name="runtime-workspace"'),
@@ -153,9 +156,15 @@ test("workspace plugin cards show the daemon reason and hide the toggle", () => 
   assert.ok(runtimeWorkspace, "a runtime-sourced workspace plugin must render");
   assert.ok(runtimeWorkspace.includes(WORKSPACE_REASON), runtimeWorkspace);
   assert.doesNotMatch(runtimeWorkspace, /data-plugin-toggle/);
+  assert.doesNotMatch(runtimeWorkspace, /data-plugin-reload/);
+  assert.doesNotMatch(runtimeWorkspace, /data-plugin-delete/);
+  assert.doesNotMatch(runtimeWorkspace, /data-plugin-execute/);
 
   const user = cards(html).find((card) => card.includes('data-plugin-name="global-one"'));
   assert.ok(user, "user plugin card renders");
   assert.match(user, /data-plugin-toggle/);
+  assert.match(user, /data-plugin-reload/);
+  assert.match(user, /data-plugin-delete/);
+  assert.match(user, /data-plugin-execute/);
   assert.doesNotMatch(user, /plugin-reason/);
 });

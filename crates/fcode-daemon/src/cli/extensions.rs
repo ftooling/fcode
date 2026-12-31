@@ -321,6 +321,19 @@ async fn toggle_plugin(
         // workspace plugin is left; the save path enforces the refusal when
         // there is no stored user name to clear.
         save()?;
+        // A running daemon may still have the same-named user plugin loaded
+        // even though local discovery only sees the workspace plugin.
+        if api.health().await {
+            let overview = api.get("/api/v1/plugins").await?;
+            if daemon_has_user_plugin(&overview, name) {
+                let path = format!("/api/v1/plugins/{}/disable", urlencode(name));
+                match api.post(&path, json!({})).await {
+                    Ok(_) => return Ok(PluginToggleOutcome::Daemon),
+                    Err(error) if error.contains("plugin resource not found") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         return Ok(PluginToggleOutcome::File);
     }
     if api.health().await {
@@ -1630,6 +1643,63 @@ mod tests {
         .await
         .expect_err("with no stored user name the save path refuses the workspace toggle");
         assert_eq!(error, extensions::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_workspace_disable_still_disables_a_loaded_user_plugin_in_the_daemon() {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let disabled = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+            .route(
+                "/api/v1/plugins",
+                get(|| async {
+                    Json(json!({
+                        "snapshot": {
+                            "plugins": [
+                                { "name": "twin", "scope": "user", "enabled": true }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/plugins/{name}/disable",
+                post({
+                    let disabled = Arc::clone(&disabled);
+                    move |AxumPath(name): AxumPath<String>| {
+                        let disabled = Arc::clone(&disabled);
+                        async move {
+                            disabled.lock().expect("lock").push(name);
+                            Json(json!({ "ok": true }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api::with_base(format!("http://{addr}")).expect("api");
+
+        let saved = std::cell::Cell::new(false);
+        let outcome = toggle_plugin(&api, "twin", false, Some("workspace"), || {
+            saved.set(true);
+            Ok(())
+        })
+        .await
+        .expect("the loaded user plugin must be disabled in the daemon");
+        assert_eq!(outcome, PluginToggleOutcome::Daemon);
+        assert!(saved.get(), "the stored user name must still be cleared");
+        assert_eq!(*disabled.lock().expect("lock"), vec!["twin".to_string()]);
         server.abort();
     }
 
