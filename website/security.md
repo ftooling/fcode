@@ -258,20 +258,21 @@ inside their worktree.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked. Remote MCP servers pass the same same-origin and private-address
   validation before the first connection.
-- The daemon HTTP API accepts loopback `Host` values only, rejects explicit
-  non-loopback `Origin` values and cross-site browser requests, and requires
-  `Authorization: Bearer <token>` on every bind when `FCODE_API_TOKEN` holds a non-blank value.
-  Non-loopback binds also require `FCODE_ALLOW_REMOTE_API=1` and a token. The
-  daemon sends no permissive CORS header, so a browser cannot read responses.
+- The daemon HTTP API accepts only loopback `Host` values by default. With
+  authenticated remote mode (`FCODE_ALLOW_REMOTE_API=1` and a non-blank
+  `FCODE_API_TOKEN`), it also accepts well-formed non-loopback `Host` values
+  such as Tailscale names, LAN IPs, and custom hostnames. It rejects malformed
+  Host headers, explicit non-loopback `Origin` values, and cross-site browser
+  requests. Every bind requires `Authorization: Bearer <token>` when
+  `FCODE_API_TOKEN` holds a non-blank value, and non-loopback binds also require
+  `FCODE_ALLOW_REMOTE_API=1`. The daemon sends no permissive CORS header, so a
+  browser cannot read responses.
 - SSRF, filesystem-boundary, and shell policy failures all fail closed; DNS
   validation is pinned to the request address and a denied canonicalization never
   falls back to an unresolved lexical path.
 
 ::: warning Residual risk
-On loopback the HTTP API needs no token unless `FCODE_API_TOKEN` holds a non-blank value. The
-loopback `Host` guard still rejects normal remote hostnames on non-loopback
-binds; use an SSH tunnel for remote access today. Run one daemon per user on a
-single-user machine, and do not expose port `8899` to a network.
+On loopback the HTTP API needs no token unless `FCODE_API_TOKEN` holds a non-blank value. Remote mode requires `FCODE_ALLOW_REMOTE_API=1` plus a non-blank `FCODE_API_TOKEN`, and it still enforces the bearer token, `Sec-Fetch-Site`, and `Origin` checks with no permissive CORS headers. Run one daemon per user on a single-user machine, and do not expose port `8899` to a network.
 :::
 
 ## Desktop boundary
