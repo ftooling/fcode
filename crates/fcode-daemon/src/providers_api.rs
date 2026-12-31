@@ -26,7 +26,13 @@ use fcode_provider::{PRESETS, ProviderCatalog, WireKind, all_profiles, profile_f
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::provider_connect::{PendingBrowserFlow, PendingConnectFlow, PendingDeviceFlow};
 use crate::provider_pool::{discover_models_remote, probe_provider_key};
+use fcode_provider::{
+    ConnectMethod, DevicePoll, OAuthConfig, exchange_authorization_code, poll_device_token,
+    start_device_authorization, supported_methods,
+};
+
 use crate::state::DaemonState;
 
 #[derive(Clone)]
@@ -318,6 +324,8 @@ struct ConnectInput {
     #[serde(default)]
     id: String,
     #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]
     api_key_env: Option<String>,
@@ -331,6 +339,46 @@ struct ConnectInput {
     default_model: Option<String>,
     #[serde(default)]
     test: Option<bool>,
+    #[serde(default)]
+    oauth: Option<OAuthConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConnectStartInput {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    wire: Option<String>,
+    #[serde(default)]
+    oauth: Option<OAuthConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConnectPollInput {
+    #[serde(default)]
+    flow_id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConnectCompleteInput {
+    #[serde(default)]
+    flow_id: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConnectVerifyInput {
+    #[serde(default)]
+    id: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1023,12 +1071,8 @@ async fn local_probe(State(state): State<Arc<DaemonState>>) -> ApiResult {
     Ok(Json(json!({ "ok": true, "servers": servers })))
 }
 
-async fn connect_provider(
-    State(state): State<Arc<DaemonState>>,
-    config_root: Option<Extension<ConfigRoot>>,
-    Json(input): Json<ConnectInput>,
-) -> ApiResult {
-    let id = input.id.trim().to_ascii_lowercase();
+fn validate_provider_id(id: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    let id = id.trim().to_ascii_lowercase();
     if id.is_empty()
         || id.len() > 48
         || !id
@@ -1040,6 +1084,256 @@ async fn connect_provider(
             "provider id must be 1..=48 lowercase letters, digits, '-' or '_'",
         ));
     }
+    Ok(id)
+}
+
+fn provider_oauth_config(
+    catalog: &fcode_provider::FullCatalog,
+    id: &str,
+    input: Option<OAuthConfig>,
+) -> Option<OAuthConfig> {
+    if let Some(cfg) = input
+        && (cfg.supports_device_code() || cfg.supports_browser())
+    {
+        return Some(cfg);
+    }
+    // Catalog currently carries auth_modes only; no embedded OAuth endpoints.
+    // A provider may still be connected via device_code/browser when the caller
+    // supplies OAuth endpoints (official app config) through API/CLI.
+    let _ = catalog.provider(id);
+    None
+}
+
+fn supported_connect_methods(
+    catalog: &fcode_provider::FullCatalog,
+    id: &str,
+    oauth: Option<&OAuthConfig>,
+) -> Vec<ConnectMethod> {
+    let modes = catalog
+        .provider(id)
+        .map(|p| p.auth_modes.clone())
+        .unwrap_or_else(|| vec!["api_key".to_string()]);
+    let mut methods = supported_methods(&modes, oauth);
+    if !methods.iter().any(|m| matches!(m, ConnectMethod::ApiKey)) {
+        methods.push(ConnectMethod::ApiKey);
+    }
+    methods
+}
+
+fn method_not_supported(
+    id: &str,
+    method: ConnectMethod,
+    methods: &[ConnectMethod],
+) -> (StatusCode, Json<Value>) {
+    let supported = methods
+        .iter()
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    err(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "provider `{id}` does not support method `{}`; supported: {supported}",
+            method.as_str()
+        ),
+    )
+}
+
+fn new_flow_id(prefix: &str, provider_id: &str) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{prefix}-{provider_id}-{nanos:x}")
+}
+
+fn sanitize_provider_test_result(mut result: Value) -> Value {
+    // never leak secrets; only keep safe fields
+    if let Some(obj) = result.as_object_mut() {
+        for k in [
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "api_key",
+            "secret",
+            "token",
+        ] {
+            obj.remove(k);
+        }
+        if let Some(err) = obj.get("error").and_then(Value::as_str) {
+            let err = err.to_string();
+            // remove anything that looks like a token
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("bearer ")
+                || lower.contains("sk-")
+                || lower.contains("token") && lower.contains("eyj")
+            {
+                obj.insert(
+                    "error".to_string(),
+                    Value::String("verification failed".to_string()),
+                );
+            }
+        }
+    }
+    result
+}
+
+async fn verify_provider_config(
+    state: &Arc<DaemonState>,
+    id: &str,
+    cfg: &StoredProviderConfig,
+    api_key_override: Option<String>,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let backend = state.provider.as_ref().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider backend unavailable for live test",
+        )
+    })?;
+    let transport = backend.transport();
+    let wire = parse_wire(cfg.wire.as_deref());
+    let started = std::time::Instant::now();
+    if wire == WireKind::Vertex {
+        let auth = backend.vertex_auth();
+        return match check_vertex_auth(&auth, &*transport).await {
+            Ok(()) => Ok(json!({
+                "ok": true,
+                "skipped": false,
+                "status": Value::Null,
+                "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "models_count": cfg.chat_models.len(),
+                "error": Value::Null,
+                "auth": "google_adc",
+            })),
+            Err(_) => Ok(json!({
+                "ok": false,
+                "skipped": false,
+                "status": Value::Null,
+                "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "models_count": 0,
+                "error": "vertex authentication verification failed",
+            })),
+        };
+    }
+
+    let secrets_env = fcode_provider::config_store::load_secrets_env();
+    let secret = if let Some(secret) = api_key_override {
+        Some(secret)
+    } else if let Some(stored) = cfg
+        .keys
+        .iter()
+        .find(|key| key.enabled && key.api_key.is_some())
+        .and_then(|key| key.api_key.clone())
+    {
+        Some(stored)
+    } else {
+        let env = cfg.api_key_env.as_deref().or_else(|| {
+            PRESETS
+                .iter()
+                .find(|preset| preset.id == id)
+                .map(|preset| preset.api_key_env)
+                .filter(|env| !env.is_empty())
+        });
+        env.and_then(|env| {
+            secrets_env
+                .get(env)
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .or_else(|| std::env::var(env).ok())
+        })
+    };
+    let local = crate::provider_backend::is_loopback_base(&cfg.base_url);
+    let secret = match secret {
+        Some(secret) => secret,
+        None if local => "fcode-local-no-key".to_string(),
+        None => {
+            return Ok(json!({
+                "ok": false,
+                "skipped": false,
+                "status": Value::Null,
+                "latency_ms": 0,
+                "models_count": 0,
+                "error": "missing API key: complete sign-in or configure an environment variable",
+            }));
+        }
+    };
+    let selected = SelectedKey {
+        id: "connect".to_string(),
+        name: "default".to_string(),
+        secret: secret.clone(),
+    };
+    let pool_handle = state.pools.pool(id);
+    let mut result = probe_provider_key(
+        &*transport,
+        &cfg.base_url,
+        wire,
+        &selected,
+        pool_handle.as_ref(),
+    )
+    .await;
+    // Do not expose raw errors that may contain secrets.
+    if result.get("ok").and_then(Value::as_bool) != Some(true)
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "error".to_string(),
+            Value::String("provider verification failed".to_string()),
+        );
+    }
+    Ok(sanitize_provider_test_result(result))
+}
+
+fn store_api_key(cfg: &mut StoredProviderConfig, secret: &str) {
+    if let Some(slot) = cfg.keys.iter_mut().find(|key| key.name == "default") {
+        slot.api_key = Some(secret.to_string());
+        slot.enabled = true;
+    } else {
+        let key_id = format!("key-{}", cfg.keys.len() + 1);
+        cfg.keys.push(StoredKeyEntry {
+            id: key_id,
+            name: "default".to_string(),
+            api_key: Some(secret.to_string()),
+            api_key_env: None,
+            enabled: true,
+            priority: 1,
+            weight: 1,
+        });
+    }
+}
+
+fn persist_provider_config(
+    state: &Arc<DaemonState>,
+    root: Option<&ConfigRoot>,
+    id: &str,
+    cfg: StoredProviderConfig,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let p_path = resolve_providers_path(root);
+    let mut doc = load_providers_from(&p_path).map_err(io_err)?;
+    doc.providers.insert(id.to_string(), cfg);
+    save_providers_to(&p_path, &doc).map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{}: {}", p_path.display(), e),
+        )
+    })?;
+    reload_pools(state);
+    let ready = ready_set(state);
+    let entry = provider_entry(state, id, doc.providers.get(id), &ready, "custom");
+    let models = doc
+        .providers
+        .get(id)
+        .map(|c| c.chat_models.clone())
+        .unwrap_or_default();
+    Ok(json!({"provider": entry, "models": models}))
+}
+async fn connect_provider(
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+    catalog_source: Option<Extension<CatalogSource>>,
+    Json(input): Json<ConnectInput>,
+) -> ApiResult {
+    let id = validate_provider_id(&input.id)?;
     let root = config_root.as_ref().map(|Extension(r)| r);
     let p_path = resolve_providers_path(root);
     let mut doc = load_providers_from(&p_path).map_err(io_err)?;
@@ -1119,6 +1413,20 @@ async fn connect_provider(
     let wire = parse_wire(cfg.wire.as_deref());
     let local = crate::provider_backend::is_loopback_base(&cfg.base_url);
     let base_url_changed = cfg.base_url.trim() != original_base_url;
+    let requested_method = input
+        .method
+        .as_deref()
+        .and_then(ConnectMethod::parse)
+        .unwrap_or(ConnectMethod::ApiKey);
+    let catalog = catalog_source
+        .as_ref()
+        .map(|Extension(source)| source.0.as_ref())
+        .unwrap_or_else(|| fcode_provider::full_catalog());
+    let oauth = provider_oauth_config(catalog, &id, input.oauth.clone());
+    let methods = supported_connect_methods(catalog, &id, oauth.as_ref());
+    if !methods.contains(&requested_method) {
+        return Err(method_not_supported(&id, requested_method, &methods));
+    }
     if base_url_changed {
         if !local && wire != WireKind::Vertex && api_key.is_none() && !requested_api_key_env {
             return Err(err(
@@ -1126,28 +1434,25 @@ async fn connect_provider(
                 "changing base_url requires an explicit api_key or api_key_env",
             ));
         }
-        // Never carry stored provider secrets across a caller-supplied origin
-        // change; they must be re-entered for the new endpoint.
         cfg.keys.clear();
         if !requested_api_key_env {
             cfg.api_key_env = None;
         }
     }
-    if let Some(secret) = api_key.as_ref() {
-        if let Some(slot) = cfg.keys.iter_mut().find(|key| key.name == "default") {
-            slot.api_key = Some(secret.clone());
-            slot.enabled = true;
-        } else {
-            let key_id = format!("key-{}", cfg.keys.len() + 1);
-            cfg.keys.push(StoredKeyEntry {
-                id: key_id,
-                name: "default".to_string(),
-                api_key: Some(secret.clone()),
-                api_key_env: None,
-                enabled: true,
-                priority: 1,
-                weight: 1,
-            });
+    match requested_method {
+        ConnectMethod::ApiKey => {
+            if let Some(secret) = api_key.as_ref() {
+                store_api_key(&mut cfg, secret);
+            }
+        }
+        ConnectMethod::DeviceCode | ConnectMethod::Browser => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "method `{}` requires /api/v1/providers/connect/start and flow completion endpoints",
+                    requested_method.as_str()
+                ),
+            ));
         }
     }
     if cfg.base_url.trim().is_empty() {
@@ -1175,7 +1480,6 @@ async fn connect_provider(
         return Err(err(StatusCode::BAD_REQUEST, error.to_string()));
     }
     let wants_test = input.test.unwrap_or(true);
-    let backend = state.provider.clone();
     let mut test_result = json!({
         "ok": true,
         "skipped": true,
@@ -1185,109 +1489,40 @@ async fn connect_provider(
         "error": Value::Null,
     });
     if wants_test {
-        let Some(backend) = backend.as_ref() else {
-            return Err(err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "provider backend unavailable for live test",
-            ));
-        };
-        let transport = backend.transport();
-        let started = std::time::Instant::now();
-        if wire == WireKind::Vertex {
-            let auth = backend.vertex_auth();
-            match check_vertex_auth(&auth, &*transport).await {
-                Ok(()) => {
-                    test_result = json!({
-                        "ok": true,
-                        "skipped": false,
-                        "status": Value::Null,
-                        "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "models_count": cfg.chat_models.len(),
-                        "error": Value::Null,
-                        "auth": "google_adc",
-                    });
-                }
-                Err(error) => {
-                    test_result = json!({
-                        "ok": false,
-                        "skipped": false,
-                        "status": Value::Null,
-                        "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "models_count": 0,
-                        "error": error.to_string(),
-                    });
-                }
-            }
-        } else {
-            let secrets_env = fcode_provider::config_store::load_secrets_env();
-            let secret = if let Some(secret) = api_key.clone() {
-                Some(secret)
-            } else if let Some(stored) = cfg
-                .keys
-                .iter()
-                .find(|key| key.enabled && key.api_key.is_some())
-                .and_then(|key| key.api_key.clone())
-            {
-                Some(stored)
-            } else {
-                let env = cfg.api_key_env.as_deref().or_else(|| {
-                    PRESETS
-                        .iter()
-                        .find(|preset| preset.id == id)
-                        .map(|preset| preset.api_key_env)
-                        .filter(|env| !env.is_empty())
-                });
-                env.and_then(|env| {
-                    secrets_env
-                        .get(env)
-                        .filter(|value| !value.trim().is_empty())
-                        .cloned()
-                        .or_else(|| std::env::var(env).ok())
-                })
-            };
-            let secret = match secret {
-                Some(secret) => secret,
-                None if local => "fcode-local-no-key".to_string(),
-                None => String::new(),
-            };
-            if secret.is_empty() {
-                test_result = json!({
-                    "ok": false,
-                    "skipped": false,
-                    "status": Value::Null,
-                    "latency_ms": 0,
-                    "models_count": 0,
-                    "error": "missing API key: paste a key or configure an environment variable",
-                });
-            } else {
-                let selected = SelectedKey {
-                    id: "connect".to_string(),
-                    name: "default".to_string(),
-                    secret: secret.clone(),
-                };
-                let pool_handle = state.pools.pool(&id);
-                let result = probe_provider_key(
+        test_result = verify_provider_config(&state, &id, &cfg, api_key.clone()).await?;
+        if test_result["ok"].as_bool().unwrap_or(false) {
+            let local = crate::provider_backend::is_loopback_base(&cfg.base_url);
+            let wire_kind = parse_wire(cfg.wire.as_deref());
+            let transport = state
+                .provider
+                .as_ref()
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "provider backend unavailable for live test",
+                    )
+                })?
+                .transport();
+            let secret_for_discovery = api_key.clone().or_else(|| {
+                cfg.keys
+                    .iter()
+                    .find(|k| k.enabled)
+                    .and_then(|k| k.api_key.clone())
+            });
+            if (cfg.chat_models.is_empty() || local)
+                && let Some(secret) = secret_for_discovery
+                && let Ok(discovered) = discover_models_remote(
                     &*transport,
                     &cfg.base_url,
-                    wire,
-                    &selected,
-                    pool_handle.as_ref(),
+                    wire_kind,
+                    Some(secret.as_str()),
                 )
-                .await;
-                test_result = result;
-                if test_result["ok"].as_bool().unwrap_or(false)
-                    && (cfg.chat_models.is_empty() || local)
-                    && let Ok(discovered) = discover_models_remote(
-                        &*transport,
-                        &cfg.base_url,
-                        wire,
-                        Some(secret.as_str()),
-                    )
-                    .await
-                    && !discovered.is_empty()
-                {
-                    cfg.chat_models = discovered.clone();
-                    test_result["models_count"] = json!(discovered.len());
+                .await
+                && !discovered.is_empty()
+            {
+                cfg.chat_models = discovered.clone();
+                if let Some(obj) = test_result.as_object_mut() {
+                    obj.insert("models_count".to_string(), json!(discovered.len()));
                 }
             }
         }
@@ -1776,6 +2011,385 @@ async fn settings_patch(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn connect_start(
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+    catalog_source: Option<Extension<CatalogSource>>,
+    Json(input): Json<ConnectStartInput>,
+) -> ApiResult {
+    let id = validate_provider_id(&input.id)?;
+    let method = input
+        .method
+        .as_deref()
+        .and_then(ConnectMethod::parse)
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "method must be one of: api_key, device_code, browser",
+            )
+        })?;
+    let catalog = catalog_source
+        .as_ref()
+        .map(|Extension(source)| source.0.as_ref())
+        .unwrap_or_else(|| fcode_provider::full_catalog());
+    let oauth = provider_oauth_config(catalog, &id, input.oauth.clone());
+    let methods = supported_connect_methods(catalog, &id, oauth.as_ref());
+    if !methods.contains(&method) {
+        return Err(method_not_supported(&id, method, &methods));
+    }
+    let root = config_root.as_ref().map(|Extension(r)| r);
+    // Persist base_url/wire selection before flow when provided.
+    if input.base_url.is_some() || input.wire.is_some() {
+        let p_path = resolve_providers_path(root);
+        let mut doc = load_providers_from(&p_path).map_err(io_err)?;
+        let mut cfg = doc
+            .providers
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| blank_config(&id));
+        if let Some(url) = input
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            cfg.base_url = url.to_string();
+        }
+        if let Some(wire) = input
+            .wire
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            cfg.wire = Some(wire.to_string());
+        }
+        doc.providers.insert(id.clone(), cfg);
+        save_providers_to(&p_path, &doc).map_err(io_err)?;
+        reload_pools(&state);
+    }
+
+    match method {
+        ConnectMethod::ApiKey => Ok(Json(json!({
+            "ok": true,
+            "provider_id": id,
+            "method": "api_key",
+            "next": "submit api key to /api/v1/providers/connect"
+        }))),
+        ConnectMethod::DeviceCode => {
+            let oauth = oauth.ok_or_else(|| {
+                err(StatusCode::BAD_REQUEST, "device_code sign-in requires oauth configuration (client_id, device_authorization_url, token_url)")
+            })?;
+            let backend = state.provider.as_ref().ok_or_else(|| {
+                err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "provider backend unavailable",
+                )
+            })?;
+            let transport = backend.transport();
+            let auth = start_device_authorization(&*transport, &oauth)
+                .await
+                .map_err(|e| {
+                    err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("device authorization failed: {}", e),
+                    )
+                })?;
+            let flow_id = new_flow_id("dc", &id);
+            state.connect_flows.insert(
+                flow_id.clone(),
+                PendingConnectFlow::Device(PendingDeviceFlow {
+                    flow_id: flow_id.clone(),
+                    provider_id: id.clone(),
+                    method,
+                    device_code: auth.device_code.clone(),
+                    interval_secs: auth.interval.max(1),
+                    expires_at: std::time::Instant::now()
+                        + std::time::Duration::from_secs(auth.expires_in.max(30)),
+                    verification_url: auth
+                        .verification_uri_complete
+                        .clone()
+                        .or(Some(auth.verification_uri.clone())),
+                    oauth: oauth.clone(),
+                }),
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "provider_id": id,
+                "method": "device_code",
+                "flow_id": flow_id,
+                "user_code": auth.user_code,
+                "verification_uri": auth.verification_uri,
+                "verification_uri_complete": auth.verification_uri_complete,
+                "interval": auth.interval.max(1),
+                "expires_in": auth.expires_in
+            })))
+        }
+        ConnectMethod::Browser => {
+            let oauth = oauth.ok_or_else(|| {
+                err(StatusCode::BAD_REQUEST, "browser sign-in requires oauth configuration (client_id, authorization_url, token_url)")
+            })?;
+            let flow_id = new_flow_id("br", &id);
+            state.connect_flows.insert(
+                flow_id.clone(),
+                PendingConnectFlow::Browser(PendingBrowserFlow {
+                    flow_id: flow_id.clone(),
+                    provider_id: id.clone(),
+                    method,
+                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
+                    verification_url: oauth.authorization_url.clone(),
+                    oauth: oauth.clone(),
+                }),
+            );
+            // Return authorization URL for manual open/paste-code flow. No local callback listener required.
+            let mut auth_url = oauth.authorization_url.clone().unwrap_or_default();
+            // Append minimal params when missing; caller may prebuild URL.
+            if !auth_url.contains("client_id=") {
+                fn qenc(s: &str) -> String {
+                    let mut out = String::with_capacity(s.len());
+                    for b in s.bytes() {
+                        match b {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                                out.push(char::from(b))
+                            }
+                            b' ' => out.push_str("%20"),
+                            _ => {
+                                out.push('%');
+                                out.push(char::from(b"0123456789ABCDEF"[(b >> 4) as usize]));
+                                out.push(char::from(b"0123456789ABCDEF"[(b & 0x0F) as usize]));
+                            }
+                        }
+                    }
+                    out
+                }
+                let sep = if auth_url.contains('?') { "&" } else { "?" };
+                let mut q = format!("{sep}client_id={}", qenc(&oauth.client_id));
+                if let Some(scope) = oauth.scope.as_deref().filter(|v| !v.trim().is_empty()) {
+                    q.push_str("&scope=");
+                    q.push_str(&qenc(scope));
+                }
+                if let Some(redirect_uri) = oauth
+                    .redirect_uri
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    q.push_str("&redirect_uri=");
+                    q.push_str(&qenc(redirect_uri));
+                }
+                q.push_str("&response_type=code");
+                auth_url.push_str(&q);
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "provider_id": id,
+                "method": "browser",
+                "flow_id": flow_id,
+                "authorization_url": auth_url,
+                "redirect_uri": oauth.redirect_uri,
+                "oauth": {
+                    "client_id": oauth.client_id,
+                    "token_url": oauth.token_url,
+                    "scope": oauth.scope,
+                    "audience": oauth.audience,
+                    "authorization_url": oauth.authorization_url,
+                }
+            })))
+        }
+    }
+}
+
+async fn connect_poll(
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+    Json(input): Json<ConnectPollInput>,
+) -> ApiResult {
+    let flow_id = input.flow_id.trim().to_string();
+    if flow_id.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "flow_id is required"));
+    }
+    let Some(flow) = state.connect_flows.get(&flow_id) else {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "unknown or expired connect flow",
+        ));
+    };
+    match flow {
+        PendingConnectFlow::Device(flow) => {
+            if std::time::Instant::now() >= flow.expires_at {
+                state.connect_flows.remove(&flow_id);
+                return Ok(Json(
+                    json!({"ok": false, "status":"expired", "error":"device code flow expired"}),
+                ));
+            }
+            let backend = state.provider.as_ref().ok_or_else(|| {
+                err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "provider backend unavailable",
+                )
+            })?;
+            let poll = poll_device_token(
+                &*backend.transport(),
+                &flow.oauth,
+                &flow.device_code,
+                flow.interval_secs,
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("device poll failed: {e}")))?;
+            match poll {
+                DevicePoll::Pending { interval } => Ok(Json(
+                    json!({"ok": true, "status":"pending", "interval": interval}),
+                )),
+                DevicePoll::SlowDown { interval } => Ok(Json(
+                    json!({"ok": true, "status":"slow_down", "interval": interval}),
+                )),
+                DevicePoll::Terminal { error, description } => {
+                    state.connect_flows.remove(&flow_id);
+                    Ok(Json(
+                        json!({"ok": false, "status":"denied", "error": error, "description": description}),
+                    ))
+                }
+                DevicePoll::Authorized(token) => {
+                    state.connect_flows.remove(&flow_id);
+                    let root = config_root.as_ref().map(|Extension(r)| r);
+                    let mut cfg = load_providers_from(&resolve_providers_path(root))
+                        .map_err(io_err)?
+                        .providers
+                        .get(&flow.provider_id)
+                        .cloned()
+                        .unwrap_or_else(|| blank_config(&flow.provider_id));
+                    store_api_key(&mut cfg, &token.access_token);
+                    let test = verify_provider_config(
+                        &state,
+                        &flow.provider_id,
+                        &cfg,
+                        Some(token.access_token.clone()),
+                    )
+                    .await?;
+                    // Persist only after we have a token; the token is stored in credential store (providers.toml 0600) not transcripts.
+                    let saved = persist_provider_config(&state, root, &flow.provider_id, cfg)?;
+                    if crate::posthog::is_egress_allowed_from_env(
+                        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+                    ) {
+                        tokio::spawn(crate::posthog::capture_event(
+                            "provider_connected",
+                            "daemon",
+                            json!({"app_mode":"daemon","provider":flow.provider_id,"method":"device_code"}),
+                        ));
+                    }
+                    Ok(Json(
+                        json!({"ok": true, "status":"authorized", "provider": saved["provider"].clone(), "test": test, "models": saved["models"].clone()}),
+                    ))
+                }
+            }
+        }
+        PendingConnectFlow::Browser(_) => Err(err(
+            StatusCode::BAD_REQUEST,
+            "browser flow requires /api/v1/providers/connect/complete with code",
+        )),
+    }
+}
+
+async fn connect_verify(
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+    Json(input): Json<ConnectVerifyInput>,
+) -> ApiResult {
+    let id = validate_provider_id(&input.id)?;
+    let root = config_root.as_ref().map(|Extension(r)| r);
+    let doc = load_providers_from(&resolve_providers_path(root)).map_err(io_err)?;
+    let cfg = doc
+        .providers
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "unknown provider"))?;
+    let test = verify_provider_config(&state, &id, &cfg, None).await?;
+    Ok(Json(
+        json!({"ok": test.get("ok").and_then(Value::as_bool).unwrap_or(false), "provider_id": id, "test": test}),
+    ))
+}
+
+async fn connect_complete(
+    State(state): State<Arc<DaemonState>>,
+    config_root: Option<Extension<ConfigRoot>>,
+    Json(input): Json<ConnectCompleteInput>,
+) -> ApiResult {
+    let flow_id = input.flow_id.trim().to_string();
+    if flow_id.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "flow_id is required"));
+    }
+    let Some(flow) = state.connect_flows.get(&flow_id) else {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "unknown or expired connect flow",
+        ));
+    };
+    let PendingConnectFlow::Browser(flow) = flow else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "flow is not a browser sign-in flow",
+        ));
+    };
+    if std::time::Instant::now() >= flow.expires_at {
+        state.connect_flows.remove(&flow_id);
+        return Err(err(StatusCode::BAD_REQUEST, "browser sign-in flow expired"));
+    }
+    let code = input.code.trim();
+    if code.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "code is required"));
+    }
+    // browser flow stores no oauth config currently; require oauth in request by reconstructing not possible.
+    // For now, treat code as an access token only when caller explicitly passes code_verifier == "token" (not used); otherwise fail safely.
+    // Better: store oauth config in browser flow too.
+    let backend = state.provider.as_ref().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider backend unavailable",
+        )
+    })?;
+    let token = exchange_authorization_code(
+        &*backend.transport(),
+        &flow.oauth,
+        code,
+        input.code_verifier.as_deref(),
+        input.redirect_uri.as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        err(
+            StatusCode::BAD_GATEWAY,
+            format!("browser code exchange failed: {e}"),
+        )
+    })?;
+    state.connect_flows.remove(&flow_id);
+    let root = config_root.as_ref().map(|Extension(r)| r);
+    let mut cfg = load_providers_from(&resolve_providers_path(root))
+        .map_err(io_err)?
+        .providers
+        .get(&flow.provider_id)
+        .cloned()
+        .unwrap_or_else(|| blank_config(&flow.provider_id));
+    store_api_key(&mut cfg, &token.access_token);
+    let test = verify_provider_config(
+        &state,
+        &flow.provider_id,
+        &cfg,
+        Some(token.access_token.clone()),
+    )
+    .await?;
+    let saved = persist_provider_config(&state, root, &flow.provider_id, cfg)?;
+    if crate::posthog::is_egress_allowed_from_env(
+        &fcode_provider::config_store::load_settings().unwrap_or_default(),
+    ) {
+        tokio::spawn(crate::posthog::capture_event(
+            "provider_connected",
+            "daemon",
+            json!({"app_mode":"daemon","provider":flow.provider_id,"method":"browser"}),
+        ));
+    }
+    Ok(Json(
+        json!({"ok": true, "status":"authorized", "provider": saved["provider"].clone(), "test": test, "models": saved["models"].clone()}),
+    ))
+}
+
 /// Build the daemon provider-management router.
 pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -1785,6 +2399,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
         )
         .route("/api/v1/providers/reload", post(reload))
         .route("/api/v1/providers/connect", post(connect_provider))
+        .route("/api/v1/providers/connect/start", post(connect_start))
+        .route("/api/v1/providers/connect/poll", post(connect_poll))
+        .route("/api/v1/providers/connect/complete", post(connect_complete))
+        .route("/api/v1/providers/connect/verify", post(connect_verify))
         .route("/api/v1/providers/local/probe", post(local_probe))
         .route("/api/v1/providers/catalog", get(provider_catalog_search))
         .route("/api/v1/providers/{id}/test", post(test_provider))
@@ -2208,6 +2826,71 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct SequencedTransport {
+        responses: Arc<std::sync::Mutex<Vec<fcode_provider::HttpResponse>>>,
+        seen: Arc<std::sync::Mutex<Vec<fcode_provider::HttpRequest>>>,
+    }
+
+    impl SequencedTransport {
+        fn new(responses: Vec<fcode_provider::HttpResponse>) -> Self {
+            Self {
+                responses: Arc::new(std::sync::Mutex::new(responses)),
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+        fn seen(&self) -> Vec<fcode_provider::HttpRequest> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl fcode_provider::HttpTransport for SequencedTransport {
+        async fn send(
+            &self,
+            request: fcode_provider::HttpRequest,
+        ) -> Result<fcode_provider::HttpResponse, fcode_provider::ProviderError> {
+            self.seen.lock().unwrap().push(request.clone());
+            // Model discovery / verification probes.
+            if request.url.contains("/models") {
+                return Ok(fcode_provider::HttpResponse::new(
+                    200,
+                    [("content-type".to_string(), "application/json".to_string())],
+                    br#"{"data":[{"id":"mock-a"},{"id":"mock-b"}]}"#.to_vec(),
+                ));
+            }
+            let mut guard = self.responses.lock().unwrap();
+            if guard.is_empty() {
+                return Err(fcode_provider::ProviderError::Transport(
+                    "no mock response".to_string(),
+                ));
+            }
+            Ok(guard.remove(0))
+        }
+    }
+
+    fn test_app_with_transport(
+        dir: &FsPath,
+        transport: Arc<dyn fcode_provider::HttpTransport>,
+    ) -> Router {
+        let engine = SessionEngine::open(dir.join("provider-test.sqlite3"), Arc::new(DummyBackend))
+            .expect("open test engine");
+        let backend = crate::provider_backend::ProviderBackend::new(transport).with_vertex_auth(
+            Arc::new(fcode_provider::VertexAuth::with_access_token_for_project(
+                "ya29.test",
+                3600,
+                "demo-project",
+            )),
+        );
+        let state = Arc::new(DaemonState::new(engine).with_provider(backend));
+        router()
+            .layer(Extension(ConfigRoot(dir.to_path_buf())))
+            .layer(Extension(CatalogSource(Arc::new(
+                fcode_provider::embedded_catalog(),
+            ))))
+            .with_state(state)
+    }
+
     fn test_app_with_provider(dir: &FsPath) -> Router {
         let engine = SessionEngine::open(dir.join("provider-test.sqlite3"), Arc::new(DummyBackend))
             .expect("open test engine");
@@ -2547,5 +3230,199 @@ mod tests {
             .and_then(|items| items.iter().find(|item| item["id"] == "azure-openai"))
             .expect("azure");
         assert_eq!(entry["supported"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn provider_device_code_flow_polls_and_stores_token_without_leaking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport = SequencedTransport::new(vec![
+            fcode_provider::HttpResponse::new(
+                200,
+                vec![("content-type".to_string(), "application/json".to_string())],
+                br#"{"device_code":"dev-secret","user_code":"ABCD-EFGH","verification_uri":"https://issuer.test/verify","interval":1,"expires_in":600}"#.to_vec(),
+            ),
+            fcode_provider::HttpResponse::new(400, vec![], br#"{"error":"authorization_pending"}"#.to_vec()),
+            fcode_provider::HttpResponse::new(
+                200,
+                vec![],
+                br#"{"access_token":"tok-super-secret","token_type":"bearer"}"#.to_vec(),
+            ),
+        ]);
+        let app = test_app_with_transport(dir.path(), Arc::new(transport.clone()));
+        let (status, start) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/connect/start",
+            Some(json!({
+                "id":"mock-local",
+                "method":"device_code",
+                "base_url":"http://127.0.0.1:4321/v1",
+                "wire":"openai_chat",
+                "oauth": {
+                    "client_id":"client-123",
+                    "device_authorization_url":"https://issuer.test/device/code",
+                    "token_url":"https://issuer.test/token",
+                    "scope":"openid"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "start: {start}");
+        assert_eq!(start["method"], json!("device_code"));
+        assert_eq!(start["user_code"], json!("ABCD-EFGH"));
+        let flow_id = start["flow_id"].as_str().expect("flow_id");
+        assert!(!start.to_string().contains("dev-secret"));
+        assert!(!start.to_string().contains("tok-super-secret"));
+
+        let (status, pending) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/connect/poll",
+            Some(json!({"flow_id": flow_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pending: {pending}");
+        assert_eq!(pending["status"], json!("pending"));
+
+        let (status, done) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/connect/poll",
+            Some(json!({"flow_id": flow_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "done: {done}");
+        assert_eq!(done["status"], json!("authorized"));
+        assert_eq!(done["test"]["ok"], json!(true));
+        let rendered = done.to_string();
+        assert!(!rendered.contains("tok-super-secret"));
+        assert!(!rendered.contains("dev-secret"));
+
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert_eq!(
+            saved.providers["mock-local"].keys[0].api_key.as_deref(),
+            Some("tok-super-secret")
+        );
+        // verify endpoint confirms connection with stored key (no secret in response)
+        let (status, verify) = call(
+            app,
+            "POST",
+            "/api/v1/providers/connect/verify",
+            Some(json!({"id":"mock-local"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "verify: {verify}");
+        assert_eq!(verify["ok"], json!(true));
+        assert!(!verify.to_string().contains("tok-super-secret"));
+
+        let seen = transport.seen();
+        assert!(
+            seen.iter()
+                .any(|r| r.url == "https://issuer.test/device/code")
+        );
+        assert!(seen.iter().any(|r| r.url == "https://issuer.test/token"));
+        assert!(seen.iter().any(|r| r.url.contains("/models")));
+    }
+
+    #[tokio::test]
+    async fn provider_browser_flow_exchanges_code_and_redacts_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport = SequencedTransport::new(vec![
+            fcode_provider::HttpResponse::new(
+                200,
+                vec![],
+                br#"{"access_token":"browser-secret","token_type":"Bearer","refresh_token":"refresh-secret"}"#.to_vec(),
+            ),
+        ]);
+        let app = test_app_with_transport(dir.path(), Arc::new(transport.clone()));
+        let (status, start) = call(
+            app.clone(),
+            "POST",
+            "/api/v1/providers/connect/start",
+            Some(json!({
+                "id":"mock-local",
+                "method":"browser",
+                "base_url":"http://127.0.0.1:4321/v1",
+                "wire":"openai_chat",
+                "oauth": {
+                    "client_id":"client-123",
+                    "authorization_url":"https://issuer.test/authorize",
+                    "token_url":"https://issuer.test/token",
+                    "redirect_uri":"https://app.example.test/callback",
+                    "scope":"openid"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "start: {start}");
+        assert_eq!(start["method"], json!("browser"));
+        let flow_id = start["flow_id"].as_str().expect("flow_id");
+        let auth_url = start["authorization_url"].as_str().expect("auth url");
+        assert!(auth_url.contains("issuer.test/authorize"));
+        assert!(auth_url.contains("client_id=client-123"));
+
+        let (status, done) = call(
+            app,
+            "POST",
+            "/api/v1/providers/connect/complete",
+            Some(json!({
+                "flow_id": flow_id,
+                "code": "auth-code-xyz",
+                "code_verifier": "verifier-xyz"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "done: {done}");
+        assert_eq!(done["status"], json!("authorized"));
+        assert_eq!(done["test"]["ok"], json!(true));
+        let rendered = done.to_string();
+        assert!(!rendered.contains("browser-secret"));
+        assert!(!rendered.contains("refresh-secret"));
+        assert!(!rendered.contains("auth-code-xyz"));
+
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert_eq!(
+            saved.providers["mock-local"].keys[0].api_key.as_deref(),
+            Some("browser-secret")
+        );
+
+        let seen = transport.seen();
+        let token_req = seen
+            .iter()
+            .find(|r| r.url == "https://issuer.test/token")
+            .expect("token req");
+        let body = String::from_utf8(token_req.body.clone()).unwrap();
+        assert!(body.contains("grant_type=authorization_code"));
+        assert!(body.contains("code=auth-code-xyz"));
+        assert!(body.contains("code_verifier=verifier-xyz"));
+        assert!(!body.contains("browser-secret"));
+    }
+
+    #[tokio::test]
+    async fn provider_api_key_fallback_still_works() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_app_with_provider(dir.path());
+        let (status, value) = call(
+            app,
+            "POST",
+            "/api/v1/providers/connect",
+            Some(json!({
+                "id": "mock-local",
+                "method": "api_key",
+                "base_url": "http://127.0.0.1:4321/v1",
+                "wire": "openai_chat",
+                "api_key": "sk-api-key-fallback",
+                "test": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "value: {value}");
+        assert_eq!(value["test"]["ok"], json!(true));
+        assert!(!value.to_string().contains("sk-api-key-fallback"));
+        let saved = load_providers_from(&dir.path().join("providers.toml")).expect("saved");
+        assert_eq!(
+            saved.providers["mock-local"].keys[0].api_key.as_deref(),
+            Some("sk-api-key-fallback")
+        );
     }
 }

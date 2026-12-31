@@ -15,6 +15,7 @@ pub mod capabilities;
 pub mod catalog;
 pub mod config;
 pub mod config_store;
+pub mod connect;
 pub mod dialects;
 pub mod driver;
 pub mod error;
@@ -72,6 +73,12 @@ pub use sse::{
 };
 pub use transport::{HttpRequest, HttpResponse, HttpTransport};
 pub use vertex::{AdcCredential, VertexAuth, vertex_url};
+
+pub use connect::{
+    ConnectMethod, DeviceAuthorization, DevicePoll, OAuthConfig, OAuthToken,
+    exchange_authorization_code, poll_device_token, redact_secret, safe_connect_status,
+    start_device_authorization, supported_methods,
+};
 pub use wire::{
     ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, FunctionCall, FunctionDefinition,
     MAX_REQUEST_BYTES, ToolCall, ToolDefinition, Usage,

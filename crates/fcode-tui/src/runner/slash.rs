@@ -786,41 +786,146 @@ pub(super) fn dispatch_slash(
         }
         "/connect" => match parse_connect_args(rest) {
             Err(error) => state.set_status(format!(
-                "connect: {error} · usage: /connect <id> --key <api-key> [--base-url <url>] [--wire <wire>] [--models a,b]"
+                "connect: {error} · usage: /connect <id> [--method api_key|device_code|browser] [--key <api-key>] [--flow <id> --code <code>]"
             )),
             Ok(args) => {
                 if let Some(id) = args.id.clone() {
-                    let body = connect_request_body(&args)?;
-                    match runtime.block_on(client.connect_provider(body)) {
-                        Ok(res) => {
-                            let ok = res["test"]["ok"].as_bool().unwrap_or(false);
-                            state.push_system(format!(
-                                "connect `{id}` · test {} · {}",
-                                if ok { "passed" } else { "failed" },
-                                if ok {
-                                    format!(
-                                        "{} model(s)",
-                                        res["test"]["models_count"].as_u64().unwrap_or(0)
-                                    )
-                                } else {
-                                    res["test"]["error"]
-                                        .as_str()
-                                        .unwrap_or("unknown error")
-                                        .to_string()
-                                }
-                            ));
-                            state.set_status(format!(
-                                "provider `{id}` {}",
-                                if ok {
-                                    "connected"
-                                } else {
-                                    "saved (test failed)"
-                                }
-                            ));
+                    let method = args.method.as_deref().unwrap_or("api_key").to_ascii_lowercase();
+                    if let (Some(flow_id), Some(code)) = (args.flow_id.clone(), args.code.clone()) {
+                        let body = json!({
+                            "flow_id": flow_id,
+                            "code": code,
+                            "code_verifier": args.code_verifier.clone(),
+                        });
+                        match runtime.block_on(client.connect_complete(body)) {
+                            Ok(res) => {
+                                let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+                                state.push_system(format!(
+                                    "connect `{id}` · browser sign-in {} · {}",
+                                    if ok { "verified" } else { "saved (test failed)" },
+                                    res["test"]["error"].as_str().unwrap_or("ok")
+                                ));
+                                state.set_status(format!("provider `{id}` {}", if ok { "connected" } else { "saved" }));
+                            }
+                            Err(error) => {
+                                state.push_system(format!("connect failed: {error}"));
+                                state.set_status("connect failed");
+                            }
                         }
-                        Err(error) => {
-                            state.push_system(format!("connect failed: {error}"));
-                            state.set_status("connect failed");
+                    } else if method == "device_code" || method == "device" {
+                        let start = json!({
+                            "id": id,
+                            "method": "device_code",
+                            "base_url": args.base_url.clone(),
+                            "wire": args.wire.clone(),
+                        });
+                        match runtime.block_on(client.connect_start(start)) {
+                            Ok(started) => {
+                                let flow_id = started["flow_id"].as_str().unwrap_or_default().to_string();
+                                let user_code = started["user_code"].as_str().unwrap_or("");
+                                let uri = started["verification_uri_complete"]
+                                    .as_str()
+                                    .or_else(|| started["verification_uri"].as_str())
+                                    .unwrap_or("");
+                                let interval = started["interval"].as_u64().unwrap_or(5).max(1);
+                                state.push_system(format!(
+                                    "connect `{id}` · device code sign-in\n  code: {user_code}\n  verify: {uri}\n  flow: {flow_id}\nComplete verification in any browser (works over SSH), then wait; fcode is polling."
+                                ));
+                                state.set_status(format!("device sign-in pending · code {user_code}"));
+                                // Poll synchronously so the command completes with a confirmed connection.
+                                let poll_client = client.clone();
+                                let poll_id = id.clone();
+                                let poll_flow = flow_id.clone();
+                                let outcome = runtime.block_on(async move {
+                                    let mut wait = interval;
+                                    loop {
+                                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                                        let res = poll_client.connect_poll(json!({"flow_id": poll_flow})).await;
+                                        match res {
+                                            Ok(v) if v["status"].as_str() == Some("authorized") => return Ok(v),
+                                            Ok(v) if v["status"].as_str() == Some("pending") || v["status"].as_str() == Some("slow_down") => {
+                                                wait = v["interval"].as_u64().unwrap_or(wait).max(1);
+                                            }
+                                            Ok(v) => return Err(v["error"].as_str().unwrap_or("authorization did not complete").to_string()),
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
+                                });
+                                match outcome {
+                                    Ok(res) => {
+                                        let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+                                        state.push_system(format!(
+                                            "connect `{poll_id}` · device sign-in {} · {}",
+                                            if ok { "verified" } else { "saved (test failed)" },
+                                            if ok { format!("{} model(s)", res["test"]["models_count"].as_u64().unwrap_or(0)) } else { res["test"]["error"].as_str().unwrap_or("verification failed").to_string() }
+                                        ));
+                                        state.set_status(format!("provider `{poll_id}` {}", if ok { "connected" } else { "saved" }));
+                                    }
+                                    Err(error) => {
+                                        state.push_system(format!("connect failed: {error}"));
+                                        state.set_status("connect failed");
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                state.push_system(format!("connect failed: {error}"));
+                                state.set_status("connect failed");
+                            }
+                        }
+                    } else if method == "browser" || method == "pkce" || method == "oauth_browser" {
+                        let start = json!({
+                            "id": id,
+                            "method": "browser",
+                            "base_url": args.base_url.clone(),
+                            "wire": args.wire.clone(),
+                        });
+                        match runtime.block_on(client.connect_start(start)) {
+                            Ok(started) => {
+                                let flow_id = started["flow_id"].as_str().unwrap_or_default();
+                                let auth_url = started["authorization_url"].as_str().unwrap_or("");
+                                state.push_system(format!(
+                                    "connect `{id}` · browser sign-in\n  open: {auth_url}\n  flow: {flow_id}\nAfter authorizing, paste the code: `/connect {id} --flow {flow_id} --code <CODE>`\nTokens are stored only in the local credential store."
+                                ));
+                                state.set_status("browser sign-in started · complete in browser then paste code");
+                            }
+                            Err(error) => {
+                                state.push_system(format!("connect failed: {error}"));
+                                state.set_status("connect failed");
+                            }
+                        }
+                    } else {
+                        let body = connect_request_body(&args)?;
+                        match runtime.block_on(client.connect_provider(body)) {
+                            Ok(res) => {
+                                let ok = res["test"]["ok"].as_bool().unwrap_or(false);
+                                state.push_system(format!(
+                                    "connect `{id}` · test {} · {}",
+                                    if ok { "passed" } else { "failed" },
+                                    if ok {
+                                        format!(
+                                            "{} model(s)",
+                                            res["test"]["models_count"].as_u64().unwrap_or(0)
+                                        )
+                                    } else {
+                                        res["test"]["error"]
+                                            .as_str()
+                                            .unwrap_or("unknown error")
+                                            .to_string()
+                                    }
+                                ));
+                                state.set_status(format!(
+                                    "provider `{id}` {}",
+                                    if ok {
+                                        "connected"
+                                    } else {
+                                        "saved (test failed)"
+                                    }
+                                ));
+                            }
+                            Err(error) => {
+                                state.push_system(format!("connect failed: {error}"));
+                                state.set_status("connect failed");
+                            }
                         }
                     }
                 } else {
@@ -840,7 +945,7 @@ pub(super) fn dispatch_slash(
                     };
                     state.push_system(text.text);
                     state.set_status(format!(
-                        "connect · {} of {} provider(s) · `/connect <id> --key <api-key>` connects one",
+                        "connect · {} of {} provider(s) · `/connect <id> --key <api-key>` or `--method device_code|browser`",
                         text.shown, text.total
                     ));
                 }
@@ -2139,20 +2244,32 @@ fn on_off(value: bool) -> &'static str {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ConnectArgs {
     id: Option<String>,
+    method: Option<String>,
     api_key: Option<String>,
     key_env: Option<String>,
     base_url: Option<String>,
     wire: Option<String>,
     models: Vec<String>,
+    flow_id: Option<String>,
+    code: Option<String>,
+    code_verifier: Option<String>,
 }
 
-/// Parse `/connect [id] --key <key> [--key-env <ENV>] [--base-url <url>]
-/// [--wire <wire>] [--models a,b]`.
+/// Parse `/connect [id] [--method <api_key|device_code|browser>] ...`.
+/// Browser/code completion: `/connect <id> --flow <flow_id> --code <code> [--code-verifier <v>]`.
 fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
     let mut args = ConnectArgs::default();
     let mut tokens = rest.split_whitespace();
     while let Some(token) = tokens.next() {
         match token {
+            "--method" => {
+                args.method = Some(
+                    tokens
+                        .next()
+                        .ok_or("--method requires a value")?
+                        .to_string(),
+                );
+            }
             "--key" | "--api-key" => {
                 args.api_key = Some(tokens.next().ok_or("--key requires a value")?.to_string());
             }
@@ -2189,6 +2306,20 @@ fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
                     return Err("--models requires at least one model".to_string());
                 }
             }
+            "--flow" | "--flow-id" => {
+                args.flow_id = Some(tokens.next().ok_or("--flow requires a value")?.to_string());
+            }
+            "--code" => {
+                args.code = Some(tokens.next().ok_or("--code requires a value")?.to_string());
+            }
+            "--code-verifier" => {
+                args.code_verifier = Some(
+                    tokens
+                        .next()
+                        .ok_or("--code-verifier requires a value")?
+                        .to_string(),
+                );
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option `{other}`"));
             }
@@ -2208,9 +2339,15 @@ fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
             || args.key_env.is_some()
             || args.base_url.is_some()
             || args.wire.is_some()
+            || args.method.is_some()
+            || args.flow_id.is_some()
+            || args.code.is_some()
             || !args.models.is_empty())
     {
         return Err("provider id is required before options".to_string());
+    }
+    if args.code.is_some() && args.flow_id.is_none() {
+        return Err("--code requires --flow <flow_id>".to_string());
     }
     Ok(args)
 }
@@ -2218,6 +2355,9 @@ fn parse_connect_args(rest: &str) -> Result<ConnectArgs, String> {
 fn connect_request_body(args: &ConnectArgs) -> Result<Value, String> {
     let id = args.id.as_deref().ok_or("missing provider id")?;
     let mut body = json!({"id": id, "test": true});
+    if let Some(method) = &args.method {
+        body["method"] = json!(method);
+    }
     if let Some(key) = &args.api_key {
         body["api_key"] = json!(key);
     }
