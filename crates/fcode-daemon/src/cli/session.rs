@@ -326,7 +326,11 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
         }
     }
     let mut after = 0u64;
-    let prompt_path = format!("/api/v1/sessions/{session}/prompt");
+    let session_path = format!(
+        "/api/v1/sessions/{}",
+        path_segment(&session).map_err(run_error)?
+    );
+    let prompt_path = format!("{session_path}/prompt");
     let mut prompt_body = json!({"text": options.prompt});
     if let Some(max_steps) = options.max_steps {
         prompt_body["max_steps"] = json!(max_steps);
@@ -346,16 +350,10 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
     print_events(&api, &session, &mut after, options.output, &locale)
         .await
         .map_err(run_error)?;
-    let snapshot = api
-        .get(&format!("/api/v1/sessions/{session}"))
-        .await
-        .map_err(run_error)?;
+    let snapshot = api.get(&session_path).await.map_err(run_error)?;
     // Best-effort cumulative spend readout; the same total the session cap
     // enforces, reconstructed by the daemon from the journal.
-    let spend = api
-        .get(&format!("/api/v1/sessions/{session}/spend"))
-        .await
-        .ok();
+    let spend = api.get(&format!("{session_path}/spend")).await.ok();
     let (reasoning, usage) = last_assistant(&snapshot);
     let stop = outcome["stop"].as_str().unwrap_or("completed").to_string();
     match options.output {
@@ -442,7 +440,8 @@ async fn print_events_to<W: std::io::Write>(
     loop {
         let response = api
             .get(&format!(
-                "/api/v1/sessions/{session}/events?after_seq={after}&limit={PAGE_SIZE}"
+                "/api/v1/sessions/{}/events?after_seq={after}&limit={PAGE_SIZE}",
+                path_segment(session)?
             ))
             .await?;
         let Some(events) = response["events"].as_array() else {
@@ -605,7 +604,9 @@ pub(super) async fn cmd_swarm(mut args: Vec<String>) -> Result<(), String> {
     }
     let mut after = 0u64;
     loop {
-        let view = api.get(&format!("/api/v1/swarms/{swarm_id}")).await?;
+        let view = api
+            .get(&format!("/api/v1/swarms/{}", path_segment(&swarm_id)?))
+            .await?;
         if let Some(events) = view["events"].as_array() {
             for event in events {
                 let seq = event["seq"].as_u64().unwrap_or(after);
@@ -868,7 +869,8 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
                 let mut in_round = 0;
                 for item in items["items"].as_array().into_iter().flatten() {
                     if let Some(id) = item["id"].as_str() {
-                        api.delete(&format!("/api/v1/memory/{id}")).await?;
+                        api.delete(&format!("/api/v1/memory/{}", path_segment(id)?))
+                            .await?;
                         in_round += 1;
                     }
                 }

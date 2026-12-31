@@ -325,7 +325,7 @@ async fn toggle_plugin(
             }
         }
         let action = if enabled { "enable" } else { "disable" };
-        let path = format!("/api/v1/plugins/{}/{action}", urlencode(name));
+        let path = format!("/api/v1/plugins/{}/{action}", path_segment(name)?);
         match api.post(&path, json!({})).await {
             Ok(_) => return Ok(PluginToggleOutcome::Daemon),
             Err(error) if error.contains("plugin resource not found") => {
@@ -447,7 +447,10 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
             run_async(async move {
                 let api = ensure_daemon().await?;
                 let res = api
-                    .post(&format!("/api/v1/plugins/{name}/reload"), json!({}))
+                    .post(
+                        &format!("/api/v1/plugins/{}/reload", path_segment(&name)?),
+                        json!({}),
+                    )
                     .await?;
                 println!(
                     "{}",
@@ -471,7 +474,7 @@ pub(super) fn cmd_plugins(mut args: Vec<String>) -> Result<(), String> {
                 let api = ensure_daemon().await?;
                 let res = api
                     .post(
-                        &format!("/api/v1/plugins/{name}/execute"),
+                        &format!("/api/v1/plugins/{}/execute", path_segment(&name)?),
                         json!({ "command": cmd, "cwd": cwd_str, "args": extra }),
                     )
                     .await?;
