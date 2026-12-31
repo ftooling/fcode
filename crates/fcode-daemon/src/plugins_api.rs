@@ -1188,6 +1188,12 @@ pub(crate) async fn run_plugin_command_bounded(
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
     }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "PATHEXT", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     command.args(&definition.args).args(&args);
     #[cfg(unix)]
     command.process_group(0);
@@ -2560,23 +2566,9 @@ source_command = "status_json"
         assert!(!runtime.service_registry().has("svc_b"));
     }
 
-    const PACK_MANIFEST: &str = r##"
-name = "demo"
-version = "0.2.0"
-description = "Demo vertical"
-capabilities = ["commands.register", "process", "ui.panels", "ui.settings", "vertical.mode"]
-
-[vertical]
-id = "demo"
-display_name = "Demo Vertical"
-accent_hex = "#E5484D"
-default_mode = "focus"
-
-[[modes]]
-id = "focus"
-slash_command = "/demo"
-label = "Demo"
-
+    // `echo` is a standalone binary on Unix but a `cmd.exe` builtin on Windows.
+    #[cfg(not(windows))]
+    const PACK_COMMANDS: &str = r##"
 [[commands]]
 name = "status_json"
 description = "Status"
@@ -2594,7 +2586,48 @@ name = "broken_status"
 description = "Broken status"
 executable = "echo"
 args = ["not-json"]
+"##;
 
+    #[cfg(windows)]
+    const PACK_COMMANDS: &str = r##"
+[[commands]]
+name = "status_json"
+description = "Status"
+executable = "powershell"
+args = ["-NoProfile", "-NonInteractive", "-Command", "$j = @{ text = 'healthy' } | ConvertTo-Json -Compress; Write-Output $j"]
+
+[[commands]]
+name = "run"
+description = "Run guided"
+executable = "cmd"
+args = ["/D", "/C", "echo", "guided"]
+
+[[commands]]
+name = "broken_status"
+description = "Broken status"
+executable = "cmd"
+args = ["/D", "/C", "echo", "not-json"]
+"##;
+
+    const PACK_MANIFEST_HEADER: &str = r##"
+name = "demo"
+version = "0.2.0"
+description = "Demo vertical"
+capabilities = ["commands.register", "process", "ui.panels", "ui.settings", "vertical.mode"]
+
+[vertical]
+id = "demo"
+display_name = "Demo Vertical"
+accent_hex = "#E5484D"
+default_mode = "focus"
+
+[[modes]]
+id = "focus"
+slash_command = "/demo"
+label = "Demo"
+"##;
+
+    const PACK_MANIFEST_FOOTER: &str = r##"
 [[status_pills]]
 id = "static"
 label = "Static"
@@ -2656,6 +2689,10 @@ actions = [
 ]
 "##;
 
+    fn pack_manifest() -> String {
+        format!("{PACK_MANIFEST_HEADER}{PACK_COMMANDS}{PACK_MANIFEST_FOOTER}")
+    }
+
     fn pack_app(tmp: &FsPath, manifest: &str) -> Router {
         let plugins_root = tmp.join("plugins");
         let plugin_dir = plugins_root.join("demo");
@@ -2697,7 +2734,7 @@ actions = [
     #[tokio::test]
     async fn status_pills_evaluate_static_and_command_sources_fail_closed() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = pack_app(tmp.path(), PACK_MANIFEST);
+        let app = pack_app(tmp.path(), &pack_manifest());
         let (status, body) = send_json(
             app.clone(),
             "GET",
@@ -2740,7 +2777,7 @@ actions = [
     #[tokio::test]
     async fn pack_settings_read_write_validate_and_persist() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = pack_app(tmp.path(), PACK_MANIFEST);
+        let app = pack_app(tmp.path(), &pack_manifest());
 
         let (status, initial) =
             send_json(app.clone(), "GET", "/api/v1/verticals/demo/settings", None).await;
@@ -2826,7 +2863,7 @@ actions = [
         assert_eq!(patched["values"]["retries"], json!(3));
 
         // A fresh router sees the same values from disk.
-        let restarted = pack_app(tmp.path(), PACK_MANIFEST);
+        let restarted = pack_app(tmp.path(), &pack_manifest());
         let (status, reloaded) =
             send_json(restarted, "GET", "/api/v1/verticals/demo/settings", None).await;
         assert_eq!(status, StatusCode::OK, "body: {reloaded}");
@@ -2838,7 +2875,7 @@ actions = [
     #[tokio::test]
     async fn guided_action_fields_validate_and_build_named_arguments() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = pack_app(tmp.path(), PACK_MANIFEST);
+        let app = pack_app(tmp.path(), &pack_manifest());
         let cwd = tmp.path().to_string_lossy().into_owned();
 
         let (status, rejected) = send_json(
