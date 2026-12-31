@@ -61,17 +61,24 @@ const version = process.argv[3];
 const currentTag = `v${version}`;
 const args = process.argv.slice(4);
 
-const ARCHIVE_EXTENSIONS = String.raw`(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip)`;
+const ARCHIVE_EXTENSIONS = String.raw`(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip|deb|AppImage|rpm|pkg|msi)`;
 const TARGET_SUFFIX = String.raw`-(?:x86_64|aarch64)-(?:unknown-linux-gnu|apple-darwin|pc-windows-msvc)(?![0-9A-Za-z_-])`;
 const ARCHIVE_SUFFIX = String.raw`\.${ARCHIVE_EXTENSIONS}(?![0-9A-Za-z])`;
-const VERSION_BOUNDARY = String.raw`(?=${TARGET_SUFFIX}|${ARCHIVE_SUFFIX}|(?![0-9A-Za-z-]|\.[0-9A-Za-z]))`;
+const ARCHIVE_SUFFIX_AT_END_RE = new RegExp(String.raw`(?:${ARCHIVE_SUFFIX})$`);
+const VERSION_BOUNDARY = String.raw`(?=${TARGET_SUFFIX}|(?![0-9A-Za-z-]|\.[0-9A-Za-z]))`;
 const PRERELEASE_ID = String.raw`(?:[0-9A-Za-z]|(?!${TARGET_SUFFIX})-)+`;
-const VERSION_CORE = String.raw`\d+\.\d+\.\d+(?:(?!${TARGET_SUFFIX})-${PRERELEASE_ID}(?:(?!${ARCHIVE_SUFFIX})\.${PRERELEASE_ID})*)?`;
+const VERSION_CORE = String.raw`\d+\.\d+\.\d+(?:(?!${TARGET_SUFFIX})-${PRERELEASE_ID}(?:\.${PRERELEASE_ID})*)?(?:${ARCHIVE_SUFFIX})?`;
 const VERSION_RE = new RegExp(String.raw`(?<![0-9A-Za-z])v(${VERSION_CORE})${VERSION_BOUNDARY}`, 'g');
 const UNPREFIXED_FCODE_VERSION_RE = new RegExp(
   String.raw`(?<=\bfcode[ _-])(${VERSION_CORE})${VERSION_BOUNDARY}`,
   'gi',
 );
+const RUNTIME_NAME = String.raw`(?:node(?:\.js)?|nodejs|rust(?:c)?|python3?|go(?:lang)?|deno|bun|npm|pnpm|yarn|git|tauri|webview2|cargo|typescript|vite|vue(?:press)?|vitepress|webkitgtk|gtk|docker|dotnet|java|jdk|jre|ruby|php|perl|cmake|ninja|clang|gcc|llvm|msvc|bash|zsh|powershell|windows|macos|linux|ubuntu|debian|fedora|android|ios)`;
+const RUNTIME_REQUIREMENT_BEFORE_RE = new RegExp(
+  String.raw`(?:^|[^0-9A-Za-z_.-])${RUNTIME_NAME}(?:\s*(?:(?:version|lts|minimum|min|at least)\b|>=?|<=?|~|\^|=|@|\(|\[|:|,|\|))*\s*$`,
+  'i',
+);
+const TOKEN_DELIMITERS = /[\s"'\x60<>()\[\]{}]/;
 
 function fail(message) {
   console.error(`VERSION_PARITY_FAIL: ${message}`);
@@ -89,14 +96,52 @@ function readRequired(file) {
   }
 }
 
+function surroundingTokenBounds(line, start, end) {
+  let left = start;
+  while (left > 0 && !TOKEN_DELIMITERS.test(line[left - 1])) left -= 1;
+  let right = end;
+  while (right < line.length && !TOKEN_DELIMITERS.test(line[right])) right += 1;
+  while (right > end && /[.,;:!?]/.test(line[right - 1])) right -= 1;
+  return { left, right };
+}
+
+function isArchiveFilenameContext(line, start, end) {
+  const bounds = surroundingTokenBounds(line, start, end);
+  const prefix = line.slice(bounds.left, start);
+  if (/\/releases\/tag\//.test(prefix)) return false;
+  const downloadMarker = '/releases/download/';
+  const downloadIndex = prefix.lastIndexOf(downloadMarker);
+  if (downloadIndex !== -1) {
+    return prefix.slice(downloadIndex + downloadMarker.length).includes('/');
+  }
+  const token = line.slice(bounds.left, bounds.right);
+  if (token.includes('/')) return true;
+  return /[A-Za-z0-9][-_]$/.test(prefix);
+}
+
+function normalizeArchiveSuffix(core, line, start, end) {
+  const suffixMatch = ARCHIVE_SUFFIX_AT_END_RE.exec(core);
+  if (!suffixMatch || !isArchiveFilenameContext(line, start, end)) {
+    return { core, end };
+  }
+  const trimmed = core.slice(0, core.length - suffixMatch[0].length);
+  return { core: trimmed, end: end - (core.length - trimmed.length) };
+}
+
+function isDependencyRequirementVersion(line, start) {
+  return RUNTIME_REQUIREMENT_BEFORE_RE.test(line.slice(0, start));
+}
+
 function versionTokens(line) {
   const out = [];
   for (const pattern of [VERSION_RE, UNPREFIXED_FCODE_VERSION_RE]) {
     pattern.lastIndex = 0;
     let match;
     while ((match = pattern.exec(line)) !== null) {
-      const tag = pattern === VERSION_RE ? match[0] : `v${match[1]}`;
-      out.push({ tag, start: match.index, end: match.index + match[0].length });
+      const core = pattern === VERSION_RE ? match[1] : match[0];
+      const normalized = normalizeArchiveSuffix(core, line, match.index, match.index + match[0].length);
+      if (isDependencyRequirementVersion(line, match.index)) continue;
+      out.push({ tag: `v${normalized.core}`, start: match.index, end: normalized.end });
     }
   }
   out.sort((left, right) => left.start - right.start);
