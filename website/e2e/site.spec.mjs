@@ -18,6 +18,18 @@ const RELEASES = JSON.parse(
 );
 const LATEST_RELEASE = RELEASES.releases?.[0];
 const LATEST_VERSION = LATEST_RELEASE?.version;
+const WORKSPACE_VERSION = (() => {
+  const cargo = readFileSync(new URL("../../Cargo.toml", import.meta.url), "utf8");
+  const packageSection = cargo.split(/^\[/m).find((section) => section.startsWith("workspace.package]"));
+  const versionMatch = packageSection && /^version\s*=\s*"([^"]+)"/m.exec(packageSection);
+  if (!versionMatch) throw new Error("could not read [workspace.package].version from Cargo.toml");
+  return versionMatch[1];
+})();
+const CURRENT_TAG = `v${WORKSPACE_VERSION}`;
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Require a complete version token while still allowing punctuation and
+// suffixes such as "v1.2.3'da".
+const exactVersion = (version) => new RegExp(`${escapeRegExp(version)}(?![0-9A-Za-z-]|\\.[0-9A-Za-z])`);
 const DOC_PATHS = [
   "",
   "getting-started",
@@ -618,7 +630,7 @@ test("hero media sits right of copy on desktop, below install on phones, and hon
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
-test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.1.0 freshness", async ({ page, request }) => {
+test(`docs navbar, wordmark reveal, brand tokens, theme toggle, and ${CURRENT_TAG} freshness`, async ({ page, request }) => {
   const tracker = trackPage(page);
   await page.goto(`${BASE}getting-started`, { waitUntil: "networkidle" });
 
@@ -716,7 +728,7 @@ test("docs navbar, wordmark reveal, brand tokens, theme toggle, and v1.1.0 fresh
   for (const path of ["", "getting-started", "standards", "benchmarks", "extensions", "swarm"]) {
     await page.goto(path ? `${BASE}${path}` : BASE, { waitUntil: "networkidle" });
     const bodyText = await page.locator("body").innerText();
-    expect(bodyText, `${path || "home"} contains v1.1.0`).toContain("v1.1.0");
+    expect(bodyText, `${path || "home"} contains ${CURRENT_TAG}`).toMatch(exactVersion(CURRENT_TAG));
     expect(bodyText, `${path || "home"} contains stale v1.0.5`).not.toMatch(/\bv?1\.0\.5\b/);
     expect(await brokenImages(page), `${path || "home"} broken images`).toEqual([]);
   }
@@ -933,7 +945,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       expect(response.status(), `${url} status`).toBeLessThan(400);
       const html = await response.text();
       expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(html, `${url} current v1.1.0 marker`).toContain("1.1.0");
+      expect(html, `${url} current ${CURRENT_TAG} marker`).toMatch(exactVersion(WORKSPACE_VERSION));
       for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
         const value = match[1];
         if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
@@ -955,7 +967,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       await expectNoOverflow(page, `${url} desktop`);
       const text = await page.locator("body").innerText();
       expect(text, `${url} stale v1.0.5 text`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(text, `${url} current v1.1.0 text`).toContain("v1.1.0");
+      expect(text, `${url} current ${CURRENT_TAG} text`).toMatch(exactVersion(CURRENT_TAG));
     }
   }
   for (const file of DEMO_FILES) {
