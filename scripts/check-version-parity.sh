@@ -62,8 +62,11 @@ const currentTag = `v${version}`;
 const args = process.argv.slice(4);
 
 const ARCHIVE_EXTENSIONS = String.raw`(?:tar\.(?:gz|xz|bz2|zst)|tgz|zip)`;
-const VERSION_BOUNDARY = String.raw`(?![0-9A-Za-z-]|\.(?!${ARCHIVE_EXTENSIONS}(?![0-9A-Za-z]))[0-9A-Za-z])`;
-const VERSION_CORE = String.raw`\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?`;
+const TARGET_SUFFIX = String.raw`-(?:x86_64|aarch64)-(?:unknown-linux-gnu|apple-darwin|pc-windows-msvc)(?![0-9A-Za-z_-])`;
+const ARCHIVE_SUFFIX = String.raw`\.${ARCHIVE_EXTENSIONS}(?![0-9A-Za-z])`;
+const VERSION_BOUNDARY = String.raw`(?=${TARGET_SUFFIX}|${ARCHIVE_SUFFIX}|(?![0-9A-Za-z-]|\.[0-9A-Za-z]))`;
+const PRERELEASE_ID = String.raw`(?:[0-9A-Za-z]|(?!${TARGET_SUFFIX})-)+`;
+const VERSION_CORE = String.raw`\d+\.\d+\.\d+(?:(?!${TARGET_SUFFIX})-${PRERELEASE_ID}(?:(?!${ARCHIVE_SUFFIX})\.${PRERELEASE_ID})*)?`;
 const VERSION_RE = new RegExp(String.raw`(?<![0-9A-Za-z])v(${VERSION_CORE})${VERSION_BOUNDARY}`, 'g');
 const UNPREFIXED_FCODE_VERSION_RE = new RegExp(
   String.raw`(?<=\bfcode[ _-])(${VERSION_CORE})${VERSION_BOUNDARY}`,
