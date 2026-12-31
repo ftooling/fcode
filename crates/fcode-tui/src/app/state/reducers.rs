@@ -116,19 +116,19 @@ impl AppState {
         let summary_is_current = summary["last_seq"]
             .as_u64()
             .is_none_or(|seq| seq >= self.last_seq);
-        if summary_is_current {
-            if let Some(status) = summary["verification_status"]
+        if summary_is_current
+            && let Some(status) = summary["verification_status"]
                 .as_str()
                 .or_else(|| summary["verificationStatus"].as_str())
-            {
-                self.verification_status = normalize_verification_status(status);
-            }
-            if let Some(checks) = summary["verification_checks"]
-                .as_array()
-                .or_else(|| summary["verificationChecks"].as_array())
-            {
-                self.verification_checks = parse_verification_checks(checks);
-            }
+        {
+            self.verification_status = normalize_verification_status(status);
+            let checks = summary
+                .get("verification_checks")
+                .or_else(|| summary.get("verificationChecks"))
+                .and_then(Value::as_array);
+            self.verification_checks = checks.map_or_else(Vec::new, |checks| {
+                parse_verification_checks(checks.as_slice())
+            });
         }
     }
 
@@ -1771,6 +1771,32 @@ mod tests {
                 .text
                 .contains("verification · not checked")
         );
+    }
+
+    #[test]
+    fn current_summary_clears_stale_checks_when_list_is_omitted() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            verification_status: "failed".to_string(),
+            verification_checks: vec![VerificationCheckView {
+                name: "tests".to_string(),
+                program: "cargo".to_string(),
+                args: vec!["test".to_string()],
+                passed: false,
+                duration_ms: 10,
+                output: "old failure".to_string(),
+            }],
+            last_seq: 5,
+            ..AppState::default()
+        };
+
+        state.apply_summary(&serde_json::json!({
+            "last_seq": 6,
+            "verification_status": "not_checked"
+        }));
+
+        assert_eq!(state.verification_status, "not_checked");
+        assert!(state.verification_checks.is_empty());
     }
 
     #[test]

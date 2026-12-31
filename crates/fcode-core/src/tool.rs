@@ -149,6 +149,7 @@ pub trait ToolDispatcher: Send + Sync + 'static {
         &self,
         _session_id: SessionId,
         _cwd: &std::path::Path,
+        _session_workspace_root: &std::path::Path,
         spec: &VerificationCheckSpec,
     ) -> Result<VerificationCheckResult, CoreError> {
         Err(CoreError::Backend(format!(

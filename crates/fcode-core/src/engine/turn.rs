@@ -659,6 +659,7 @@ impl SessionEngine {
                     None => Ok(PathBuf::from(&summary.cwd)),
                 };
                 let mut results = Vec::with_capacity(verification_specs.len());
+                let mut blocked_without_retry = false;
                 for spec in &verification_specs {
                     if gate.is_cancelled() {
                         self.finalize_cancelled(session_id, turn_id, &state)?;
@@ -682,7 +683,13 @@ impl SessionEngine {
                             output_cap,
                         ),
                         (Some(dispatcher), Ok(bound_cwd)) => {
-                            let check = dispatcher.verify_check(session_id, bound_cwd, spec);
+                            let workspace_root = PathBuf::from(&summary.cwd);
+                            let check = dispatcher.verify_check(
+                                session_id,
+                                bound_cwd,
+                                workspace_root.as_path(),
+                                spec,
+                            );
                             tokio::pin!(check);
                             let outcome = tokio::select! {
                                 biased;
@@ -709,19 +716,27 @@ impl SessionEngine {
                                         bound_verification_output(&result.output, output_cap);
                                     result
                                 }
-                                Some(Err(error)) => failed_verification_result(
-                                    spec,
-                                    format!("verification check could not run: {error}"),
-                                    output_cap,
-                                ),
+                                Some(Err(error)) => {
+                                    if matches!(error, CoreError::ToolPolicyDenied(_)) {
+                                        blocked_without_retry = true;
+                                    }
+                                    failed_verification_result(
+                                        spec,
+                                        format!("verification check could not run: {error}"),
+                                        output_cap,
+                                    )
+                                }
                             }
                         }
-                        (None, _) => failed_verification_result(
-                            spec,
-                            "verification check could not run: no tool dispatcher is configured"
-                                .to_string(),
-                            output_cap,
-                        ),
+                        (None, _) => {
+                            blocked_without_retry = true;
+                            failed_verification_result(
+                                spec,
+                                "verification check could not run: no tool dispatcher is configured"
+                                    .to_string(),
+                                output_cap,
+                            )
+                        }
                     };
                     results.push(result);
                 }
@@ -747,7 +762,7 @@ impl SessionEngine {
                 }
                 let retry_allowed = verification_attempt < verification_max_attempts;
                 let step_room = round + 1 < step_limit;
-                if retry_allowed && step_room {
+                if retry_allowed && step_room && !blocked_without_retry {
                     // A failed check that still has retry budget triggers
                     // another provider call, so the accumulated spend must be
                     // within both caps before that call starts.
@@ -1633,16 +1648,40 @@ fn cancelled_outcome(
     }
 }
 
+fn truncate_utf8_prefix(text: &str, max_len: usize) -> &str {
+    let mut end = max_len.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn truncate_utf8_suffix(text: &str, max_len: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_len);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn bound_verification_output(output: &str, cap: usize) -> String {
+    const MARKER: &str = "\n… output truncated";
     if output.len() <= cap {
         return output.to_string();
     }
-    let mut end = cap;
-    while end > 0 && !output.is_char_boundary(end) {
-        end -= 1;
+    if cap == 0 {
+        return String::new();
     }
-    let mut bounded = output[..end].to_string();
-    bounded.push_str("\n… output truncated");
+    if cap <= MARKER.len() {
+        return truncate_utf8_prefix(output, cap).to_string();
+    }
+    let keep = cap.saturating_sub(MARKER.len());
+    let tail = truncate_utf8_suffix(output, keep);
+    let mut bounded = String::from("… output truncated\n");
+    bounded.push_str(tail);
+    if bounded.len() > cap {
+        bounded = truncate_utf8_suffix(&bounded, cap).to_string();
+    }
     bounded
 }
 
@@ -1781,5 +1820,32 @@ mod attempt_tracker_tests {
             2,
             "backend-reported attempts cannot drop already completed attempts"
         );
+    }
+
+    #[test]
+    fn bound_verification_output_keeps_total_within_cap() {
+        let input = "x".repeat(300);
+        let out = super::bound_verification_output(&input, 64);
+        assert!(out.len() <= 64, "len={} out={out:?}", out.len());
+        assert!(out.contains("output truncated"));
+        assert!(out.ends_with('x'));
+    }
+
+    #[test]
+    fn verification_feedback_preserves_late_failure_line() {
+        let long = format!("{}\nREAL_FAIL_LINE", "noise\n".repeat(2000));
+        let checks = vec![VerificationCheckResult {
+            name: "tests".to_string(),
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            passed: false,
+            exit_code: Some(101),
+            duration_ms: 1,
+            timed_out: false,
+            output: long,
+        }];
+        let msg = super::verification_feedback_message(1, 2, &checks);
+        assert!(msg.contains("REAL_FAIL_LINE"), "{msg}");
+        assert!(msg.len() <= 16_384);
     }
 }

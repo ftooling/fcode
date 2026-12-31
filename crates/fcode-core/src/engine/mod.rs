@@ -153,9 +153,6 @@ pub struct SessionOptions {
 /// Normalize verification options into their bounded protocol ranges.
 #[must_use]
 pub fn normalize_verification_options(mut options: SessionOptions) -> SessionOptions {
-    options
-        .verification_checks
-        .truncate(MAX_VERIFICATION_CHECKS);
     for spec in &mut options.verification_checks {
         spec.name = spec.name.trim().to_string();
         spec.program = spec.program.trim().to_string();
@@ -172,6 +169,9 @@ pub fn normalize_verification_options(mut options: SessionOptions) -> SessionOpt
     options
         .verification_checks
         .retain(|spec| !spec.program.is_empty());
+    options
+        .verification_checks
+        .truncate(MAX_VERIFICATION_CHECKS);
     options.verification_max_retries = options
         .verification_max_retries
         .map(|value| value.min(MAX_VERIFICATION_MAX_RETRIES));
@@ -2310,6 +2310,40 @@ mod tools;
 mod turn;
 
 use helpers::*;
+
+#[cfg(test)]
+mod verification_options_tests {
+    use super::{SessionOptions, normalize_verification_options};
+    use fcode_protocol::VerificationCheckSpec;
+
+    #[test]
+    fn normalize_verification_options_filters_blank_programs_before_cap() {
+        let mut checks = Vec::new();
+        for _ in 0..8 {
+            checks.push(VerificationCheckSpec {
+                name: "blank".to_string(),
+                program: "   ".to_string(),
+                args: Vec::new(),
+                timeout_ms: None,
+                output_cap: None,
+            });
+        }
+        checks.push(VerificationCheckSpec {
+            name: String::new(),
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            timeout_ms: None,
+            output_cap: None,
+        });
+        let options = normalize_verification_options(SessionOptions {
+            verification_checks: checks,
+            ..SessionOptions::default()
+        });
+        assert_eq!(options.verification_checks.len(), 1);
+        assert_eq!(options.verification_checks[0].program, "cargo");
+        assert_eq!(options.verification_checks[0].name, "cargo");
+    }
+}
 
 #[cfg(test)]
 mod spend_cap_tests {

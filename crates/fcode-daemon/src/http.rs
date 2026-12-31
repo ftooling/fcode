@@ -885,6 +885,10 @@ async fn health() -> Json<Health> {
 #[utoipa::path(get, path = "/api/v1/sessions", responses((status = 200, description = "Sessions")))]
 async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value> {
     let sessions = state.engine.list_sessions(200).map_err(|e| api_error(&e))?;
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .map(|session| session.compact_for_list())
+        .collect();
     Ok(Json(json!({ "sessions": sessions })))
 }
 
@@ -2102,14 +2106,13 @@ async fn set_session_verification(
     Json(body): Json<VerificationBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
-    let mut options = state.engine.session_options(id);
-    options.verification_checks = body.checks;
-    options.verification_max_retries = body.max_retries;
-    state
+    let options = state
         .engine
-        .configure_session(id, options)
+        .update_session_options(id, |options| {
+            options.verification_checks = body.checks;
+            options.verification_max_retries = body.max_retries;
+        })
         .map_err(|error| api_error(&error))?;
-    let options = state.engine.session_options(id);
     let summary = state
         .engine
         .snapshot(id)

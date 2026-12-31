@@ -178,6 +178,12 @@ function verificationStatusLabel(status: unknown): string {
   }
 }
 
+function fencedLiteralBlock(content: string): string {
+  let fence = "```";
+  while (content.includes(fence)) fence += "`";
+  return `${fence}text\n${content}\n${fence}`;
+}
+
 function verificationNote(
   status: string,
   checks: VerificationCheckView[],
@@ -185,21 +191,22 @@ function verificationNote(
   maxAttempts = attempt,
 ): string {
   const label = verificationStatusLabel(status);
-  let text = status === "not_checked"
+  const header = status === "not_checked"
     ? `${t("verification.label")} · ${label}`
     : `${t("verification.label")} · ${label} (${attempt}/${maxAttempts})`;
+  const blocks = [header];
   for (const check of checks) {
     const command = check.args.length
       ? `${check.program} ${check.args.join(" ")}`
       : check.program;
-    text += `\n  ${check.passed ? "✓" : "✗"} ${check.name} · ${command} (${check.durationMs} ms)`;
+    let block = `${check.passed ? "✓" : "✗"} ${check.name} · ${command} (${check.durationMs} ms)`;
     if (!check.passed && check.output.trim()) {
-      for (const line of check.output.trim().split(/\r?\n/).slice(0, 3)) {
-        text += `\n    ${line.trim()}`;
-      }
+      const lines = check.output.trim().split(/\r?\n/).slice(0, 3).map((line) => line.trim());
+      block += `\n${lines.join("\n")}`;
     }
+    blocks.push(fencedLiteralBlock(block));
   }
-  return text;
+  return blocks.join("\n");
 }
 
 function pushSystemNoteKeepingStreamTail(text: string): void {
@@ -215,7 +222,7 @@ function pushSystemNoteKeepingStreamTail(text: string): void {
   pushSystemNote(text);
 }
 
-function applyVerificationFields(source: Json): void {
+function applyVerificationFields(source: Json, options: { clearMissingChecks?: boolean } = {}): void {
   const status = source.verification_status ?? source.verificationStatus;
   if (status !== undefined) {
     state.verificationStatus = normalizeVerificationStatus(status);
@@ -223,6 +230,8 @@ function applyVerificationFields(source: Json): void {
   const checks = source.verification_checks ?? source.verificationChecks;
   if (checks !== undefined) {
     state.verificationChecks = parseVerificationChecks(checks);
+  } else if (options.clearMissingChecks && status !== undefined) {
+    state.verificationChecks = [];
   }
 }
 
@@ -589,7 +598,7 @@ export async function loadSessionSummary(): Promise<void> {
     const rawSummarySeq = summary.last_seq ?? summary.lastSeq;
     const summarySeq = rawSummarySeq == null ? null : Number(rawSummarySeq);
     if (summarySeq === null || !Number.isFinite(summarySeq) || summarySeq >= state.lastSeq) {
-      applyVerificationFields(summary);
+      applyVerificationFields(summary, { clearMissingChecks: true });
     }
     if (state.sessionStatus === "idle" && !state.pending) {
       markPendingToolsSettled("interrupted");

@@ -1953,6 +1953,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
         &self,
         session_id: SessionId,
         cwd: &Path,
+        session_workspace_root: &Path,
         spec: &VerificationCheckSpec,
     ) -> Result<VerificationCheckResult, CoreError> {
         let started = std::time::Instant::now();
@@ -1990,15 +1991,59 @@ impl ToolDispatcher for WorkspaceDispatcher {
         // The engine binds the repository once per verification attempt and
         // passes that bound path here; never re-read the active selection.
         let effective_cwd = cwd.to_path_buf();
-        let policy = if is_remote {
-            self.policy(cwd).unwrap_or_else(|_| {
-                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                Policy::new(root)
-                    .map(|policy| policy.with_shell(self.allow_shell))
-                    .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
-            })
+        let workspace_root = session_workspace_root.to_path_buf();
+        let bound_canonical = if is_remote {
+            if effective_cwd.is_absolute() {
+                PathBuf::from(
+                    canonicalize_remote_path(&env_id, &effective_cwd.to_string_lossy()).await?,
+                )
+            } else {
+                effective_cwd.clone()
+            }
         } else {
-            self.policy(&effective_cwd)?
+            std::fs::canonicalize(&effective_cwd).map_err(|error| {
+                CoreError::Workspace(format!(
+                    "canonicalize verification cwd {}: {error}",
+                    effective_cwd.display()
+                ))
+            })?
+        };
+        let workspace_root_canonical = if is_remote {
+            PathBuf::from(
+                canonicalize_remote_path(&env_id, &workspace_root.to_string_lossy()).await?,
+            )
+        } else {
+            std::fs::canonicalize(&workspace_root).map_err(|error| {
+                CoreError::Workspace(format!(
+                    "canonicalize session workspace {}: {error}",
+                    workspace_root.display()
+                ))
+            })?
+        };
+        let within_root = if is_remote {
+            remote_active_repo_contained(
+                &workspace_root_canonical.to_string_lossy(),
+                &bound_canonical.to_string_lossy(),
+            )
+        } else {
+            bound_canonical == workspace_root_canonical
+                || bound_canonical
+                    .strip_prefix(&workspace_root_canonical)
+                    .is_ok_and(|suffix| !suffix.as_os_str().is_empty())
+        };
+        if !within_root {
+            return Err(CoreError::Workspace(format!(
+                "verification cwd escapes session workspace root: {} (root {})",
+                bound_canonical.display(),
+                workspace_root_canonical.display()
+            )));
+        }
+        let policy = if is_remote {
+            Policy::new(".")
+                .map(|policy| policy.with_shell(self.allow_shell))
+                .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
+        } else {
+            self.policy(&bound_canonical)?
         };
         let timeout_ms = spec
             .timeout_ms
@@ -2072,14 +2117,30 @@ impl ToolDispatcher for WorkspaceDispatcher {
             Err(_) => None,
         };
         let mut timed_out = status.is_none();
+        let mut stdout_done = false;
+        let mut stderr_done = false;
         let drained = if timed_out {
             false
         } else {
-            let drain = async {
-                let _ = (&mut stdout_task).await;
-                let _ = (&mut stderr_task).await;
-            };
-            tokio::time::timeout_at(deadline, drain).await.is_ok()
+            tokio::time::timeout_at(deadline, async {
+                loop {
+                    if stdout_done && stderr_done {
+                        break;
+                    }
+                    tokio::select! {
+                        result = &mut stdout_task, if !stdout_done => {
+                            let _ = result;
+                            stdout_done = true;
+                        }
+                        result = &mut stderr_task, if !stderr_done => {
+                            let _ = result;
+                            stderr_done = true;
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok()
         };
         if !drained {
             timed_out = true;
@@ -2087,12 +2148,29 @@ impl ToolDispatcher for WorkspaceDispatcher {
             // Give the reader tasks a brief chance to drain bytes that were
             // already in the pipes before aborting them.
             let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                let _ = (&mut stdout_task).await;
-                let _ = (&mut stderr_task).await;
+                loop {
+                    if stdout_done && stderr_done {
+                        break;
+                    }
+                    tokio::select! {
+                        result = &mut stdout_task, if !stdout_done => {
+                            let _ = result;
+                            stdout_done = true;
+                        }
+                        result = &mut stderr_task, if !stderr_done => {
+                            let _ = result;
+                            stderr_done = true;
+                        }
+                    }
+                }
             })
             .await;
-            stdout_task.abort();
-            stderr_task.abort();
+            if !stdout_done {
+                stdout_task.abort();
+            }
+            if !stderr_done {
+                stderr_task.abort();
+            }
         } else {
             verified.mark_finished();
         }
@@ -2198,8 +2276,9 @@ impl VerificationChild {
     }
 
     async fn terminate(&mut self) {
-        if let Some((env_id, cwd, token)) = self.remote.take() {
+        if let Some((env_id, cwd, token)) = self.remote.clone() {
             terminate_remote_verification(&env_id, &cwd, &token).await;
+            self.remote = None;
         }
         #[cfg(unix)]
         let _ = fcode_winjob::kill_process_group(self.process_group);
@@ -2261,11 +2340,10 @@ async fn read_bounded_shared<R: tokio::io::AsyncRead + Unpin>(
                 let mut guard = capture
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let remaining = cap.saturating_sub(guard.0.len());
-                if remaining > 0 {
-                    guard.0.extend_from_slice(&buffer[..read.min(remaining)]);
-                }
-                if read > remaining {
+                guard.0.extend_from_slice(&buffer[..read]);
+                if guard.0.len() > cap {
+                    let drop_len = guard.0.len().saturating_sub(cap);
+                    guard.0.drain(..drop_len);
                     guard.1 = true;
                 }
             }
@@ -2311,11 +2389,15 @@ fn remote_verification_command(
     remote_shell_command(env_id, cwd, &script)
 }
 
-async fn terminate_remote_verification(env_id: &str, cwd: &Path, token: &str) {
-    let script = format!(
-        "pidfile=\"{}\"; if [ -f \"$pidfile\" ]; then pid=$(cat \"$pidfile\" 2>/dev/null || true); if [ -n \"$pid\" ]; then kill -9 -- \"-$pid\" 2>/dev/null || true; kill -9 -- \"$pid\" 2>/dev/null || true; fi; rm -f \"$pidfile\"; fi",
+fn remote_verification_kill_script(token: &str) -> String {
+    format!(
+        "pidfile=\"{}\"; if [ -f \"$pidfile\" ]; then pid=$(cat \"$pidfile\" 2>/dev/null || true); if [ -n \"$pid\" ]; then kill -9 \"-$pid\" 2>/dev/null || true; kill -9 \"$pid\" 2>/dev/null || true; fi; rm -f \"$pidfile\"; fi",
         remote_verification_pidfile(token)
-    );
+    )
+}
+
+async fn terminate_remote_verification(env_id: &str, cwd: &Path, token: &str) {
+    let script = remote_verification_kill_script(token);
     let _ = tokio::time::timeout(Duration::from_secs(2), remote_stdout(env_id, cwd, &script)).await;
 }
 
@@ -3411,6 +3493,14 @@ async fn read_bounded_with_cap<R: tokio::io::AsyncRead + Unpin>(
     (kept, truncated)
 }
 
+fn tail_utf8_slice(text: &str, max_len: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_len);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn combined_bounded_output(
     stdout: &[u8],
     stdout_truncated: bool,
@@ -3418,34 +3508,106 @@ fn combined_bounded_output(
     stderr_truncated: bool,
     cap: usize,
 ) -> String {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stderr = String::from_utf8_lossy(stderr);
-    let mut text = stdout.trim_end().to_string();
-    let stderr = stderr.trim_end();
-    if !stderr.is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(stderr);
+    let stdout = String::from_utf8_lossy(stdout).trim_end().to_string();
+    let stderr = String::from_utf8_lossy(stderr).trim_end().to_string();
+    if cap == 0 {
+        return String::new();
     }
-    let mut bounded = bound_verification_text(&text, cap);
-    if (stdout_truncated || stderr_truncated) && !bounded.contains("output truncated") {
-        bounded.push_str("\n… output truncated");
+    let marker = "\n… output truncated\n";
+
+    let render = |stdout_part: &str, stderr_part: &str, truncated: bool| -> String {
+        let mut out = String::new();
+        if truncated {
+            out.push_str("… output truncated\n");
+        }
+        if !stdout_part.is_empty() {
+            out.push_str(stdout_part);
+        }
+        if !stdout_part.is_empty() && !stderr_part.is_empty() {
+            out.push('\n');
+        }
+        if !stderr_part.is_empty() {
+            out.push_str(stderr_part);
+        }
+        bound_verification_text(&out, cap)
+    };
+
+    if stderr.is_empty() {
+        let part = tail_utf8_slice(&stdout, cap.saturating_sub(marker.len()));
+        let truncated = stdout_truncated || part.len() < stdout.len();
+        return render(part, "", truncated);
+    }
+    if stdout.is_empty() {
+        let part = tail_utf8_slice(&stderr, cap.saturating_sub(marker.len()));
+        let truncated = stderr_truncated || part.len() < stderr.len();
+        return render("", part, truncated);
+    }
+
+    let budget = cap.saturating_sub(marker.len());
+    let stderr_budget = budget / 2;
+    let stderr_budget = stderr_budget.min(stderr.len()).max(1).min(budget);
+    let stdout_budget = budget.saturating_sub(stderr_budget);
+    let stderr_part = tail_utf8_slice(&stderr, stderr_budget);
+    let stdout_part = tail_utf8_slice(&stdout, stdout_budget);
+    let truncated = stdout_truncated
+        || stderr_truncated
+        || stdout_part.len() < stdout.len()
+        || stderr_part.len() < stderr.len();
+    render(stdout_part, stderr_part, truncated)
+}
+
+fn bound_verification_text(text: &str, cap: usize) -> String {
+    const MARKER: &str = "\n… output truncated";
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    if cap == 0 {
+        return String::new();
+    }
+    if cap <= MARKER.len() {
+        return tail_utf8_slice(text, cap).to_string();
+    }
+    let keep = cap.saturating_sub(MARKER.len());
+    let tail = tail_utf8_slice(text, keep);
+    let mut bounded = String::from("… output truncated\n");
+    bounded.push_str(tail);
+    if bounded.len() > cap {
+        bounded = tail_utf8_slice(&bounded, cap).to_string();
     }
     bounded
 }
 
-fn bound_verification_text(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_string();
+#[cfg(test)]
+mod verification_output_tests {
+    use super::{
+        bound_verification_text, combined_bounded_output, remote_verification_kill_script,
+    };
+
+    #[test]
+    fn combined_output_keeps_late_stdout_and_stderr_failures() {
+        let stdout = format!("{}\nREAL_STDOUT_FAIL", "noise\n".repeat(400));
+        let stderr = format!("{}\nREAL_STDERR_FAIL", "warn\n".repeat(400));
+        let out = combined_bounded_output(stdout.as_bytes(), true, stderr.as_bytes(), true, 160);
+        assert!(out.len() <= 160, "len={} out={out:?}", out.len());
+        assert!(out.contains("REAL_STDOUT_FAIL"), "{out}");
+        assert!(out.contains("REAL_STDERR_FAIL"), "{out}");
     }
-    let mut end = cap;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+
+    #[test]
+    fn bound_verification_text_keeps_total_within_cap() {
+        let out = bound_verification_text(&"y".repeat(300), 64);
+        assert!(out.len() <= 64);
+        assert!(out.contains("output truncated"));
     }
-    let mut bounded = text[..end].to_string();
-    bounded.push_str("\n… output truncated");
-    bounded
+
+    #[test]
+    fn remote_kill_script_is_dash_safe() {
+        let script = remote_verification_kill_script("tok");
+        assert!(script.contains("kill -9 \"-$pid\""));
+        assert!(script.contains("kill -9 \"$pid\""));
+        assert!(!script.contains("kill -9 -- \"-$pid\""));
+        assert!(!script.contains("kill -9 -- \"$pid\""));
+    }
 }
 
 #[cfg(test)]

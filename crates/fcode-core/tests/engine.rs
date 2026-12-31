@@ -3681,6 +3681,7 @@ impl fcode_core::ToolDispatcher for VerificationDispatcher {
         &self,
         _session_id: SessionId,
         _cwd: &std::path::Path,
+        _session_workspace_root: &std::path::Path,
         spec: &fcode_protocol::VerificationCheckSpec,
     ) -> Result<fcode_protocol::VerificationCheckResult, CoreError> {
         self.calls.lock().expect("calls").push(spec.name.clone());
@@ -3954,5 +3955,65 @@ async fn failed_check_feeds_back_retries_then_fails_after_cap() {
             (1, 2, fcode_protocol::VerificationStatus::Failed),
             (2, 2, fcode_protocol::VerificationStatus::Failed),
         ]
+    );
+}
+
+#[tokio::test]
+async fn denied_verification_check_does_not_trigger_model_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("first attempt"), final_step("second attempt")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = VerificationDispatcher::new(vec![Err(CoreError::ToolPolicyDenied(
+        fcode_core::ToolPolicyDenied::new(
+            "verify_check",
+            "verification checks require swarm-auto permission",
+        ),
+    ))]);
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("verification-denied.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(StartSessionRequest {
+            cwd: dir.path().display().to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("verification".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions {
+                verification_checks: vec![fcode_protocol::VerificationCheckSpec {
+                    name: "tests".to_string(),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    timeout_ms: None,
+                    output_cap: None,
+                }],
+                verification_max_retries: Some(2),
+                ..fcode_core::SessionOptions::default()
+            },
+        })
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run checks".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Failed);
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Failed
+    );
+    assert_eq!(dispatcher.calls(), vec!["tests".to_string()]);
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 1, "policy denial must not trigger a retry");
+    assert!(
+        outcome.verification_checks[0]
+            .output
+            .contains("tool policy denied"),
+        "unexpected output: {}",
+        outcome.verification_checks[0].output
     );
 }
