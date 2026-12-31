@@ -9,6 +9,7 @@ mod notes;
 mod ops;
 mod packs;
 mod providers;
+mod remote;
 mod session;
 mod statusline;
 mod usage;
@@ -49,6 +50,7 @@ USAGE:
     fcode models                 Show the strict model allowlist
     fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload, sync
     fcode sessions               List sessions
+    fcode remote <COMMAND>       pair, devices, revoke paired remote devices
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
@@ -309,6 +311,28 @@ COMMANDS:
     inspect <ID>                     Show one memory with its metadata
     prune [--layer <NAME>] --yes     Delete a whole memory layer
                                      (default layer: working; --yes is required)
+
+OPTIONS:
+    -h, --help                       Show this help
+",
+    ),
+    (
+        "remote",
+        "\
+fcode remote: pair, list, and revoke remote devices
+
+USAGE:
+    fcode remote <COMMAND>           Without a command: list devices
+
+COMMANDS:
+    pair [--scope read|prompt|approval] [--ttl <SECONDS>]
+         [--endpoint <ADDR>] [--label <NAME>] [--json]
+                                     Create a one-time pairing link and a
+                                     separate 8-digit code (TTL 30..900s,
+                                     default 300s)
+    devices [--json]                 List paired devices with scope and state
+                                     (alias: list, ls)
+    revoke <DEVICE_ID> [--json]      Revoke a device immediately
 
 OPTIONS:
     -h, --help                       Show this help
@@ -682,6 +706,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "packs",
     "plugins",
     "providers",
+    "remote",
     "run",
     "schedule",
     "serve",
@@ -887,6 +912,7 @@ pub fn main_entry() -> std::process::ExitCode {
         "models" => exit(run_async(providers::cmd_models(args))),
         "providers" => exit(run_async(providers::cmd_providers(args))),
         "sessions" => exit(run_async(session::cmd_sessions(args))),
+        "remote" => exit(remote::cmd_remote(args)),
         "notes" => exit(run_async(notes::cmd_notes(args))),
         "memory" => exit(run_async(session::cmd_memory(args))),
         "automations" | "schedule" => exit(run_async(automations::cmd_automations(args))),
