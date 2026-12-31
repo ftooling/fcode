@@ -573,6 +573,61 @@ pub(super) fn dispatch_slash(
                     match fcode_tui::app::extensions::parse_guided_action_request(rest) {
                         Err(error) => state.set_status(error),
                         Ok(request) => {
+                            if let Some(slash_command) =
+                                find_panel_action_mode_command(state, &vertical_id, &request)
+                            {
+                                match ensure_live_session(
+                                    state,
+                                    runtime,
+                                    client,
+                                    active_session,
+                                ) {
+                                    Ok(Some(session)) => {
+                                        let client = client.clone();
+                                        let tx = tx.clone();
+                                        let scope = SelectionScope::new(
+                                            state.session.clone(),
+                                            state.selection_generation,
+                                        );
+                                        let body = json!({"slash_command": slash_command});
+                                        runtime.spawn(async move {
+                                            match client.set_session_vertical(&session, body).await
+                                            {
+                                                Ok(value) => {
+                                                    let label = value["mode"]["label"]
+                                                        .as_str()
+                                                        .or_else(|| {
+                                                            value["vertical"]["display_name"]
+                                                                .as_str()
+                                                        })
+                                                        .unwrap_or("mode active")
+                                                        .to_string();
+                                                    let _ = tx.send(UiEvent::SessionVertical {
+                                                        scope,
+                                                        value,
+                                                    });
+                                                    let _ = tx.send(UiEvent::ActionDone {
+                                                        message: format!(
+                                                            "vertical mode · {label}"
+                                                        ),
+                                                        session: None,
+                                                    });
+                                                }
+                                                Err(error) => {
+                                                    let _ = tx.send(UiEvent::Error(format!(
+                                                        "mode failed: {error}"
+                                                    )));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Ok(None) => {
+                                        state.set_status("no active session for vertical mode")
+                                    }
+                                    Err(error) => state.set_status(format!("mode failed: {error}")),
+                                }
+                                return Ok(None);
+                            }
                             let plugin = state
                                 .vertical_packs
                                 .iter()
@@ -2322,6 +2377,48 @@ fn open_folder_in_os(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn find_panel_action_mode_command(
+    state: &AppState,
+    vertical_id: &str,
+    request: &fcode_tui::app::extensions::GuidedActionRequest,
+) -> Option<String> {
+    let pack = state
+        .vertical_packs
+        .iter()
+        .find(|pack| pack["id"].as_str() == Some(vertical_id))?;
+    let panels = pack["panels"].as_array()?;
+    let mut action = None;
+    for panel in panels {
+        if request
+            .panel
+            .as_deref()
+            .is_some_and(|wanted| panel["id"].as_str() != Some(wanted))
+        {
+            continue;
+        }
+        for candidate in panel["actions"].as_array().into_iter().flatten() {
+            let id = candidate["id"].as_str().unwrap_or("");
+            if id.eq_ignore_ascii_case(&request.action_id) {
+                if action.is_some() {
+                    return None;
+                }
+                action = Some(candidate);
+            }
+        }
+    }
+    let command = action?["command"].as_str()?.trim().trim_start_matches('/');
+    let modes = pack["modes"].as_array()?;
+    modes.iter().find_map(|mode| {
+        let slash = mode["slash_command"].as_str()?;
+        let normalized = slash.trim().trim_start_matches('/');
+        if !normalized.is_empty() && normalized.eq_ignore_ascii_case(command) {
+            Some(slash.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 fn find_vertical_mode_command(state: &AppState, command: &str) -> Option<(String, String)> {
     for pack in &state.vertical_packs {
         let Some(vertical_id) = pack["id"].as_str() else {
@@ -2835,14 +2932,14 @@ pub(super) mod tests {
         )
         .expect("panel slash action");
         dispatch_slash(
-            "/action run target=abc panel=status",
+            "/action run target=abc panel=left",
             &mut state,
             &runtime,
             &client,
             &tx,
             &active,
         )
-        .expect("panel assignment action");
+        .expect("panel field action");
         dispatch_slash(
             "/action run target=abc",
             &mut state,
@@ -2877,20 +2974,132 @@ pub(super) mod tests {
         };
         assert_eq!(by_panel("ops")["action"], json!("run"));
         assert_eq!(by_panel("ops")["fields"]["target"], json!("abc"));
-        assert_eq!(by_panel("status")["action"], json!("run"));
-        assert_eq!(by_panel("status")["fields"]["target"], json!("abc"));
+        assert!(by_panel("ops")["fields"].get("panel").is_none());
+        let panel_field = parsed
+            .iter()
+            .find(|body| body["fields"]["panel"] == json!("left"))
+            .expect("panel= stays a declared field");
+        assert!(panel_field.get("panel").is_none());
+        assert_eq!(panel_field["action"], json!("run"));
+        assert_eq!(panel_field["fields"]["target"], json!("abc"));
         let short = parsed
             .iter()
-            .find(|body| body.get("panel").is_none())
+            .find(|body| {
+                body.get("panel").is_none()
+                    && body["fields"].get("panel").is_none()
+                    && body["action"] == json!("run")
+                    && body["fields"]["target"] == json!("abc")
+            })
             .expect("short form omits panel instead of hardcoding one");
         assert_eq!(short["action"], json!("run"));
-        assert_eq!(short["fields"]["target"], json!("abc"));
         for (line, _) in &recorded {
             assert!(
                 line.starts_with("POST /api/v1/plugins/demo/execute "),
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn mode_backed_panel_action_activates_session_vertical() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut content_length = 0usize;
+                let mut request_line = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if request_line.is_empty() {
+                        request_line = line.trim().to_string();
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader
+                    .read_exact(&mut body)
+                    .expect("read full request body");
+                log.lock()
+                    .expect("body log")
+                    .push((request_line, String::from_utf8_lossy(&body).to_string()));
+                let response = json!({
+                    "ok": true,
+                    "vertical": {"id": "pack-a", "display_name": "Pack A"},
+                    "mode": {"id": "prove", "label": "Prove"},
+                    "permission_mode": "plan"
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+            }
+        });
+        let client = DaemonClient::new(format!("http://{address}")).expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let active = Arc::new(Mutex::new(Some("session-1".to_string())));
+        let mut state = AppState {
+            session: Some("session-1".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            vertical_packs: vec![json!({
+                "id": "pack-a",
+                "plugin": "demo",
+                "modes": [{"id": "prove", "slash_command": "/prove", "label": "Prove"}],
+                "panels": [{
+                    "id": "actions",
+                    "title": "Actions",
+                    "kind": "action_bar",
+                    "actions": [{"id": "prove", "label": "Prove", "command": "/prove"}]
+                }]
+            })],
+            ..AppState::default()
+        };
+        dispatch_slash(
+            "/action actions/prove",
+            &mut state,
+            &runtime,
+            &client,
+            &tx,
+            &active,
+        )
+        .expect("mode action");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if !bodies.lock().expect("body log").is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mode activation stalled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recorded = bodies.lock().expect("body log").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].0,
+            "POST /api/v1/sessions/session-1/vertical HTTP/1.1"
+        );
+        let body: Value = serde_json::from_str(&recorded[0].1).expect("json body");
+        assert_eq!(body, json!({"slash_command": "/prove"}));
     }
 
     #[test]

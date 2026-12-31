@@ -124,6 +124,8 @@ pub struct AppState {
     pub panels_rows: Vec<String>,
     /// Validated statusline/header pills for the active vertical pack.
     pub status_pills: Vec<StatusPill>,
+    /// Highest status pill refresh sequence applied.
+    pub status_pills_seq: u64,
     /// Last fail-closed status pill payload error, if any.
     pub status_pills_error: Option<String>,
     /// Validated pack-scoped settings for the active vertical pack.
@@ -248,6 +250,7 @@ impl Default for AppState {
             active_mode: None,
             panels_rows: Vec::new(),
             status_pills: Vec::new(),
+            status_pills_seq: 0,
             status_pills_error: None,
             pack_settings: Vec::new(),
             pack_settings_error: None,

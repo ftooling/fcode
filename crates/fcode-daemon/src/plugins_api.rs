@@ -759,31 +759,12 @@ async fn evaluate_pill_jobs(
         .collect()
 }
 
-fn pack_overview_json(
-    pack: &fcode_plugin::VerticalPackView,
-    settings_document: &Value,
-    pill_evaluations: Option<&Vec<PillEvaluation>>,
-) -> Value {
+fn pack_overview_json(pack: &fcode_plugin::VerticalPackView, settings_document: &Value) -> Value {
     let mut value = serde_json::to_value(pack).unwrap_or_else(|_| json!({}));
     let persisted = persisted_settings_map(settings_document, &pack.plugin);
     let (settings, _) = enriched_settings(&pack.settings, &persisted);
-    let pills: Vec<Value> = pack
-        .status_pills
-        .iter()
-        .enumerate()
-        .map(|(index, definition)| {
-            let evaluation = pill_evaluations
-                .and_then(|evaluations| evaluations.get(index))
-                .cloned()
-                .unwrap_or_else(|| {
-                    PillEvaluation::failed("status pill evaluation failed".to_string())
-                });
-            status_pill_json(definition, &evaluation)
-        })
-        .collect();
     if let Some(object) = value.as_object_mut() {
         object.insert("settings".to_string(), Value::Array(settings));
-        object.insert("status_pills".to_string(), Value::Array(pills));
     }
     value
 }
@@ -794,26 +775,22 @@ async fn list_plugins(
     Extension(root): Extension<PathBuf>,
 ) -> ApiResult {
     let roots = ConfigRoots::resolve(roots);
-    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    list_plugins_response(&state, &roots, &root, raw_cwd).await
+    list_plugins_response(&state, &roots, &root).await
 }
 
 async fn list_plugins_response(
     state: &DaemonState,
     roots: &ConfigRoots,
     root: &FsPath,
-    raw_cwd: PathBuf,
 ) -> ApiResult {
     let settings_path = plugin_settings_path_for(root);
     let settings_document = read_settings_document(&settings_path).unwrap_or_else(|error| {
         tracing::warn!(%error, path = %settings_path.display(), "cannot read plugin settings; using defaults");
         json!({ "version": 1, "settings": {} })
     });
-    let workspace = validate_command_workspace(raw_cwd).map_err(|error| error.message);
-    let (mut body, packs, jobs, off) = {
+    let (mut body, packs, off) = {
         let runtime = lock_plugins_read(state);
         let packs = runtime.vertical_packs();
-        let jobs = collect_pill_jobs(&runtime, &packs);
         let mut body = overview(&runtime, &roots.plugins_file);
         body["vertical_packs"] = json!([]);
         // An installed user plugin stays off until it is enabled (on earlier
@@ -826,15 +803,13 @@ async fn list_plugins_response(
             .filter(|plugin| plugin.scope == "user" && !plugin.enabled)
             .map(|plugin| plugin.name.clone())
             .collect();
-        (body, packs, jobs, off)
+        (body, packs, off)
     };
-    let evaluations = evaluate_pill_jobs(jobs, workspace).await;
+    // Status pill declarations are metadata. Command-backed pills are evaluated
+    // only by `/api/v1/verticals/{target}/status-pills` in a user workspace.
     let enriched_packs: Vec<Value> = packs
         .iter()
-        .map(|pack| {
-            let pill_evaluations = evaluations.get(&pack.plugin);
-            pack_overview_json(pack, &settings_document, pill_evaluations)
-        })
+        .map(|pack| pack_overview_json(pack, &settings_document))
         .collect();
     body["vertical_packs"] = Value::Array(enriched_packs);
     if !off.is_empty() {
@@ -2881,12 +2856,19 @@ actions = [
             "broken pill must surface a bounded error: {body}"
         );
 
-        // The overview carries the same evaluated pills and enriched settings.
+        // The overview lists pill declarations and enriched settings without
+        // evaluating command-backed pills.
         let (status, overview) = send_json(app, "GET", "/api/v1/plugins", None).await;
         assert_eq!(status, StatusCode::OK, "body: {overview}");
         let pack = &overview["vertical_packs"][0];
         assert_eq!(pack["id"], json!("demo"));
-        assert_eq!(pack["status_pills"][1]["text"], json!("healthy"));
+        assert_eq!(pack["status_pills"][0]["static_text"], json!("ready"));
+        assert_eq!(
+            pack["status_pills"][1]["source_command"],
+            json!("status_json")
+        );
+        assert!(pack["status_pills"][1].get("text").is_none(), "{overview}");
+        assert!(pack["status_pills"][1].get("ok").is_none(), "{overview}");
         assert_eq!(pack["settings"][0]["value"], json!("https://example.test"));
         assert_eq!(pack["settings"][0]["persisted"], json!(false));
     }
@@ -3262,7 +3244,7 @@ default = "safe"
     }
 
     #[tokio::test]
-    async fn list_plugins_keeps_overview_for_invalid_cwd_or_static_pills() {
+    async fn list_plugins_returns_pill_declarations_without_running_commands() {
         let tmp = tempfile::tempdir().unwrap();
         let (router, state, plugins_root) = pack_state(tmp.path(), &pack_manifest());
         let roots = ConfigRoots {
@@ -3270,62 +3252,31 @@ default = "safe"
             plugins_file: plugins_root.join("plugins-enabled.json"),
             providers_file: tmp.path().join("providers.toml"),
         };
-        let missing = tmp.path().join("missing-workspace");
-        let Json(body) = list_plugins_response(&state, &roots, &plugins_root, missing.clone())
+        let Json(body) = list_plugins_response(&state, &roots, &plugins_root)
             .await
-            .expect("metadata must remain available");
+            .expect("plugin metadata must remain available");
         let pack = &body["vertical_packs"][0];
         assert_eq!(pack["id"], json!("demo"));
+        assert_eq!(pack["settings"][0]["value"], json!("https://example.test"));
         let pills = pack["status_pills"].as_array().expect("status pills");
-        assert_eq!(pills[0]["text"], json!("ready"));
-        assert_eq!(pills[0]["ok"], json!(true));
-        assert_eq!(pills[1]["ok"], json!(false));
-        assert!(
-            pills[1]["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("invalid workspace cwd"),
-            "body: {body}"
-        );
-        assert_eq!(pills[2]["ok"], json!(false));
+        assert_eq!(pills.len(), 3);
+        assert_eq!(pills[0]["id"], json!("static"));
+        assert_eq!(pills[0]["static_text"], json!("ready"));
+        assert_eq!(pills[1]["id"], json!("health"));
+        assert_eq!(pills[1]["source_command"], json!("status_json"));
+        assert_eq!(pills[2]["id"], json!("broken"));
+        for pill in pills {
+            assert!(pill.get("text").is_none(), "listing evaluated pill: {body}");
+            assert!(pill.get("ok").is_none(), "listing evaluated pill: {body}");
+            assert!(
+                pill.get("error").is_none(),
+                "listing evaluated pill: {body}"
+            );
+        }
 
         let (status, listed) = send_json(router, "GET", "/api/v1/plugins", None).await;
         assert_eq!(status, StatusCode::OK, "body: {listed}");
         assert_eq!(listed["vertical_packs"][0]["id"], json!("demo"));
-
-        let static_manifest = format!(
-            "{PACK_MANIFEST_HEADER}{PACK_COMMANDS}
-[[status_pills]]
-id = \"solo\"
-label = \"Solo\"
-tone = \"neutral\"
-static_text = \"ok\"
-"
-        );
-        let static_tmp = tempfile::tempdir().unwrap();
-        let (_, static_state, static_root) = pack_state(static_tmp.path(), &static_manifest);
-        let static_roots = ConfigRoots {
-            mcp_file: static_tmp.path().join("mcp.json"),
-            plugins_file: static_root.join("plugins-enabled.json"),
-            providers_file: static_tmp.path().join("providers.toml"),
-        };
-        let Json(static_body) = list_plugins_response(
-            &static_state,
-            &static_roots,
-            &static_root,
-            static_tmp.path().join("missing-workspace"),
-        )
-        .await
-        .expect("static-only packs must list without a command workspace");
-        assert_eq!(static_body["vertical_packs"][0]["id"], json!("demo"));
-        assert_eq!(
-            static_body["vertical_packs"][0]["status_pills"][0]["text"],
-            json!("ok")
-        );
-        assert_eq!(
-            static_body["vertical_packs"][0]["status_pills"][0]["ok"],
-            json!(true)
-        );
     }
 
     #[test]

@@ -862,6 +862,8 @@ pub enum UiEvent {
         scope: SelectionScope,
         /// Vertical id whose pills were evaluated.
         vertical: String,
+        /// Monotonic refresh sequence captured before the request started.
+        status_pills_seq: u64,
         /// Status pill payload.
         value: Value,
     },

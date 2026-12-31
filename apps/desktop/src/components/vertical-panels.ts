@@ -85,7 +85,14 @@ function fieldControl(
     ? ` <span class="vertical-required" aria-hidden="true">*</span>`
     : "";
   const labelHtml = `<label for="${id}">${label}${requiredMark}</label>`;
-  const common = `id="${id}" name="${key}" data-${datasetName}="${key}" data-kind="${field.kind}"`;
+  const bounds = [
+    field.required ? ` data-required="true"` : "",
+    field.min !== undefined ? ` data-min="${escapeHtml(String(field.min))}"` : "",
+    field.max !== undefined ? ` data-max="${escapeHtml(String(field.max))}"` : "",
+    field.minLength !== undefined ? ` data-min-length="${escapeHtml(String(field.minLength))}"` : "",
+    field.maxLength !== undefined ? ` data-max-length="${escapeHtml(String(field.maxLength))}"` : "",
+  ].join("");
+  const common = `id="${id}" name="${key}" data-${datasetName}="${key}" data-kind="${field.kind}"${bounds}`;
   let control = "";
   if (field.kind === "bool") {
     const checked = field.defaultValue === true ? " checked" : "";
@@ -399,14 +406,29 @@ export function inferVerticalActionFields(
           .map((option) => String(option.value ?? option.getAttribute("value") ?? ""))
           .filter(Boolean)
       : [];
-    fields.push({
+    const readNumber = (attribute: string): number | undefined => {
+      const raw = control.getAttribute(attribute);
+      if (raw === null || raw.trim() === "") return undefined;
+      const value = Number(raw);
+      return Number.isFinite(value) ? value : undefined;
+    };
+    const field: VerticalActionField = {
       key,
       label: key,
       kind,
       description: "",
-      required: false,
+      required: control.getAttribute("data-required") === "true",
       options,
-    });
+    };
+    const min = readNumber("data-min");
+    const max = readNumber("data-max");
+    const minLength = readNumber("data-min-length");
+    const maxLength = readNumber("data-max-length");
+    if (min !== undefined) field.min = min;
+    if (max !== undefined) field.max = max;
+    if (minLength !== undefined) field.minLength = minLength;
+    if (maxLength !== undefined) field.maxLength = maxLength;
+    fields.push(field);
   }
   return fields;
 }

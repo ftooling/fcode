@@ -52,6 +52,13 @@ OPTIONS:
 /// `--model` / `FCODE_MODEL` still win.
 const DEFAULT_MODEL: &str = "";
 
+/// Monotonic sequence assigned to status pill refresh requests.
+static STATUS_PILLS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_status_pills_seq() -> u64 {
+    STATUS_PILLS_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 struct Options {
     daemon: String,
     session: Option<String>,
@@ -372,13 +379,30 @@ fn event_loop(
                 let tx = tx.clone();
                 let cwd = state.workspace.clone();
                 let scope = SelectionScope::new(state.session.clone(), state.selection_generation);
+                let status_pills_seq = next_status_pills_seq();
                 runtime.spawn(async move {
                     match refresh {
                         VerticalRefresh::Pack => {
-                            refresh_vertical_pack(&client, &tx, &scope, &vertical_id, &cwd).await;
+                            refresh_vertical_pack(
+                                &client,
+                                &tx,
+                                &scope,
+                                &vertical_id,
+                                &cwd,
+                                status_pills_seq,
+                            )
+                            .await;
                         }
                         VerticalRefresh::Pills => {
-                            refresh_vertical_pills(&client, &tx, &scope, &vertical_id, &cwd).await;
+                            refresh_vertical_pills(
+                                &client,
+                                &tx,
+                                &scope,
+                                &vertical_id,
+                                &cwd,
+                                status_pills_seq,
+                            )
+                            .await;
                         }
                     }
                 });
@@ -651,11 +675,14 @@ pub(super) fn apply_ui_event(
         UiEvent::StatusPills {
             scope,
             vertical,
+            status_pills_seq,
             value,
         } => {
             if scope.matches(state.session.as_deref(), state.selection_generation)
                 && state.active_vertical_id.as_deref() == Some(vertical.as_str())
+                && status_pills_seq > state.status_pills_seq
             {
+                state.status_pills_seq = status_pills_seq;
                 state.apply_status_pills_payload(&value);
             }
         }
@@ -703,11 +730,13 @@ pub(super) async fn refresh_vertical_pills(
     scope: &SelectionScope,
     vertical_id: &str,
     cwd: &str,
+    status_pills_seq: u64,
 ) {
     if let Ok(value) = client.pack_status_pills(vertical_id, cwd).await {
         let _ = tx.send(UiEvent::StatusPills {
             scope: scope.clone(),
             vertical: vertical_id.to_string(),
+            status_pills_seq,
             value,
         });
     }
@@ -720,8 +749,9 @@ pub(super) async fn refresh_vertical_pack(
     scope: &SelectionScope,
     vertical_id: &str,
     cwd: &str,
+    status_pills_seq: u64,
 ) {
-    refresh_vertical_pills(client, tx, scope, vertical_id, cwd).await;
+    refresh_vertical_pills(client, tx, scope, vertical_id, cwd, status_pills_seq).await;
     if let Ok(value) = client.pack_settings(vertical_id).await {
         let _ = tx.send(UiEvent::PackSettings {
             scope: scope.clone(),
@@ -1152,6 +1182,7 @@ mod tests {
             UiEvent::StatusPills {
                 scope: stale_scope.clone(),
                 vertical: "pack-b".to_string(),
+                status_pills_seq: 1,
                 value: pills.clone(),
             },
             &active,
@@ -1162,6 +1193,7 @@ mod tests {
             UiEvent::StatusPills {
                 scope: current_scope.clone(),
                 vertical: "pack-a".to_string(),
+                status_pills_seq: 2,
                 value: pills.clone(),
             },
             &active,
@@ -1172,12 +1204,57 @@ mod tests {
             UiEvent::StatusPills {
                 scope: current_scope.clone(),
                 vertical: "pack-b".to_string(),
-                value: pills,
+                status_pills_seq: 3,
+                value: pills.clone(),
             },
             &active,
         );
         assert_eq!(state.status_pills.len(), 1);
         assert_eq!(state.status_pills[0].text, "ok");
+
+        let newer = serde_json::json!({
+            "status_pills": [{
+                "id": "health",
+                "label": "Health",
+                "text": "newer",
+                "tone": "ok",
+                "ok": true
+            }]
+        });
+        let older = serde_json::json!({
+            "status_pills": [{
+                "id": "health",
+                "label": "Health",
+                "text": "older",
+                "tone": "ok",
+                "ok": true
+            }]
+        });
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: current_scope.clone(),
+                vertical: "pack-b".to_string(),
+                status_pills_seq: 5,
+                value: newer,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::StatusPills {
+                scope: current_scope.clone(),
+                vertical: "pack-b".to_string(),
+                status_pills_seq: 4,
+                value: older,
+            },
+            &active,
+        );
+        assert_eq!(state.status_pills.len(), 1);
+        assert_eq!(
+            state.status_pills[0].text, "newer",
+            "an older refresh response must not overwrite a newer one"
+        );
 
         let settings = serde_json::json!({
             "vertical": "pack-b",

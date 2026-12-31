@@ -96,6 +96,28 @@ fn bounded_scalar(value: &Value, max_bytes: usize) -> Option<String> {
     Some(text)
 }
 
+fn display_scalar(value: &Value, max_bytes: usize) -> Result<String, String> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => return Err("must be a scalar value".to_string()),
+    };
+    if has_control_char(&text) {
+        return Err("contains control characters".to_string());
+    }
+    if text.len() <= max_bytes {
+        return Ok(text);
+    }
+    const MARKER: &str = "... (truncated)";
+    let keep = max_bytes.saturating_sub(MARKER.len()).min(text.len());
+    let mut end = keep;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(format!("{}{}", &text[..end], MARKER))
+}
+
 fn bounded_text(
     value: Option<&Value>,
     field: &str,
@@ -249,11 +271,11 @@ pub fn parse_pack_settings_payload(value: &Value) -> Result<Vec<PackSetting>, St
         if !ALLOWED_FIELD_KINDS.contains(&kind) {
             return Err(format!("settings[{index}].kind is invalid"));
         }
-        let value = object
-            .get("value")
-            .filter(|value| !value.is_null())
-            .and_then(|value| bounded_scalar(value, 128))
-            .unwrap_or_else(|| "(unset)".to_string());
+        let value = match object.get("value") {
+            None | Some(Value::Null) => "(unset)".to_string(),
+            Some(value) => display_scalar(value, 128)
+                .map_err(|reason| format!("settings[{index}].value {reason}"))?,
+        };
         let persisted = object
             .get("persisted")
             .and_then(Value::as_bool)
@@ -416,9 +438,53 @@ fn parse_assignment_value(raw: &str) -> Value {
     Value::String(raw.to_string())
 }
 
+fn split_assignment_tokens<'a>(rest: &'a str, usage: &str) -> Result<Vec<&'a str>, String> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (index, ch) in rest.char_indices() {
+        if start.is_none() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            start = Some(index);
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ if ch.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    tokens.push(&rest[begin..index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_string || depth > 0 {
+        return Err(format!("unterminated value · usage: {usage}"));
+    }
+    if let Some(begin) = start {
+        tokens.push(&rest[begin..]);
+    }
+    Ok(tokens)
+}
+
 fn parse_assignments(rest: &str, usage: &str) -> Result<Map<String, Value>, String> {
     let mut values = Map::new();
-    for token in rest.split_whitespace() {
+    for token in split_assignment_tokens(rest, usage)? {
         let Some((key, raw)) = token.split_once('=') else {
             return Err(format!("expected key=value · usage: {usage}"));
         };
@@ -445,7 +511,7 @@ pub fn parse_setting_arguments(rest: &str) -> Result<Value, String> {
 /// Parsed `/action` invocation: optional owning panel, action id, and fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuidedActionRequest {
-    /// Owning panel id selected with `<panel>/<action>` or `panel=<id>`.
+    /// Owning panel id selected with `<panel>/<action>`.
     pub panel: Option<String>,
     /// Action id within the owning panel.
     pub action_id: String,
@@ -453,7 +519,7 @@ pub struct GuidedActionRequest {
     pub fields: Map<String, Value>,
 }
 
-const ACTION_USAGE: &str = "/action [panel=<id> | <panel>/<action>] <action> [key=value ...]";
+const ACTION_USAGE: &str = "/action [<panel>/]<action> [key=value ...]";
 
 fn parse_panel_id(raw: &str) -> Result<String, String> {
     if !valid_key(raw, 48) {
@@ -476,8 +542,7 @@ fn split_first_token(text: &str) -> Option<(&str, &str)> {
 /// Parse `/action` arguments with an optional panel selector into a request.
 pub fn parse_guided_action_request(rest: &str) -> Result<GuidedActionRequest, String> {
     let rest = rest.trim();
-    let (head, mut tail) =
-        split_first_token(rest).ok_or_else(|| format!("usage: {ACTION_USAGE}"))?;
+    let (head, tail) = split_first_token(rest).ok_or_else(|| format!("usage: {ACTION_USAGE}"))?;
     let mut panel = None;
     let action_token = if let Some((panel_raw, action_raw)) = head.split_once('/') {
         if panel_raw.is_empty() || action_raw.is_empty() || action_raw.contains('/') {
@@ -487,12 +552,6 @@ pub fn parse_guided_action_request(rest: &str) -> Result<GuidedActionRequest, St
         }
         panel = Some(parse_panel_id(panel_raw)?);
         action_raw
-    } else if let Some(panel_raw) = head.strip_prefix("panel=") {
-        panel = Some(parse_panel_id(panel_raw)?);
-        let (action_raw, rest_tail) = split_first_token(tail)
-            .ok_or_else(|| format!("missing action id · usage: {ACTION_USAGE}"))?;
-        tail = rest_tail;
-        action_raw
     } else {
         head
     };
@@ -501,20 +560,11 @@ pub fn parse_guided_action_request(rest: &str) -> Result<GuidedActionRequest, St
             "invalid action id `{action_token}` · usage: {ACTION_USAGE}"
         ));
     }
-    let mut fields = if tail.is_empty() {
+    let fields = if tail.is_empty() {
         Map::new()
     } else {
         parse_assignments(tail, ACTION_USAGE)?
     };
-    if let Some(value) = fields.remove("panel") {
-        if panel.is_some() {
-            return Err(format!("panel specified twice · usage: {ACTION_USAGE}"));
-        }
-        let raw = value
-            .as_str()
-            .ok_or_else(|| format!("invalid panel id · usage: {ACTION_USAGE}"))?;
-        panel = Some(parse_panel_id(raw)?);
-    }
     Ok(GuidedActionRequest {
         panel,
         action_id: action_token.to_string(),
@@ -552,24 +602,35 @@ mod tests {
         assert_eq!(fields["mode"], json!("safe"));
         assert!(parse_guided_action_arguments("").is_err());
 
-        let slash =
-            parse_guided_action_request("ops/run target=abc panel=ignored").expect_err("twice");
-        assert!(slash.contains("panel specified twice"), "{slash}");
-        let panel_first =
-            parse_guided_action_request("panel=ops run target=abc").expect("panel first");
-        assert_eq!(panel_first.panel.as_deref(), Some("ops"));
-        assert_eq!(panel_first.action_id, "run");
-        assert_eq!(panel_first.fields["target"], json!("abc"));
-        let panel_last =
-            parse_guided_action_request("run target=abc panel=ops").expect("panel last");
-        assert_eq!(panel_last.panel.as_deref(), Some("ops"));
-        let slash_form = parse_guided_action_request("ops/run target=abc").expect("slash form");
+        let slash_form =
+            parse_guided_action_request("ops/run target=abc panel=left").expect("slash form");
         assert_eq!(slash_form.panel.as_deref(), Some("ops"));
         assert_eq!(slash_form.action_id, "run");
         assert_eq!(slash_form.fields["target"], json!("abc"));
+        assert_eq!(slash_form.fields["panel"], json!("left"));
+        let panel_field =
+            parse_guided_action_request("run target=abc panel=ops").expect("panel field");
+        assert_eq!(panel_field.panel, None);
+        assert_eq!(panel_field.action_id, "run");
+        assert_eq!(panel_field.fields["panel"], json!("ops"));
+        assert!(parse_guided_action_request("panel=ops run target=abc").is_err());
         assert!(parse_guided_action_request("ops/").is_err());
         assert!(parse_guided_action_request("/run").is_err());
         assert!(parse_guided_action_request("bad panel/run").is_err());
+    }
+
+    #[test]
+    fn quoted_assignment_values_preserve_spaces() {
+        let setting =
+            parse_setting_arguments("name=\"hello world\" retries=2").expect("setting quoted");
+        assert_eq!(setting["name"], json!("hello world"));
+        assert_eq!(setting["retries"], json!(2));
+        let action =
+            parse_guided_action_request("ops/run name=\"hello world\"").expect("action quoted");
+        assert_eq!(action.fields["name"], json!("hello world"));
+        let escaped = parse_setting_arguments("name=\"say \\\"hi\\\"\"").expect("escaped quote");
+        assert_eq!(escaped["name"], json!("say \"hi\""));
+        assert!(parse_setting_arguments("name=\"unterminated").is_err());
     }
 
     #[test]
@@ -615,5 +676,29 @@ mod tests {
             }))
             .is_err()
         );
+
+        let long = "a".repeat(200);
+        let shown = parse_pack_settings_payload(&json!({
+            "settings": [
+                {
+                    "key": "long",
+                    "label": "Long",
+                    "kind": "string",
+                    "value": long
+                },
+                {
+                    "key": "absent",
+                    "label": "Absent",
+                    "kind": "string",
+                    "value": null
+                }
+            ]
+        }))
+        .expect("long saved value");
+        assert_ne!(shown[0].value, "(unset)");
+        assert!(shown[0].value.starts_with("aaaa"), "{}", shown[0].value);
+        assert!(shown[0].value.contains("truncated"), "{}", shown[0].value);
+        assert!(shown[0].value.len() <= 128, "{}", shown[0].value.len());
+        assert_eq!(shown[1].value, "(unset)");
     }
 }

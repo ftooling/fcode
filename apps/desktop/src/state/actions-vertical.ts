@@ -311,17 +311,30 @@ export async function activateVertical(body: Record<string, unknown>): Promise<b
   }
 }
 
+function verticalModeSlashCommand(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const packs = Array.isArray(state.verticalPacks) ? (state.verticalPacks as any[]) : [];
+  const active = state.activeVertical as any;
+  const candidates = active ? [active, ...packs] : packs;
+  for (const pack of candidates) {
+    const modes = Array.isArray(pack?.modes) ? pack.modes : [];
+    if (modes.some((mode: any) => String(mode?.slash_command ?? "").toLowerCase() === slash.toLowerCase())) {
+      return slash;
+    }
+  }
+  return null;
+}
+
 /** Run a declarative panel action command or vertical mode command. */
 export async function runVerticalPanelAction(command: string, args: string[] = []): Promise<void> {
   const trimmed = command.trim();
   if (!trimmed) return;
-  const slash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  for (const pack of state.verticalPacks as any[]) {
-    const modes = Array.isArray(pack?.modes) ? pack.modes : [];
-    if (modes.some((mode: any) => String(mode?.slash_command ?? "").toLowerCase() === slash.toLowerCase())) {
-      await activateVertical({ slash_command: slash });
-      return;
-    }
+  const slash = verticalModeSlashCommand(trimmed);
+  if (slash) {
+    await activateVertical({ slash_command: slash });
+    return;
   }
   try {
     const res = await apiPost<Json>("/api/v1/commands/run", {
@@ -360,6 +373,10 @@ export async function runVerticalGuidedAction(params: {
   const plugin = String(pack?.plugin ?? pack?.id ?? "").trim();
   const vertical = String(pack?.id ?? plugin).trim();
   if (!plugin || !params.actionId) return false;
+  const modeSlash = verticalModeSlashCommand(params.command);
+  if (modeSlash) {
+    return activateVertical({ slash_command: modeSlash });
+  }
   try {
     const res = await apiPost<Json>(
       `/api/v1/plugins/${encodeURIComponent(plugin)}/execute`,

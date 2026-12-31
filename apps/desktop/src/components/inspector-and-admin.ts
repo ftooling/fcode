@@ -501,13 +501,14 @@ function renderNotesInspector(): string {
   </div>`;
 }
 
-function syncVerticalInspectorTabs(): void {
+export function syncVerticalInspectorTabs(): void {
   const tabs = document.querySelector<HTMLElement>("#inspector-tabs");
   if (!tabs) return;
   const existing = tabs.querySelector<HTMLButtonElement>("[data-vertical-inspector-tab]");
   const pack = state.activeVertical as any;
   const panels = activeVerticalPanels("inspector");
-  if (!pack?.display_name || panels.length === 0) {
+  const hasSettings = state.verticalSettings.length > 0 || Boolean(state.verticalSettingsError);
+  if (!pack?.display_name || (panels.length === 0 && !hasSettings)) {
     existing?.remove();
     return;
   }

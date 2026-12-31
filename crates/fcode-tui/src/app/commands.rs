@@ -208,7 +208,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/action",
-        help: "Run a guided vertical action: /action [<panel>/]<id> or /action panel=<id> <id> [key=value ...]",
+        help: "Run a guided vertical action: /action [<panel>/]<id> [key=value ...]",
     },
     Command {
         name: "/vertical",

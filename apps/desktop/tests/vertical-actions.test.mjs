@@ -256,6 +256,22 @@ test("vertical settings load and save validated payloads through the daemon", as
   assert.match(failToasts[0], /vertical.settingsFailed/);
 });
 
+test("mode-backed guided actions activate the session vertical mode", async () => {
+  const { api, state, calls } = createHarness();
+  state.activeVertical = { id: "fmath", plugin: "fmath", modes: state.verticalPacks[0].modes };
+  const ok = await api.runVerticalGuidedAction({
+    panelId: "actions",
+    actionId: "prove",
+    command: "/prove",
+    fields: {},
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/v1/sessions/session-1/vertical");
+  assert.deepEqual(calls[0].body, { slash_command: "/prove" });
+  assert.equal(state.activeVerticalMode.id, "prove");
+});
+
 test("vertical guided actions validate fields and execute through the plugin endpoint", async () => {
   const { api, state, calls, gets, toasts } = createHarness({
     onGet: (path) => {
@@ -717,16 +733,189 @@ test("guided string fields preserve explicit empty strings when constraints allo
   assert.deepEqual(built.values, { note: "", tag: "" });
   assert.equal(Object.prototype.hasOwnProperty.call(built.values, "strict"), false);
 
-  const missing = contracts.buildGuidedFieldsPayload(fields, { strict: "" });
-  assert.equal(missing.ok, false);
-  assert.match(missing.error, /at least 1 characters/);
+  const optionalBounded = contracts.buildGuidedFieldsPayload(fields, { strict: "" });
+  assert.equal(optionalBounded.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(optionalBounded.values, "strict"), false);
 
   const required = contracts.parseGuidedActionFields([
     { key: "req", label: "Req", kind: "string", required: true },
+    { key: "bounded", label: "Bounded", kind: "string", required: true, min_length: 2, max_length: 8 },
   ]);
   const emptyRequired = contracts.buildGuidedFieldsPayload(required, { req: "" });
   assert.equal(emptyRequired.ok, false);
   assert.match(emptyRequired.error, /missing required field/);
+  const emptyBoundedRequired = contracts.buildGuidedFieldsPayload(required, { req: "ok", bounded: "" });
+  assert.equal(emptyBoundedRequired.ok, false);
+  assert.match(emptyBoundedRequired.error, /missing required field `bounded`/);
+});
+
+test("guided form inference preserves required flag and field bounds", () => {
+  const pack = {
+    id: "fmath",
+    plugin: "fmath",
+    display_name: "fMath",
+    panels: [
+      {
+        id: "form",
+        title: "Form",
+        kind: "form",
+        slot: "inspector",
+        actions: [
+          {
+            id: "run",
+            label: "Run",
+            command: "run",
+            fields: [
+              {
+                key: "target",
+                label: "Target",
+                kind: "string",
+                required: true,
+                min_length: 2,
+                max_length: 12,
+              },
+              { key: "retries", label: "Retries", kind: "number", min: 0, max: 5 },
+              { key: "note", label: "Note", kind: "string", required: false, min_length: 3 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const panels = loadVerticalPanelsModule(pack);
+  const html = panels.renderPanelSlot("inspector");
+  assert.match(html, /data-vertical-field="target"[^>]*data-required="true"/);
+  assert.match(html, /data-vertical-field="target"[^>]*data-min-length="2"/);
+  assert.match(html, /data-vertical-field="target"[^>]*data-max-length="12"/);
+  assert.match(html, /data-vertical-field="retries"[^>]*data-min="0"/);
+  assert.match(html, /data-vertical-field="retries"[^>]*data-max="5"/);
+  assert.match(html, /data-vertical-field="note"[^>]*data-min-length="3"/);
+  assert.doesNotMatch(html, /data-vertical-field="note"[^>]*data-required="true"/);
+
+  const makeControl = (key, kind, attrs) => ({
+    tagName: kind === "number" ? "INPUT" : "INPUT",
+    getAttribute: (name) => {
+      if (name === "data-vertical-field") return key;
+      if (name === "data-kind") return kind;
+      return attrs[name] ?? null;
+    },
+    querySelectorAll: () => [],
+  });
+  const form = {
+    querySelectorAll: (selector) =>
+      selector === "[data-vertical-field]"
+        ? [
+            makeControl("target", "string", {
+              "data-required": "true",
+              "data-min-length": "2",
+              "data-max-length": "12",
+            }),
+            makeControl("retries", "number", { "data-min": "0", "data-max": "5" }),
+            makeControl("note", "string", { "data-min-length": "3" }),
+          ]
+        : [],
+  };
+  const inferred = panels.inferVerticalActionFields(form);
+  assert.equal(inferred.length, 3);
+  assert.equal(inferred[0].required, true);
+  assert.equal(inferred[0].minLength, 2);
+  assert.equal(inferred[0].maxLength, 12);
+  assert.equal(inferred[1].min, 0);
+  assert.equal(inferred[1].max, 5);
+  assert.equal(inferred[2].required, false);
+  assert.equal(inferred[2].minLength, 3);
+
+  const blankRequired = contracts.buildGuidedFieldsPayload(inferred, {
+    target: "",
+    retries: "2",
+    note: "",
+  });
+  assert.equal(blankRequired.ok, false);
+  assert.match(blankRequired.error, /missing required field `target`/);
+  const optionalBlank = contracts.buildGuidedFieldsPayload(inferred, {
+    target: "ok",
+    retries: "2",
+    note: "",
+  });
+  assert.equal(optionalBlank.ok, true);
+  assert.deepEqual(optionalBlank.values, { target: "ok", retries: 2 });
+  const outOfRange = contracts.buildGuidedFieldsPayload(inferred, {
+    target: "ok",
+    retries: "9",
+    note: "",
+  });
+  assert.equal(outOfRange.ok, false);
+  assert.match(outOfRange.error, /must be at most 5/);
+});
+
+test("vertical inspector tab stays visible for settings without inspector panels", () => {
+  const shared = {
+    activeVertical: { id: "fmath", display_name: "fMath" },
+    verticalSettings: [{ key: "endpoint", label: "Endpoint", kind: "string", value: "x", persisted: false, options: [] }],
+    verticalSettingsError: "",
+  };
+  let panels = [];
+  const findExisting = [];
+  const fakeDocument = {
+    querySelector: (selector) => (selector === "#inspector-tabs" ? tabs : null),
+    createElement: () => ({
+      dataset: {},
+      attributes: {},
+      setAttribute(name, value) {
+        this.attributes[name] = value;
+      },
+    }),
+  };
+  const tabs = {
+    children: [],
+    querySelector: (selector) => {
+      if (selector === "[data-vertical-inspector-tab]") return findExisting[0] ?? null;
+      if (selector === "[data-panel='notes']") return null;
+      return null;
+    },
+    insertBefore(button) {
+      this.children.push(button);
+      findExisting[0] = button;
+    },
+  };
+  const previousDocument = globalThis.document;
+  globalThis.document = fakeDocument;
+  try {
+    const inspector = loadTsModule("src/components/inspector-and-admin.ts", {
+      "../state/store": { state: shared },
+      "./vertical-panels": {
+        activeVerticalPanels: () => panels,
+        renderPanelSlot: () => "",
+        renderSettingsFormMarkup: () => "",
+        renderStatusPillsMarkup: () => "",
+      },
+    });
+    inspector.syncVerticalInspectorTabs();
+    assert.equal(tabs.children.length, 1);
+    assert.equal(tabs.children[0].dataset.panel, "vertical");
+    assert.equal(tabs.children[0].textContent, "fMath");
+
+    shared.verticalSettings = [];
+    shared.verticalSettingsError = "invalid settings payload";
+    inspector.syncVerticalInspectorTabs();
+    assert.equal(tabs.children.length, 1, "settings error must keep the vertical tab");
+
+    shared.verticalSettingsError = "";
+    const removed = [];
+    findExisting[0] = { remove: () => removed.push(true) };
+    tabs.children = [];
+    inspector.syncVerticalInspectorTabs();
+    assert.equal(removed.length, 1, "tab must be removed without panels or settings");
+    findExisting[0] = null;
+
+    panels = [{ id: "actions", slot: "inspector" }];
+    shared.verticalSettings = [];
+    shared.verticalSettingsError = "";
+    inspector.syncVerticalInspectorTabs();
+    assert.equal(tabs.children.length, 1, "inspector panels keep the vertical tab");
+  } finally {
+    globalThis.document = previousDocument;
+  }
 });
 
 test("vertical form dictionaries preserve __proto__ keys safely", () => {

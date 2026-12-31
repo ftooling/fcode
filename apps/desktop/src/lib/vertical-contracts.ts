@@ -422,18 +422,18 @@ function coerceFieldInput(
     return { present: true, value: number };
   }
   if (!text) {
-    if (preserveEmptyString && kind === "string" && raw !== undefined) {
-      if (definition.required) {
-        return { error: `missing required field \`${key}\`` };
-      }
-      if (definition.minLength !== undefined && definition.minLength > 0) {
-        return { error: `invalid field \`${key}\`: must be at least ${definition.minLength} characters` };
-      }
+    if (definition.required) {
+      return { error: `missing required field \`${key}\`` };
+    }
+    if (
+      preserveEmptyString &&
+      kind === "string" &&
+      raw !== undefined &&
+      (definition.minLength === undefined || definition.minLength === 0)
+    ) {
       return { present: true, value: "" };
     }
-    return definition.required
-      ? { error: `missing required field \`${key}\`` }
-      : { present: false };
+    return { present: false };
   }
   if (hasControlChar(text)) {
     return { error: `invalid field \`${key}\`: control characters are not allowed` };
