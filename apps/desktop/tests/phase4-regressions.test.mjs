@@ -183,6 +183,10 @@ function createActionsModule() {
       loadSessionNotes: async () => {},
       loadSessionVertical: async () => {},
       loadVerticalPanels: async () => {},
+      loadVerticalSettings: async () => {},
+      loadVerticalStatusPills: async () => {},
+      runVerticalGuidedAction: async () => false,
+      saveVerticalSettings: async () => false,
       loadVerticals: async () => {},
     },
     "./store": {
@@ -420,6 +424,10 @@ function createIntegratedActionsHarness() {
       loadSessionNotes: async () => {},
       loadSessionVertical: async () => {},
       loadVerticalPanels: async () => {},
+      loadVerticalSettings: async () => {},
+      loadVerticalStatusPills: async () => {},
+      runVerticalGuidedAction: async () => false,
+      saveVerticalSettings: async () => false,
       loadVerticals: async () => {},
     },
     "./store": {

@@ -22,11 +22,12 @@ import { isLocale, t } from "../i18n";
 import { cleanSessionTitle, displayWorkspacePath, escapeHtml, type Json } from "../lib/format";
 import { THEME_OPTIONS, type ThemeId } from "../lib/themes";
 import { bindGlobalKeymap } from "../shortcuts/keymap";
-import { activeRepoCwd, applyUpdate, continueTurn, deleteSessionNote, exportSessionTranscript, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadSessionNotes, loadTelemetrySummary, loadVerticalPanels, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, refreshSessionMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, runVerticalPanelAction, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
+import { activeRepoCwd, applyUpdate, continueTurn, deleteSessionNote, exportSessionTranscript, fetchEnvironments, fetchGitBranches, fetchSystemInfo, fetchUpdateStatus, fetchWorkspaceRepos, loadExtensions, loadMemory, loadProvidersManage, loadSessionNotes, loadTelemetrySummary, loadVerticalPanels, loadVerticalSettings, loadVerticalStatusPills, newDraft, openWorkspace, patchSettings, pickWorkspace, refreshCatalog, refreshMcp, refreshSessionMcp, renameSession, resolveApproval, retryLastPrompt, revertEdit, runVerticalGuidedAction, runVerticalPanelAction, saveVerticalSettings, selectEnvironment, selectRepo, sendPrompt, startSwarm, stopTurn, switchGitBranch, switchLocale, switchModel, switchSession, updateDiagnostics } from "../state/actions";
 import { copySystemInfo, systemInfoMarkdown, restartToUpdate } from "../state/actions-settings";
 import { collapsedProjects, state, togglePinnedWorkspace } from "../state/store";
 import { PERMISSION_MODES, REASONING_EFFORTS, SETTINGS_SECTIONS, type PermissionMode, type ReasoningEffort, type SettingsSection } from "../state/types";
 import { $, applyTheme, renderArtifactsDrawer, renderChat, renderModeMenu, renderModelButton, renderSidePanel, renderUpdatePill, renderWorkspaceTabs, setInspector, toast } from "./shell-chrome";
+import { buildGuidedFieldsPayload, buildSettingsValuesPayload, collectVerticalFormValues, inferVerticalActionFields, parsePackSettingsPayload } from "./vertical-panels";
 import { bindComposerEvents } from "./shell-composer";
 import { closeAllFloatingSurfaces, closeFloatingSurface, openFloatingSurface } from "../ui/floating";
 import { mountSearchablePicker } from "../ui/picker";
@@ -618,6 +619,105 @@ function bindChatChrome(showShellView: (view: ShellView) => void): void {
   });
   $("#artifacts-pill").addEventListener("click", () => { state.artifactsOpen = true; renderArtifactsDrawer(); });
 }
+const verticalFormsInFlight = new WeakSet<HTMLFormElement>();
+
+async function submitVerticalForm(form: HTMLFormElement): Promise<boolean> {
+  if (verticalFormsInFlight.has(form)) return true;
+  verticalFormsInFlight.add(form);
+  const submit = typeof form.querySelector === "function"
+    ? form.querySelector<HTMLButtonElement>('button[type="submit"]')
+    : null;
+  const wasDisabled = submit?.disabled ?? false;
+  if (submit) submit.disabled = true;
+  try {
+    const settingsForm = form.closest<HTMLFormElement>("[data-vertical-settings-form]");
+    if (settingsForm) {
+      try {
+        const settings = parsePackSettingsPayload({ settings: state.verticalSettings });
+        const raw = collectVerticalFormValues(settingsForm, "data-vertical-setting");
+        const built = buildSettingsValuesPayload(settings, raw);
+        if (!built.ok) {
+          toast(t("vertical.settingsInvalid", { error: built.error ?? "invalid settings" }));
+          return true;
+        }
+        await saveVerticalSettings(built.values ?? {});
+      } catch (error) {
+        toast(t("vertical.settingsInvalid", { error: String((error as Error)?.message ?? error) }));
+      }
+      return true;
+    }
+    const actionForm = form.closest<HTMLFormElement>("[data-vertical-action-form]");
+    if (actionForm) {
+      try {
+        const actionId = actionForm.dataset.verticalAction ?? "";
+        const command = actionForm.dataset.verticalCommand ?? "";
+        const panelId = actionForm.dataset.verticalPanel ?? "";
+        if (!actionId || !command) return true;
+        const fields = inferVerticalActionFields(actionForm);
+        const raw = collectVerticalFormValues(actionForm, "data-vertical-field");
+        const built = buildGuidedFieldsPayload(fields, raw);
+        if (!built.ok) {
+          toast(t("vertical.invalidActionFields", { error: built.error ?? "invalid fields" }));
+          return true;
+        }
+        await runVerticalGuidedAction({
+          panelId,
+          actionId,
+          command,
+          fields: built.values ?? {},
+        });
+      } catch (error) {
+        toast(t("vertical.panelActionFailed", { error: String((error as Error)?.message ?? error) }));
+      }
+      return true;
+    }
+    return false;
+  } finally {
+    if (submit) submit.disabled = wasDisabled;
+    verticalFormsInFlight.delete(form);
+  }
+}
+
+function verticalActionButton(target: HTMLElement | null): HTMLElement | null {
+  const button = target?.closest<HTMLElement>("button[data-vertical-command]");
+  if (!button || button.closest("[data-vertical-action-form]")) return null;
+  return button;
+}
+
+export function bindVerticalContainer(node: HTMLElement | null): void {
+  if (!node) return;
+  node.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const refresh = target.closest<HTMLElement>("[data-vertical-refresh]");
+    if (refresh) {
+      void Promise.all([loadVerticalPanels(), loadVerticalStatusPills()]);
+      return;
+    }
+    const actionEl = verticalActionButton(target);
+    if (actionEl) {
+      const command = actionEl.dataset.verticalCommand ?? "";
+      let args: string[] = [];
+      try {
+        const parsed = JSON.parse(actionEl.dataset.verticalArgs ?? "[]");
+        if (Array.isArray(parsed)) args = parsed.map(String);
+      } catch {
+        args = [];
+      }
+      void runVerticalPanelAction(command, args);
+    }
+  });
+  node.addEventListener("submit", async (event) => {
+    const form = event.target as HTMLFormElement;
+    if (!form?.matches?.("[data-vertical-settings-form], [data-vertical-action-form]")) return;
+    event.preventDefault();
+    try {
+      await submitVerticalForm(form);
+    } catch (error) {
+      toast(String(error));
+    }
+  });
+}
+
 function bindInspectorChrome(): void {
   $("#approval-slot").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
@@ -634,7 +734,9 @@ function bindInspectorChrome(): void {
     state.inspector = panel;
     if (panel === "memory") void loadMemory();
     if (panel === "notes") void loadSessionNotes();
-    if (panel === "vertical") void loadVerticalPanels();
+    if (panel === "vertical") {
+      void Promise.all([loadVerticalPanels(), loadVerticalStatusPills(), loadVerticalSettings()]);
+    }
     if (panel === "snapshot") void refreshSessionMcp();
     renderInspectorView(startSwarm); setInspector(true);
   });
@@ -662,8 +764,11 @@ function bindInspectorChrome(): void {
     if (target.closest("[data-note-export]")) { void exportSessionTranscript(); return; }
     if (target.closest("[data-notes-retry]")) { void loadSessionNotes(); return; }
     const verticalRefresh = target.closest<HTMLElement>("[data-vertical-refresh]")?.dataset.verticalRefresh;
-    if (verticalRefresh !== undefined && target.closest("[data-vertical-refresh]")) { void loadVerticalPanels(); return; }
-    const actionEl = target.closest<HTMLElement>("[data-vertical-command]");
+    if (verticalRefresh !== undefined && target.closest("[data-vertical-refresh]")) {
+      void Promise.all([loadVerticalPanels(), loadVerticalStatusPills()]);
+      return;
+    }
+    const actionEl = verticalActionButton(target);
     if (actionEl) {
       const command = actionEl.dataset.verticalCommand ?? "";
       let args: string[] = [];
@@ -679,24 +784,7 @@ function bindInspectorChrome(): void {
     if (target.closest("[data-action='start-swarm']")) showSwarmModal(startSwarm);
   });
   for (const container of ["#vertical-workbench", "#vertical-sidebar", "#vertical-topbar-panels"]) {
-    const node = document.querySelector<HTMLElement>(container);
-    node?.addEventListener("click", (event) => {
-      const target = event.target as HTMLElement;
-      const refresh = target.closest<HTMLElement>("[data-vertical-refresh]");
-      if (refresh) { void loadVerticalPanels(); return; }
-      const actionEl = target.closest<HTMLElement>("[data-vertical-command]");
-      if (actionEl) {
-        const command = actionEl.dataset.verticalCommand ?? "";
-        let args: string[] = [];
-        try {
-          const parsed = JSON.parse(actionEl.dataset.verticalArgs ?? "[]");
-          if (Array.isArray(parsed)) args = parsed.map(String);
-        } catch {
-          args = [];
-        }
-        void runVerticalPanelAction(command, args);
-      }
-    });
+    bindVerticalContainer(document.querySelector<HTMLElement>(container));
   }
   $("#inspector-body").addEventListener("input", (event) => {
     const input = event.target as HTMLInputElement;
@@ -707,6 +795,7 @@ function bindInspectorChrome(): void {
     const form = event.target as HTMLFormElement;
     event.preventDefault();
     try {
+      if (await submitVerticalForm(form)) return;
       await handleSharedFormSubmit(form, {
         toast,
         onAfterChange: () => renderInspectorView(startSwarm),
