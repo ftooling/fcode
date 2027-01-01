@@ -1698,6 +1698,25 @@ fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
     lines.join("\n")
 }
 
+const HANDOFF_OPEN: &str = "<handoff-summary>";
+const HANDOFF_CLOSE: &str = "</handoff-summary>";
+
+/// The child's system prompt append: the parent's own text plus only the latest
+/// handoff summary, which replaces the block left by an earlier handoff.
+fn handoff_append(existing: Option<&str>, summary: &str) -> String {
+    let mut kept = existing.unwrap_or_default().to_string();
+    if let (Some(start), Some(end)) = (kept.find(HANDOFF_OPEN), kept.rfind(HANDOFF_CLOSE))
+        && start < end
+    {
+        kept.replace_range(start..end + HANDOFF_CLOSE.len(), "");
+    }
+    let block = format!("{HANDOFF_OPEN}\n{summary}\n{HANDOFF_CLOSE}");
+    match kept.trim() {
+        "" => block,
+        kept => format!("{kept}\n\n{block}"),
+    }
+}
+
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/handoff", request_body = HandoffBody, responses((status = 200, description = "Handoff child session created")))]
 async fn handoff_session(
     State(state): State<Arc<DaemonState>>,
@@ -1731,10 +1750,7 @@ async fn handoff_session(
         .map(ToString::to_string)
         .unwrap_or_else(|| snapshot.summary.model.clone());
     let base_options = state.engine.session_options(parent_id);
-    let append = match base_options.system_prompt_append {
-        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
-        _ => summary.clone(),
-    };
+    let append = handoff_append(base_options.system_prompt_append.as_deref(), &summary);
     let (parent_env_id, is_remote, parent_local_only) = {
         let _bind_guard = state.environments.lock_bind_sync();
         let parent_local_only = state.session_is_local_only(parent_id);
@@ -2490,6 +2506,56 @@ mod tests {
         );
         assert_eq!(handoff["remote_workspace"], json!(false));
         assert!(!state.engine.session_is_remote(handoff_id));
+    }
+
+    #[tokio::test]
+    async fn repeated_handoff_does_not_stack_earlier_summaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "system_prompt_append": "workspace rule",
+            })),
+        )
+        .await;
+        let mut current = created["session"]["id"].as_str().expect("id").to_string();
+        let mut parent = String::new();
+        for _ in 0..3 {
+            parent.clone_from(&current);
+            let handoff = call_json(
+                app.clone(),
+                "POST",
+                &format!("/api/v1/sessions/{current}/handoff"),
+                Some(json!({})),
+            )
+            .await;
+            current = handoff["session"]["id"].as_str().expect("id").to_string();
+        }
+        let append = state
+            .engine
+            .session_options(current.parse().expect("uuid"))
+            .system_prompt_append
+            .expect("append");
+        assert!(append.contains("workspace rule"), "{append}");
+        assert_eq!(
+            append.matches("Handoff from session").count(),
+            1,
+            "{append}"
+        );
+        assert!(
+            append.contains(&format!("Handoff from session `{parent}`")),
+            "{append}"
+        );
     }
 
     #[tokio::test]
