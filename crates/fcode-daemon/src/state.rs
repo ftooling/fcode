@@ -24,6 +24,7 @@ use crate::environments::EnvironmentRegistry;
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::PermissionRegistry;
 use crate::provider_backend::ProviderBackend;
+use crate::provider_connect::ConnectFlowStore;
 use crate::provider_pool::ProviderPoolRegistry;
 use crate::read_only::ReadOnlyRegistry;
 use crate::session_policy::SessionPolicyRegistry;
@@ -46,6 +47,8 @@ pub struct DaemonState {
     pub provider: Option<Arc<ProviderBackend>>,
     /// Live multi-key pool registry across providers.
     pub pools: Arc<ProviderPoolRegistry>,
+    /// Pending provider sign-in flows (device-code/browser). Secrets never stored here.
+    pub connect_flows: ConnectFlowStore,
     /// Cordis-style composable plugin runtime.
     pub plugins: Arc<RwLock<CordisRuntime>>,
     /// Local-first SQLite telemetry store.
@@ -163,6 +166,7 @@ impl DaemonState {
                 &ProvidersDocument::default(),
                 &BTreeMap::new(),
             )),
+            connect_flows: ConnectFlowStore::new(),
             plugins: Arc::new(RwLock::new(CordisRuntime::new())),
             telemetry: Arc::new(Mutex::new(telemetry)),
             read_only: ReadOnlyRegistry::new(),

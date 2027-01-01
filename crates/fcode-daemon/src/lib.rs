@@ -26,6 +26,7 @@ pub mod permission;
 pub mod plugins_api;
 pub mod posthog;
 pub mod provider_backend;
+pub mod provider_connect;
 pub mod provider_pool;
 pub mod providers_api;
 pub mod read_only;
