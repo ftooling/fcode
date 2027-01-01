@@ -24,6 +24,7 @@ use crate::environments::EnvironmentRegistry;
 use crate::mcp_session::McpSessionRegistry;
 use crate::permission::PermissionRegistry;
 use crate::provider_backend::ProviderBackend;
+use crate::provider_connect::ConnectFlowStore;
 use crate::provider_pool::ProviderPoolRegistry;
 use crate::read_only::ReadOnlyRegistry;
 use crate::session_policy::SessionPolicyRegistry;
@@ -46,6 +47,8 @@ pub struct DaemonState {
     pub provider: Option<Arc<ProviderBackend>>,
     /// Live multi-key pool registry across providers.
     pub pools: Arc<ProviderPoolRegistry>,
+    /// Pending provider sign-in flows (device-code/browser). Secrets never stored here.
+    pub connect_flows: ConnectFlowStore,
     /// Cordis-style composable plugin runtime.
     pub plugins: Arc<RwLock<CordisRuntime>>,
     /// Local-first SQLite telemetry store.
@@ -163,6 +166,7 @@ impl DaemonState {
                 &ProvidersDocument::default(),
                 &BTreeMap::new(),
             )),
+            connect_flows: ConnectFlowStore::new(),
             plugins: Arc::new(RwLock::new(CordisRuntime::new())),
             telemetry: Arc::new(Mutex::new(telemetry)),
             read_only: ReadOnlyRegistry::new(),
@@ -193,6 +197,11 @@ impl DaemonState {
             remote_pairing_sas: Arc::new(Mutex::new(BTreeMap::new())),
             remote_device_streams: Arc::new(Mutex::new(BTreeMap::new())),
         };
+        state
+            .mcp
+            .set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(
+                &state.mcp_config_file,
+            ));
         let environments = Arc::clone(&state.environments);
         state.restore_worktree_constraints(&environments);
         state
@@ -406,12 +415,18 @@ impl DaemonState {
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
         self.mcp = mcp;
+        self.mcp
+            .set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(
+                &self.mcp_config_file,
+            ));
         self
     }
 
     /// Override the static `mcp.json` file used for new sessions.
     #[must_use]
     pub fn with_mcp_config_file(mut self, path: std::path::PathBuf) -> Self {
+        self.mcp
+            .set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(&path));
         self.mcp_config_file = path;
         self
     }

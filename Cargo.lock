@@ -892,6 +892,7 @@ dependencies = [
  "fcode-winjob",
  "fs2",
  "futures",
+ "getrandom 0.4.4",
  "gix",
  "glob",
  "http-body-util",

@@ -110,6 +110,26 @@ impl DaemonClient {
         self.post("/api/v1/providers/connect", body).await
     }
 
+    /// Start provider sign-in flow (api_key/device_code/browser).
+    pub async fn connect_start(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/start", body).await
+    }
+
+    /// Poll a pending device-code sign-in flow.
+    pub async fn connect_poll(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/poll", body).await
+    }
+
+    /// Complete a browser/code-paste sign-in flow.
+    pub async fn connect_complete(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/complete", body).await
+    }
+
+    /// Verify a stored provider connection with one test call.
+    pub async fn connect_verify(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/verify", body).await
+    }
+
     /// Discover active vertical workbench packs, modes, and panels.
     pub async fn verticals(&self) -> Result<Value, String> {
         self.get("/api/v1/verticals").await
