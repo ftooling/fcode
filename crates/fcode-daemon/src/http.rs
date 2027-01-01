@@ -1698,18 +1698,22 @@ fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
     lines.join("\n")
 }
 
-const HANDOFF_OPEN: &str = "<handoff-summary>";
-const HANDOFF_CLOSE: &str = "</handoff-summary>";
+const HANDOFF_OPEN: &str = "<!-- fcode:handoff -->";
+const HANDOFF_CLOSE: &str = "<!-- /fcode:handoff -->";
 
 /// The child's system prompt append: the parent's own text plus only the latest
 /// handoff summary, which replaces the block left by an earlier handoff.
 fn handoff_append(existing: Option<&str>, summary: &str) -> String {
     let mut kept = existing.unwrap_or_default().to_string();
-    if let (Some(start), Some(end)) = (kept.find(HANDOFF_OPEN), kept.rfind(HANDOFF_CLOSE))
-        && start < end
+    // The generated block is the last opening marker and the close after it, so
+    // operator text that mentions a marker earlier on stays untouched.
+    if let Some(start) = kept.rfind(HANDOFF_OPEN)
+        && let Some(length) = kept[start..].find(HANDOFF_CLOSE)
     {
-        kept.replace_range(start..end + HANDOFF_CLOSE.len(), "");
+        kept.replace_range(start..start + length + HANDOFF_CLOSE.len(), "");
     }
+    // A summary can quote a marker; defuse it so the block stays unambiguous.
+    let summary = summary.replace("fcode:handoff", "fcode handoff");
     let block = format!("{HANDOFF_OPEN}\n{summary}\n{HANDOFF_CLOSE}");
     match kept.trim() {
         "" => block,
@@ -2506,6 +2510,23 @@ mod tests {
         );
         assert_eq!(handoff["remote_workspace"], json!(false));
         assert!(!state.engine.session_is_remote(handoff_id));
+    }
+
+    #[test]
+    fn handoff_append_keeps_operator_text_that_mentions_the_markers() {
+        for operator in [
+            "Keep literal <handoff-summary> in examples. Always run tests.",
+            "Keep literal <!-- fcode:handoff --> in examples. Always run tests.",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            let second = handoff_append(Some(&first), "second <!-- /fcode:handoff --> tail");
+            let third = handoff_append(Some(&second), "third");
+            assert!(third.starts_with(operator), "{third}");
+            assert!(third.contains("third"), "{third}");
+            assert!(!third.contains("first"), "{third}");
+            assert!(!third.contains("second"), "{third}");
+            assert!(!third.contains("tail"), "{third}");
+        }
     }
 
     #[tokio::test]
