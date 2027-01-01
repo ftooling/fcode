@@ -1377,23 +1377,87 @@ struct SearchQuery {
     q: String,
     #[serde(default)]
     limit: Option<u32>,
+    /// `exact` (default) or `hybrid`. Hybrid uses deterministic local reranking
+    /// over FTS5 candidates and makes no remote network calls.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Optional source: `journal` (default) or `memory`.
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn parse_search_mode(
+    value: Option<&str>,
+) -> Result<fcode_memory::SearchMode, (StatusCode, Json<Value>)> {
+    match value
+        .unwrap_or("exact")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "exact" => Ok(fcode_memory::SearchMode::Exact),
+        "hybrid" | "local" => Ok(fcode_memory::SearchMode::Hybrid),
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_mode",
+            format!("unknown search mode `{other}` (expected exact or hybrid)"),
+        )),
+    }
 }
 
 async fn memory_search(
     State(state): State<Arc<DaemonState>>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let hits = state
-        .engine
-        .search_journal(&query.q, query.limit.unwrap_or(50).min(200))
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "search",
-                error.to_string(),
-            )
-        })?;
-    Ok(Json(json!({"hits": hits})))
+    let mode = parse_search_mode(query.mode.as_deref())?;
+    let limit = query.limit.unwrap_or(50).min(200);
+    let source = query
+        .source
+        .as_deref()
+        .unwrap_or("journal")
+        .trim()
+        .to_ascii_lowercase();
+    match source.as_str() {
+        "" | "journal" | "journals" => {
+            let hits = state
+                .engine
+                .search_journal_with_mode(&query.q, limit, mode)
+                .map_err(|error| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "search",
+                        error.to_string(),
+                    )
+                })?;
+            Ok(Json(json!({
+                "hits": hits,
+                "mode": mode,
+                "source": "journal",
+            })))
+        }
+        "memory" | "memories" | "items" => {
+            let hits = state
+                .engine
+                .search_memory_items(&query.q, limit, mode)
+                .map_err(|error| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "search",
+                        error.to_string(),
+                    )
+                })?;
+            Ok(Json(json!({
+                "hits": hits,
+                "mode": mode,
+                "source": "memory",
+            })))
+        }
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_source",
+            format!("unknown search source `{other}` (expected journal or memory)"),
+        )),
+    }
 }
 
 async fn memory_oplog(
@@ -2066,5 +2130,151 @@ mod settled_turns_tests {
             ),
         }));
         assert!(settled.ids.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod memory_search_api_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct DummyBackend;
+
+    #[async_trait::async_trait]
+    impl fcode_core::ModelBackend for DummyBackend {
+        async fn complete(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelReply, fcode_core::CoreError> {
+            Ok(fcode_core::ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                attempts: 1,
+            })
+        }
+
+        async fn step(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelStep, fcode_core::CoreError> {
+            Ok(fcode_core::ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+                attempts: 1,
+            })
+        }
+    }
+
+    fn test_state() -> (tempfile::TempDir, Arc<DaemonState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("memory-search-api.sqlite3"),
+            Arc::new(DummyBackend),
+        )
+        .expect("engine");
+        (dir, Arc::new(DaemonState::new(engine)))
+    }
+
+    async fn json_response(response: axum::response::Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn put_memory_item(state: &Arc<DaemonState>, content: &str) {
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/memory")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"layer":"semantic","content":content}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, _body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn memory_search_mode_and_source_validation() {
+        let (_dir, state) = test_state();
+        put_memory_item(&state, "allocator leak note").await;
+
+        // journal source (default) accepts hybrid mode
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=hybrid&source=journal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "hybrid");
+        assert_eq!(body["source"], "journal");
+
+        // memory/items source accepts local alias
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=local&source=memory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "hybrid");
+        assert_eq!(body["source"], "memory");
+        assert!(body["hits"].as_array().is_some_and(|hits| !hits.is_empty()));
+
+        // invalid mode
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=bogus&source=memory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_search_mode");
+
+        // invalid source
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=hybrid&source=nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_search_source");
     }
 }
