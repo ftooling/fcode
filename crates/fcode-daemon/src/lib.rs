@@ -46,7 +46,9 @@ pub use acp_executor::EngineAcpExecutor;
 pub use dispatcher::WorkspaceDispatcher;
 pub use lsp::{LspLanguage, LspManager};
 pub use mcp_session::McpSessionRegistry;
-pub use provider_backend::{ProviderBackend, ReqwestTransport};
+pub use provider_backend::{
+    AGENT_SYSTEM_PROMPT, ProviderBackend, ReqwestTransport, tool_definitions,
+};
 pub use state::DaemonState;
 
 /// The crate name, retained for smoke checks.
