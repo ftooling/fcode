@@ -24,7 +24,7 @@ pub(super) async fn cmd_notes(args: Vec<String>) -> Result<(), String> {
             }
             let api = ensure_daemon().await?;
             let path = match &session {
-                Some(id) => format!("/api/v1/sessions/{}/notes", urlencode(id)),
+                Some(id) => format!("/api/v1/sessions/{}/notes", path_segment(id)?),
                 None => "/api/v1/notes".to_string(),
             };
             let value = api.get(&path).await?;
@@ -83,7 +83,7 @@ pub(super) async fn cmd_notes(args: Vec<String>) -> Result<(), String> {
             let api = ensure_daemon().await?;
             let value = api
                 .post(
-                    &format!("/api/v1/sessions/{}/notes", urlencode(&session)),
+                    &format!("/api/v1/sessions/{}/notes", path_segment(&session)?),
                     json!({"title": title, "body": body}),
                 )
                 .await?;
@@ -113,8 +113,8 @@ pub(super) async fn cmd_notes(args: Vec<String>) -> Result<(), String> {
             let api = ensure_daemon().await?;
             api.delete(&format!(
                 "/api/v1/sessions/{}/notes/{}",
-                urlencode(&session),
-                urlencode(&note_id)
+                path_segment(&session)?,
+                path_segment(&note_id)?
             ))
             .await?;
             println!("deleted note {note_id}");
@@ -143,7 +143,7 @@ pub(super) async fn cmd_notes(args: Vec<String>) -> Result<(), String> {
             let value = api
                 .get(&format!(
                     "/api/v1/sessions/{}/notes/export",
-                    urlencode(&session)
+                    path_segment(&session)?
                 ))
                 .await?;
             let markdown = value["markdown"].as_str().unwrap_or("");

@@ -1261,6 +1261,7 @@ impl ProviderBackend {
             Vec::new()
         };
         if with_tools && let Some(mcp) = &self.mcp {
+            mcp.wait_for_initial_discovery(request.session_id).await;
             for descriptor in mcp.tool_definitions(request.session_id) {
                 tools.push(ToolDefinition::function(
                     descriptor.name,
@@ -1812,6 +1813,16 @@ fn load_providers_doc() -> Result<ProvidersDocument, CoreError> {
         .map_err(|error| CoreError::InvalidRequest(format!("parse {}: {error}", path.display())))
 }
 
+/// Validate provider endpoint, wire, and model shape without requiring credentials.
+///
+/// Used by OAuth flow startup where credentials may not exist yet.
+pub(crate) fn validate_provider_doc_entry_shape_without_credentials(
+    name: &str,
+    entry: &StoredProviderConfig,
+) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
+    validate_provider_doc_entry_shape_inner(name, entry, false)
+}
+
 /// Validate one persisted provider entry exactly as runtime reload expects.
 ///
 /// Returns the validated custom wire/policy/locality so reload and save
@@ -1820,6 +1831,14 @@ fn load_providers_doc() -> Result<ProvidersDocument, CoreError> {
 pub(crate) fn validate_provider_doc_entry_shape(
     name: &str,
     entry: &StoredProviderConfig,
+) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
+    validate_provider_doc_entry_shape_inner(name, entry, true)
+}
+
+fn validate_provider_doc_entry_shape_inner(
+    name: &str,
+    entry: &StoredProviderConfig,
+    require_credentials: bool,
 ) -> Result<(String, WireKind, bool, fcode_provider::ModelPolicy), CoreError> {
     if name.is_empty()
         || name.len() > 48
@@ -1851,7 +1870,12 @@ pub(crate) fn validate_provider_doc_entry_shape(
         validate_provider_base_url(&entry.base_url).map_err(CoreError::InvalidRequest)?;
     }
     let local = !is_vertex && is_loopback_base(&entry.base_url);
-    if !is_vertex && entry.api_key_env.is_none() && entry.keys.is_empty() && !local {
+    if require_credentials
+        && !is_vertex
+        && entry.api_key_env.is_none()
+        && entry.keys.is_empty()
+        && !local
+    {
         return Err(CoreError::InvalidRequest(format!(
             "provider `{name}` needs api_key_env or a key entry unless it is a loopback server"
         )));

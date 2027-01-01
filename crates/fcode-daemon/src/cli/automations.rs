@@ -101,7 +101,10 @@ pub(super) async fn cmd_automations(mut args: Vec<String>) -> Result<(), String>
             let id = args.first().ok_or("automations run requires a job id")?;
             let api = ensure_daemon().await?;
             let res = api
-                .post(&format!("/api/v1/automations/{id}/run"), json!({}))
+                .post(
+                    &format!("/api/v1/automations/{}/run", path_segment(id)?),
+                    json!({}),
+                )
                 .await?;
             println!(
                 "{}",
