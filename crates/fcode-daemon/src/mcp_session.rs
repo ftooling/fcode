@@ -844,8 +844,20 @@ impl McpSessionRegistry {
             return;
         }
         let deadline = Instant::now() + INITIAL_DISCOVERY_WAIT_TIMEOUT;
-        while self.has_pending_discovery(session_id).await && Instant::now() < deadline {
-            tokio::time::sleep(PENDING_DISCOVERY_POLL_INTERVAL).await;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.has_pending_discovery(session_id)).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(PENDING_DISCOVERY_POLL_INTERVAL.min(remaining)).await;
         }
     }
 
@@ -1975,6 +1987,93 @@ done
 
         registry.disconnect_session(trusted_session).await;
         registry.disconnect_session(untrusted_session).await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_initial_discovery_bounds_probe_blocked_on_held_client_lock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let _ = accepted_tx.send(());
+            let _ = shutdown_rx.await;
+            drop(socket);
+            drop(listener);
+        });
+        let config = McpServerConfig {
+            name: "unresponsive".to_string(),
+            transport: "streamable_http".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: Some(format!("http://127.0.0.1:{port}/mcp")),
+            headers: BTreeMap::new(),
+            bearer_token: None,
+            timeout_ms: Some(30_000),
+            trusted: Some(false),
+            enabled: true,
+            disabled_tools: Vec::new(),
+        };
+        let registry = McpSessionRegistry::new();
+        let session = SessionId::new();
+        registry
+            .connect_servers(session, &[config], false, false)
+            .await
+            .expect("connect_servers returns immediately");
+        accepted_rx
+            .await
+            .expect("background connection reaches the server");
+        let server_entry = {
+            let sessions = registry
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(&sessions.get(&session).expect("session entry").servers[0])
+        };
+        let held_lock = server_entry.client.lock().await;
+        let started = Instant::now();
+        tokio::time::timeout(
+            INITIAL_DISCOVERY_WAIT_TIMEOUT + Duration::from_secs(1),
+            registry.wait_for_initial_discovery(session),
+        )
+        .await
+        .expect("wait_for_initial_discovery must return by its deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= INITIAL_DISCOVERY_WAIT_TIMEOUT - Duration::from_millis(50),
+            "wait returned before the discovery deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed <= INITIAL_DISCOVERY_WAIT_TIMEOUT + Duration::from_millis(500),
+            "wait exceeded the discovery deadline: {elapsed:?}"
+        );
+        assert!(
+            !server_entry.cancel.is_cancelled(),
+            "bounded wait must not cancel background discovery"
+        );
+        assert_eq!(registry.finished_background_connections(), 0);
+        assert!(
+            server_entry.client.try_lock().is_err(),
+            "the probe deadline must not disturb the held client lock"
+        );
+        drop(held_lock);
+        let _ = shutdown_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.finished_background_connections() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(PENDING_DISCOVERY_POLL_INTERVAL).await;
+        }
+        assert_eq!(
+            registry.finished_background_connections(),
+            1,
+            "background connection must still finish after the bounded wait"
+        );
+        server.await.expect("server task");
+        registry.disconnect_session(session).await;
     }
 
     #[tokio::test]

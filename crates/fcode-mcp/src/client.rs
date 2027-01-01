@@ -478,6 +478,11 @@ struct AbortTaskOnDrop {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static SSE_READER_READY: Arc<tokio::sync::Notify>;
+}
+
 impl AbortTaskOnDrop {
     fn new(task: tokio::task::JoinHandle<()>) -> Self {
         Self { task: Some(task) }
@@ -1300,6 +1305,8 @@ impl SseTransport {
         // cleanup in the task itself, so the guard aborts the reader on every
         // early return and on cancellation until `SseTransport` owns it.
         let task_guard = AbortTaskOnDrop::new(task);
+        #[cfg(test)]
+        let _ = SSE_READER_READY.try_with(|ready| ready.notify_one());
         let endpoint = match tokio::time::timeout(timeout, endpoint_rx).await {
             Ok(Ok(Ok(endpoint))) => endpoint,
             Ok(Ok(Err(error))) => {
@@ -1636,7 +1643,6 @@ mod tests {
     async fn sse_reader_task_aborts_when_connect_future_is_dropped() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let (headers_sent_tx, headers_sent_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut request = [0u8; 1024];
@@ -1647,7 +1653,6 @@ mod tests {
                 )
                 .await
                 .expect("write headers");
-            let _ = headers_sent_tx.send(());
             let (mut reader, mut writer) = socket.into_split();
             let frame = "data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n\n";
             let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
@@ -1674,11 +1679,19 @@ mod tests {
                 () = tokio::time::sleep(Duration::from_secs(3)) => false,
             }
         });
+        let reader_ready = Arc::new(tokio::sync::Notify::new());
+        let reader_ready_task = Arc::clone(&reader_ready);
         let connect = tokio::spawn(async move {
-            McpClient::connect(test_config("sse", format!("http://127.0.0.1:{port}/sse"))).await
+            SSE_READER_READY
+                .scope(
+                    reader_ready_task,
+                    McpClient::connect(test_config("sse", format!("http://127.0.0.1:{port}/sse"))),
+                )
+                .await
         });
-        headers_sent_rx.await.expect("SSE headers sent");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(2), reader_ready.notified())
+            .await
+            .expect("SSE reader task must be created before cancellation");
         connect.abort();
         let _ = connect.await;
         assert!(
