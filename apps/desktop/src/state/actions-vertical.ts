@@ -3,9 +3,13 @@
 
 //! Vertical workbench, declarative panel, and session notes actions.
 
-import { apiDelete, apiGet, apiPost } from "../api/client";
+import { apiDelete, apiGet, apiPost, apiPut } from "../api/client";
 import { t } from "../i18n";
 import type { Json } from "../lib/format";
+import {
+  parsePackSettingsPayload,
+  parseStatusPillsPayload,
+} from "../lib/vertical-contracts";
 import { PERMISSION_MODES, type PermissionMode } from "./types";
 import { resolvedTheme, state } from "./store";
 import { hooks } from "./actions-context";
@@ -77,6 +81,18 @@ export function applyVerticalAccent(): void {
   root.style.setProperty("--vertical-accent-soft", `${accent}1f`);
 }
 
+function clearVerticalExtensionState(): void {
+  state.verticalStatusPills = [];
+  state.verticalStatusPillsError = "";
+  state.verticalSettings = [];
+  state.verticalSettingsError = "";
+}
+
+function activeVerticalTarget(): string {
+  const pack = state.activeVertical as any;
+  return String(pack?.id ?? pack?.plugin ?? "").trim();
+}
+
 /** Discover active vertical workbench packs from the daemon. */
 export async function loadVerticals(): Promise<void> {
   try {
@@ -87,6 +103,7 @@ export async function loadVerticals(): Promise<void> {
       state.activeVertical = null;
       state.activeVerticalMode = null;
       state.verticalPanelData = {};
+      clearVerticalExtensionState();
       applyVerticalAccent();
     }
     refreshViews();
@@ -100,6 +117,7 @@ function applySessionVerticalResponse(value: Json): void {
   const mode = (value as any).mode ?? null;
   state.activeVertical = pack;
   state.activeVerticalMode = mode;
+  clearVerticalExtensionState();
   const permission = String((value as any).permission_mode ?? "");
   if (PERMISSION_MODES.includes(permission as PermissionMode)) {
     state.permissionMode = permission as PermissionMode;
@@ -115,6 +133,7 @@ export async function loadSessionVertical(sessionId?: string): Promise<void> {
     state.activeVertical = null;
     state.activeVerticalMode = null;
     state.verticalPanelData = {};
+    clearVerticalExtensionState();
     applyVerticalAccent();
     refreshViews();
     return;
@@ -126,9 +145,86 @@ export async function loadSessionVertical(sessionId?: string): Promise<void> {
     if ((state.session ?? "") !== target) return;
     applySessionVerticalResponse(value);
     refreshViews();
-    await loadVerticalPanels();
+    await Promise.all([
+      loadVerticalPanels(),
+      loadVerticalStatusPills(),
+      loadVerticalSettings(),
+    ]);
   } catch {
     // Older daemon or transient failure: keep the current presentation.
+  }
+}
+
+/** Fetch evaluated status pills for the active vertical, failing closed on bad payloads. */
+export async function loadVerticalStatusPills(): Promise<void> {
+  const target = activeVerticalTarget();
+  if (!target) {
+    state.verticalStatusPills = [];
+    state.verticalStatusPillsError = "";
+    refreshViews();
+    return;
+  }
+  try {
+    const query = new URLSearchParams();
+    if (state.cwd) query.set("cwd", state.cwd);
+    const suffix = query.toString();
+    const value = await apiGet<Json>(
+      `/api/v1/verticals/${encodeURIComponent(target)}/status-pills${suffix ? `?${suffix}` : ""}`,
+    );
+    if (activeVerticalTarget() !== target) return;
+    const pills = parseStatusPillsPayload(value);
+    state.verticalStatusPills = pills;
+    state.verticalStatusPillsError = "";
+  } catch (error) {
+    if (activeVerticalTarget() !== target) return;
+    state.verticalStatusPills = [];
+    state.verticalStatusPillsError = String((error as Error)?.message ?? error).slice(0, 160);
+  }
+  refreshViews();
+}
+
+/** Fetch pack-scoped settings for the active vertical, failing closed on bad payloads. */
+export async function loadVerticalSettings(): Promise<void> {
+  const target = activeVerticalTarget();
+  if (!target) {
+    state.verticalSettings = [];
+    state.verticalSettingsError = "";
+    refreshViews();
+    return;
+  }
+  try {
+    const value = await apiGet<Json>(
+      `/api/v1/verticals/${encodeURIComponent(target)}/settings`,
+    );
+    if (activeVerticalTarget() !== target) return;
+    state.verticalSettings = parsePackSettingsPayload(value);
+    state.verticalSettingsError = "";
+  } catch (error) {
+    if (activeVerticalTarget() !== target) return;
+    state.verticalSettings = [];
+    state.verticalSettingsError = String((error as Error)?.message ?? error).slice(0, 160);
+  }
+  refreshViews();
+}
+
+/** Persist validated pack settings through the daemon PUT endpoint. */
+export async function saveVerticalSettings(values: Record<string, unknown>): Promise<boolean> {
+  const target = activeVerticalTarget();
+  if (!target) return false;
+  try {
+    const value = await apiPut<Json>(
+      `/api/v1/verticals/${encodeURIComponent(target)}/settings`,
+      { values },
+    );
+    if (activeVerticalTarget() !== target) return false;
+    state.verticalSettings = parsePackSettingsPayload(value);
+    state.verticalSettingsError = "";
+    hooks?.toast?.(t("vertical.settingsSaved"));
+    refreshViews();
+    return true;
+  } catch (error) {
+    hooks?.toast?.(t("vertical.settingsFailed", { error: String(error) }));
+    return false;
   }
 }
 
@@ -137,8 +233,10 @@ export async function loadVerticalPanels(refreshOn?: string): Promise<void> {
   const pack = state.activeVertical as any;
   if (!pack?.id) {
     state.verticalPanelData = {};
+    if (refreshOn === "turn_end") void loadVerticalStatusPills();
     return;
   }
+  if (refreshOn === "turn_end") void loadVerticalStatusPills();
   const panels = (Array.isArray(pack.panels) ? pack.panels : []).filter((panel: any) => {
     if (!refreshOn) return true;
     const trigger = String(panel?.refresh_on ?? "manual");
@@ -191,7 +289,11 @@ export async function activateVertical(body: Record<string, unknown>): Promise<b
     );
     applySessionVerticalResponse(value);
     refreshViews();
-    await loadVerticalPanels();
+    await Promise.all([
+      loadVerticalPanels(),
+      loadVerticalStatusPills(),
+      loadVerticalSettings(),
+    ]);
     let label = String(
       (value as any)?.mode?.label ??
         (value as any)?.vertical?.display_name ??
@@ -209,17 +311,30 @@ export async function activateVertical(body: Record<string, unknown>): Promise<b
   }
 }
 
+function verticalModeSlashCommand(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const packs = Array.isArray(state.verticalPacks) ? (state.verticalPacks as any[]) : [];
+  const active = state.activeVertical as any;
+  const candidates = active ? [active, ...packs] : packs;
+  for (const pack of candidates) {
+    const modes = Array.isArray(pack?.modes) ? pack.modes : [];
+    if (modes.some((mode: any) => String(mode?.slash_command ?? "").toLowerCase() === slash.toLowerCase())) {
+      return slash;
+    }
+  }
+  return null;
+}
+
 /** Run a declarative panel action command or vertical mode command. */
 export async function runVerticalPanelAction(command: string, args: string[] = []): Promise<void> {
   const trimmed = command.trim();
   if (!trimmed) return;
-  const slash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  for (const pack of state.verticalPacks as any[]) {
-    const modes = Array.isArray(pack?.modes) ? pack.modes : [];
-    if (modes.some((mode: any) => String(mode?.slash_command ?? "").toLowerCase() === slash.toLowerCase())) {
-      await activateVertical({ slash_command: slash });
-      return;
-    }
+  const slash = verticalModeSlashCommand(trimmed);
+  if (slash) {
+    await activateVertical({ slash_command: slash });
+    return;
   }
   try {
     const res = await apiPost<Json>("/api/v1/commands/run", {
@@ -244,6 +359,55 @@ export async function runVerticalPanelAction(command: string, args: string[] = [
     await loadVerticalPanels();
   } catch (error) {
     hooks?.toast?.(t("vertical.panelActionFailed", { error: String(error) }));
+  }
+}
+
+/** Execute one guided declarative action with validated fields. */
+export async function runVerticalGuidedAction(params: {
+  panelId: string;
+  actionId: string;
+  command: string;
+  fields: Record<string, unknown>;
+}): Promise<boolean> {
+  const pack = state.activeVertical as any;
+  const plugin = String(pack?.plugin ?? pack?.id ?? "").trim();
+  const vertical = String(pack?.id ?? plugin).trim();
+  if (!plugin || !params.actionId) return false;
+  const modeSlash = verticalModeSlashCommand(params.command);
+  if (modeSlash) {
+    return activateVertical({ slash_command: modeSlash });
+  }
+  try {
+    const res = await apiPost<Json>(
+      `/api/v1/plugins/${encodeURIComponent(plugin)}/execute`,
+      {
+        command: params.command,
+        action: params.actionId,
+        fields: params.fields,
+        cwd: state.cwd,
+        vertical,
+        panel: params.panelId,
+      },
+    );
+    const output = String((res as any).output ?? "").trim();
+    hooks?.toast?.(t("vertical.panelActionOk", { command: params.command }));
+    if (output) {
+      state.messages.push({
+        role: "system",
+        text: `${params.command} · ${plugin}\n${output}`,
+        tools: [],
+      });
+      hooks?.renderChat?.();
+    }
+    await Promise.allSettled([
+      loadVerticalPanels(),
+      loadVerticalStatusPills(),
+      loadVerticalSettings(),
+    ]);
+    return true;
+  } catch (error) {
+    hooks?.toast?.(t("vertical.panelActionFailed", { error: String(error) }));
+    return false;
   }
 }
 

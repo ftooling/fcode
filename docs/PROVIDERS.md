@@ -43,13 +43,20 @@ All surfaces share the same daemon APIs:
 1. Pick a provider from verified local servers on top (Ollama, LM Studio,
    llama.cpp, vLLM probed over loopback with a strict OpenAI `/v1/models` JSON
    check) plus the popular and searchable full catalog.
-2. Paste an API key (or one-click connect for local servers and Vertex ADC),
-   then `Connect & Test`.
+2. Connect with an explicit method, then run `Connect & Test`.
+
+Supported connect methods:
+
+- `api_key` (default): `fcode providers connect <id> --key <KEY>` or TUI `/connect <id> --key <KEY>`. Also accepts `--key-env`, `--base-url`, `--wire`, and `--models`.
+- `device_code`: API-driven device authorization flow (`POST /api/v1/providers/connect/start` with `method: "device_code"`, then poll `/connect/poll`). The TUI can start/poll this flow only when the start request includes explicit OAuth endpoints (`client_id`, `device_authorization_url`, `token_url`); bundled catalog entries do not embed OAuth endpoints, so use API key connect unless you supply OAuth config.
+- `browser`: API-driven browser/code flow (`/connect/start` then `/connect/complete` with `flow_id` and `code`). The TUI accepts `/connect <id> --flow <flow_id> --code <CODE> [--code-verifier <VERIFIER>]` for completion and can start browser flow only when explicit OAuth endpoints (`client_id`, `authorization_url`, `token_url`) are supplied.
+
+Unknown method values are rejected. `--flow` requires `--code`, and `--code` requires `--flow`.
 
 Full manual controls (custom Base URL, wire dialect, multi-key pool, headers,
 model IDs, default model, raw config) stay in the collapsible Advanced / Manual
 Edit section. Local resolution state and saved credentials go through
-`POST /api/v1/providers/connect`, `POST /api/v1/providers/local/probe`,
+`POST /api/v1/providers/connect`, `POST /api/v1/providers/connect/start`, `POST /api/v1/providers/connect/poll`, `POST /api/v1/providers/connect/complete`, `POST /api/v1/providers/local/probe`,
 `GET /api/v1/providers/catalog`, and the existing manage/key/test/delete APIs.
 
 ### Presets

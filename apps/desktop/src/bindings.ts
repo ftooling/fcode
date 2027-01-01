@@ -29,6 +29,14 @@ async daemonPost(path: string, body: string) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async daemonPut(path: string, body: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("daemon_put", { path, body }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async daemonPatch(path: string, body: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("daemon_patch", { path, body }) };

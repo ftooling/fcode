@@ -357,6 +357,10 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     loadSessionNotes: async () => {},
     loadSessionVertical: async () => {},
     loadVerticalPanels: async () => {},
+    loadVerticalSettings: async () => {},
+    loadVerticalStatusPills: async () => {},
+    runVerticalGuidedAction: async () => false,
+    saveVerticalSettings: async () => false,
   },
 });
 
@@ -409,6 +413,27 @@ test("sendQueuedNow steers and cancels an active turn", async () => {
   const cancelsBefore = apiCalls.filter((call) => call.path.endsWith("/cancel")).length;
   await sessionActions.sendQueuedNow("q2");
   assert.equal(apiCalls.filter((call) => call.path.endsWith("/cancel")).length, cancelsBefore);
+});
+
+test("notice events render as system notes", () => {
+  resetState();
+  sessionActions.applyEvents([
+    {
+      seq: 1,
+      kind: {
+        type: "notice",
+        data: { text: "workspace instruction file `AGENTS.md` was truncated" },
+      },
+    },
+  ]);
+  assert.deepEqual(systemNotes, [
+    "workspace instruction file `AGENTS.md` was truncated",
+  ]);
+  resetState();
+  sessionActions.applyEvents([
+    { seq: 1, kind: { type: "notice", data: { text: "   " } } },
+  ]);
+  assert.deepEqual(systemNotes, [], "blank notices must not render");
 });
 
 test("same-model events never add a fake model switched system note", () => {

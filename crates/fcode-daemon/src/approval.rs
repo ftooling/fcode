@@ -54,7 +54,11 @@ impl ApprovalBroker {
             .insert(session_id);
     }
 
-    async fn wait(&self, session_id: SessionId, approval_id: ApprovalId) -> ApprovalDecision {
+    pub(crate) async fn wait(
+        &self,
+        session_id: SessionId,
+        approval_id: ApprovalId,
+    ) -> ApprovalDecision {
         let (sender, receiver) = oneshot::channel();
         {
             let mut pending = self

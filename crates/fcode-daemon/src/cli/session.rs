@@ -326,7 +326,11 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
         }
     }
     let mut after = 0u64;
-    let prompt_path = format!("/api/v1/sessions/{session}/prompt");
+    let session_path = format!(
+        "/api/v1/sessions/{}",
+        path_segment(&session).map_err(run_error)?
+    );
+    let prompt_path = format!("{session_path}/prompt");
     let mut prompt_body = json!({"text": options.prompt});
     if let Some(max_steps) = options.max_steps {
         prompt_body["max_steps"] = json!(max_steps);
@@ -346,16 +350,10 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
     print_events(&api, &session, &mut after, options.output, &locale)
         .await
         .map_err(run_error)?;
-    let snapshot = api
-        .get(&format!("/api/v1/sessions/{session}"))
-        .await
-        .map_err(run_error)?;
+    let snapshot = api.get(&session_path).await.map_err(run_error)?;
     // Best-effort cumulative spend readout; the same total the session cap
     // enforces, reconstructed by the daemon from the journal.
-    let spend = api
-        .get(&format!("/api/v1/sessions/{session}/spend"))
-        .await
-        .ok();
+    let spend = api.get(&format!("{session_path}/spend")).await.ok();
     let (reasoning, usage) = last_assistant(&snapshot);
     let stop = outcome["stop"].as_str().unwrap_or("completed").to_string();
     match options.output {
@@ -442,7 +440,8 @@ async fn print_events_to<W: std::io::Write>(
     loop {
         let response = api
             .get(&format!(
-                "/api/v1/sessions/{session}/events?after_seq={after}&limit={PAGE_SIZE}"
+                "/api/v1/sessions/{}/events?after_seq={after}&limit={PAGE_SIZE}",
+                path_segment(session)?
             ))
             .await?;
         let Some(events) = response["events"].as_array() else {
@@ -489,6 +488,14 @@ async fn print_events_to<W: std::io::Write>(
                         data["duration_ms"].as_u64().unwrap_or(0)
                     )
                     .map_err(|error| error.to_string())?;
+                }
+                Some("notice") => {
+                    if let Some(text) = data["text"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        writeln!(out, "  ! {text}").map_err(|error| error.to_string())?;
+                    }
                 }
                 Some("error") => {
                     let message = data["error"]["message"].as_str().unwrap_or("agent error");
@@ -605,7 +612,9 @@ pub(super) async fn cmd_swarm(mut args: Vec<String>) -> Result<(), String> {
     }
     let mut after = 0u64;
     loop {
-        let view = api.get(&format!("/api/v1/swarms/{swarm_id}")).await?;
+        let view = api
+            .get(&format!("/api/v1/swarms/{}", path_segment(&swarm_id)?))
+            .await?;
         if let Some(events) = view["events"].as_array() {
             for event in events {
                 let seq = event["seq"].as_u64().unwrap_or(after);
@@ -825,7 +834,10 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
                 .cloned()
                 .unwrap_or_else(|| "semantic".to_string());
             let items = api
-                .get(&format!("/api/v1/memory?layer={layer}&limit=200"))
+                .get(&format!(
+                    "/api/v1/memory?layer={}&limit=200",
+                    urlencode(&layer)
+                ))
                 .await?;
             for item in items["items"].as_array().into_iter().flatten() {
                 println!(
@@ -863,12 +875,16 @@ pub(super) async fn cmd_memory(mut args: Vec<String>) -> Result<(), String> {
             let mut removed = 0;
             loop {
                 let items = api
-                    .get(&format!("/api/v1/memory?layer={layer}&limit=500"))
+                    .get(&format!(
+                        "/api/v1/memory?layer={}&limit=500",
+                        urlencode(&layer)
+                    ))
                     .await?;
                 let mut in_round = 0;
                 for item in items["items"].as_array().into_iter().flatten() {
                     if let Some(id) = item["id"].as_str() {
-                        api.delete(&format!("/api/v1/memory/{id}")).await?;
+                        api.delete(&format!("/api/v1/memory/{}", path_segment(id)?))
+                            .await?;
                         in_round += 1;
                     }
                 }
@@ -1176,6 +1192,68 @@ mod tests {
             .collect();
         assert_eq!(seqs, (1..=203).collect::<Vec<_>>());
         assert_eq!(after, 203);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn text_output_surfaces_notice_events() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        let app = axum::Router::new().route(
+            "/api/v1/sessions/{session}/events",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let after = params
+                    .get("after_seq")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let events: Vec<Value> = if after == 0 {
+                    vec![json!({
+                        "seq": 1,
+                        "kind": {
+                            "type": "notice",
+                            "data": {
+                                "text": "workspace instruction file `AGENTS.md` was truncated"
+                            }
+                        }
+                    })]
+                } else {
+                    Vec::new()
+                };
+                axum::Json(json!({ "events": events }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api {
+            base: format!("http://{address}"),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("client"),
+        };
+        let mut after = 0;
+        let mut buffer = Vec::new();
+        print_events_to(
+            &api,
+            "session",
+            &mut after,
+            RunOutput::Text,
+            &mut buffer,
+            "en",
+        )
+        .await
+        .expect("render events");
+        let output = String::from_utf8(buffer).expect("utf8");
+        assert!(output.contains("AGENTS.md"), "{output}");
+        assert!(output.contains("truncated"), "{output}");
+        assert_eq!(after, 1);
         server.abort();
     }
 

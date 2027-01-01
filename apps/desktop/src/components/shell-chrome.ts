@@ -20,7 +20,7 @@ import { setMascotExpression } from "./mascot";
 import { projectTreeMarkup } from "./project-tree";
 import { applyTerminalTheme } from "./terminal";
 import { renderWelcomeMarkup } from "./welcome";
-import { renderPanelSlot } from "./vertical-panels";
+import { renderPanelSlot, renderStatusPillsMarkup } from "./vertical-panels";
 import { applyVerticalAccent } from "../state/actions-vertical";
 import { startWorking, stopWorking, updateWorking } from "./working";
 import { bindArtifactsPanelEvents, extractArtifactsFromMarkdown, renderArtifactsPanel } from "./artifacts-panel";
@@ -491,6 +491,14 @@ function renderVerticalChrome(): void {
       delete badge.dataset.verticalId;
       delete badge.dataset.verticalMode;
     }
+  }
+  const statusPills = q("#vertical-status-pills");
+  if (statusPills) {
+    const html = pack && (pack.id || pack.plugin)
+      ? renderStatusPillsMarkup(state.verticalStatusPills, state.verticalStatusPillsError)
+      : "";
+    statusPills.hidden = !html;
+    setHtmlIfChanged(statusPills, html);
   }
   const topbarPanels = q("#vertical-topbar-panels");
   if (topbarPanels) {

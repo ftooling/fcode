@@ -3789,6 +3789,15 @@ message = "post reviewed"
             CoreError::ToolPolicyDenied(denial) => {
                 assert_eq!(denial.tool, "skill");
                 assert!(denial.reason.contains("protected path"), "{denial:?}");
+                assert!(
+                    !denial.reason.contains("policy denied:"),
+                    "skill policy reason must not include the display wrapper: {denial:?}"
+                );
+                assert_eq!(
+                    denial.to_string().matches("policy denied:").count(),
+                    1,
+                    "policy denial must be single-wrapped: {denial}"
+                );
             }
             other => panic!("expected ToolPolicyDenied, got {other:?}"),
         }

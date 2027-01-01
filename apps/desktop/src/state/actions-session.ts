@@ -25,6 +25,8 @@ import {
   loadSessionNotes,
   loadSessionVertical,
   loadVerticalPanels,
+  loadVerticalSettings,
+  loadVerticalStatusPills,
   loadVerticals,
 } from "./actions-vertical";
 import {
@@ -316,6 +318,11 @@ export function applyEvents(incoming: Json[]): void {
       case "session_branched":
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
+      case "notice": {
+        const text = String(data.text ?? "");
+        if (text.trim()) pushSystemNote(text);
+        break;
+      }
       case "turn_cancelled": {
         // Only the bubble of the turn this event names may be cleared: a steer
         // can already be streaming a newer turn whose bubble must survive.
@@ -1564,7 +1571,11 @@ export async function handleSlash(line: string): Promise<void> {
       return;
     }
     state.inspector = "vertical";
-    await loadVerticalPanels();
+    await Promise.all([
+      loadVerticalPanels(),
+      loadVerticalStatusPills(),
+      loadVerticalSettings(),
+    ]);
     hooks.renderInspector();
     hooks.setInspector?.(true);
     return;

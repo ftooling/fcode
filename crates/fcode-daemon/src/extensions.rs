@@ -116,6 +116,36 @@ pub fn builtin_swarm_plugin(plugins_json: &Path) -> Value {
     })
 }
 
+/// Built-in toggle controlling whether repository `AGENTS.md` and `CLAUDE.md`
+/// files are loaded into the system prompt as untrusted guidance.
+pub const WORKSPACE_INSTRUCTIONS_PLUGIN: &str = "workspace_instructions";
+
+/// Whether repository instruction discovery is enabled globally in
+/// `plugins.json`.
+#[must_use]
+pub fn workspace_instructions_enabled(plugins_json: &Path) -> bool {
+    builtin_feature_enabled(plugins_json, WORKSPACE_INSTRUCTIONS_PLUGIN)
+}
+
+/// Default session option derived from the global `plugins.workspace_instructions`
+/// toggle: `Some(false)` when disabled, `None` (enabled by default) otherwise.
+#[must_use]
+pub fn default_workspace_instructions(plugins_json: &Path) -> Option<bool> {
+    (!workspace_instructions_enabled(plugins_json)).then_some(false)
+}
+
+/// The built-in repository-instructions entry for the plugins overview.
+#[must_use]
+pub fn builtin_workspace_instructions_plugin(plugins_json: &Path) -> Value {
+    json!({
+        "name": WORKSPACE_INSTRUCTIONS_PLUGIN,
+        "builtin": true,
+        "scope": "builtin",
+        "enabled": workspace_instructions_enabled(plugins_json),
+        "description": "Load AGENTS.md and CLAUDE.md from the repository root down to the working folder as untrusted guidance.",
+    })
+}
+
 /// One skill root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRoot {
@@ -199,16 +229,59 @@ pub fn discover_skills(workspace: &Path) -> Vec<Skill> {
     discover_skills_from(workspace, &plugins_json_path())
 }
 
-fn skill_toggle_enabled(plugins_json: &Path, name: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(plugins_json) else {
-        return true;
+/// Read the skill toggle document from `plugins.json`.
+///
+/// A missing file keeps the default-enabled behavior for file skills. Any
+/// other read failure or malformed JSON is reported so callers can fail closed
+/// and keep disabled skills unloadable instead of re-enabling them silently.
+fn read_skill_toggle_document(plugins_json: &Path) -> Result<Option<Value>, String> {
+    let text = match std::fs::read_to_string(plugins_json) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(plugins_json) {
+                Ok(_) => {
+                    return Err(format!(
+                        "skill toggle file {} is unreadable: {error}",
+                        plugins_json.display()
+                    ));
+                }
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(metadata_error) => {
+                    return Err(format!(
+                        "skill toggle file {} is unreadable: {metadata_error}",
+                        plugins_json.display()
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "skill toggle file {} is unreadable: {error}",
+                plugins_json.display()
+            ));
+        }
     };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return true;
-    };
-    match &value["skills"][name] {
-        Value::Bool(flag) => *flag,
-        Value::Object(entry) => entry
+    let document = serde_json::from_str::<Value>(&text).map_err(|error| {
+        format!(
+            "skill toggle file {} is not valid JSON: {error}",
+            plugins_json.display()
+        )
+    })?;
+    if !document.is_object() {
+        return Err(format!(
+            "skill toggle file {} must be a JSON object",
+            plugins_json.display()
+        ));
+    }
+    Ok(Some(document))
+}
+
+fn skill_toggle_enabled(document: Option<&Value>, name: &str) -> bool {
+    match document.map(|document| &document["skills"][name]) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Object(entry)) => entry
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true),
@@ -245,8 +318,23 @@ fn discover_skills_with_policy(
     plugins_json: &Path,
     policy: &Policy,
 ) -> Vec<Skill> {
+    let toggle_document = read_skill_toggle_document(plugins_json);
+    discover_skills_with_policy_and_toggles(workspace, plugins_json, policy, &toggle_document)
+}
+
+fn discover_skills_with_policy_and_toggles(
+    workspace: &Path,
+    plugins_json: &Path,
+    policy: &Policy,
+    toggle_document: &Result<Option<Value>, String>,
+) -> Vec<Skill> {
     let workspace_boundary = dunce::canonicalize(workspace).ok();
     let mut skills = vec![builtin_swarm_skill(plugins_json)];
+    let Ok(toggle_document) = toggle_document else {
+        // An existing toggle file that is unreadable or malformed fails
+        // closed by excluding file skills.
+        return skills;
+    };
     for root in skill_roots(workspace) {
         let root_path = PathBuf::from(&root.path);
         let boundary = (root.scope == "workspace")
@@ -283,7 +371,7 @@ fn discover_skills_with_policy(
                 scope: root.scope.clone(),
                 builtin: false,
                 command: None,
-                enabled: skill_toggle_enabled(plugins_json, &name),
+                enabled: skill_toggle_enabled(toggle_document.as_ref(), &name),
             });
         }
     }
@@ -547,8 +635,15 @@ pub(crate) fn load_skill_with_policy(
 ) -> Result<String, SkillLoadError> {
     validate_skill_name(name)
         .map_err(|reason| SkillLoadError::Invalid(format!("unknown skill `{name}`: {reason}")))?;
-    let skills = discover_skills_with_policy(workspace, plugins_json, policy);
+    let toggle_document = read_skill_toggle_document(plugins_json);
+    let skills =
+        discover_skills_with_policy_and_toggles(workspace, plugins_json, policy, &toggle_document);
     let Some(skill) = skills.iter().find(|skill| skill.name == name) else {
+        if let Err(error) = toggle_document {
+            return Err(SkillLoadError::Invalid(format!(
+                "skill `{name}` cannot be loaded: {error}"
+            )));
+        }
         if let Some(reason) = unsafe_skill_rejection(workspace, name) {
             return Err(SkillLoadError::Invalid(format!(
                 "skill `{name}` cannot be loaded: {reason}"
@@ -590,8 +685,12 @@ pub(crate) fn load_skill_with_policy(
             && let Ok(candidate) = resolve_skill_file(&root_canonical, name)
         {
             if let Err(error) = policy.authorize_skill_path(&candidate.path) {
-                denied_reason
-                    .get_or_insert_with(|| format!("skill `{name}` cannot be loaded: {error}"));
+                denied_reason.get_or_insert_with(|| {
+                    format!(
+                        "skill `{name}` cannot be loaded: {}",
+                        policy_denial_reason(error)
+                    )
+                });
                 continue;
             }
             file = Some(candidate);
@@ -632,10 +731,19 @@ fn policy_skill_rejection(workspace: &Path, policy: &Policy, name: &str) -> Opti
         if let Ok(candidate) = resolve_skill_file(&root_canonical, name)
             && let Err(error) = policy.authorize_skill_path(&candidate.path)
         {
-            return Some(error.to_string());
+            return Some(policy_denial_reason(error));
         }
     }
     None
+}
+
+/// Extract the inner policy-denial reason so callers add the single
+/// `ToolPolicyDenied` wrapper instead of double-wrapping `policy denied:`.
+fn policy_denial_reason(error: fcode_tools::ToolsError) -> String {
+    match error {
+        fcode_tools::ToolsError::PolicyDenied(reason) => reason,
+        other => other.to_string(),
+    }
 }
 
 fn unsafe_skill_rejection(workspace: &Path, name: &str) -> Option<String> {
@@ -3588,6 +3696,107 @@ executable = "echo"
         assert!(scaffold_skill(Some(&workspace), "bad/name", "x").is_err());
     }
 
+    fn workspace_with_disabled_skill() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("plugins.json");
+        let name = "workspace-toggle-fail-closed-test119".to_string();
+        let skill_file = workspace
+            .join(".fcode")
+            .join("skills")
+            .join(&name)
+            .join("SKILL.md");
+        std::fs::create_dir_all(skill_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &skill_file,
+            "---\ndescription: Toggle test\n---\n# Toggle\n",
+        )
+        .expect("write skill");
+        std::fs::write(&plugins_json, format!(r#"{{"skills":{{"{name}":false}}}}"#))
+            .expect("write disabled toggle");
+        (dir, workspace, plugins_json, name)
+    }
+
+    #[test]
+    fn valid_disabled_toggle_keeps_skill_unloadable() {
+        let (_dir, workspace, plugins_json, name) = workspace_with_disabled_skill();
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        let skill = discovered
+            .iter()
+            .find(|skill| skill.name == name)
+            .expect("discovered skill");
+        assert!(!skill.enabled, "valid disabled entry must be honored");
+        let error = load_skill(&workspace, &plugins_json, &name)
+            .expect_err("disabled skill must remain unloadable");
+        assert!(error.contains("is disabled"), "{error}");
+    }
+
+    #[test]
+    fn malformed_toggle_file_fails_closed_for_disabled_skill() {
+        let (_dir, workspace, plugins_json, name) = workspace_with_disabled_skill();
+        assert!(
+            load_skill(&workspace, &plugins_json, &name).is_err(),
+            "baseline disabled entry must be unloadable"
+        );
+        std::fs::write(&plugins_json, format!(r#"{{"skills":{{"{name}":false}}"#))
+            .expect("write malformed toggle");
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        assert!(
+            !discovered.iter().any(|skill| skill.name == name),
+            "malformed toggle file must exclude file skills"
+        );
+        let error = load_skill(&workspace, &plugins_json, &name)
+            .expect_err("malformed toggle file must keep disabled skill unloadable");
+        assert!(error.contains("not valid JSON"), "{error}");
+        assert!(error.contains("cannot be loaded"), "{error}");
+    }
+
+    #[test]
+    fn unreadable_toggle_file_fails_closed_for_disabled_skill() {
+        let (_dir, workspace, plugins_json, name) = workspace_with_disabled_skill();
+        assert!(
+            load_skill(&workspace, &plugins_json, &name).is_err(),
+            "baseline disabled entry must be unloadable"
+        );
+        std::fs::remove_file(&plugins_json).expect("remove toggle file");
+        std::fs::create_dir(&plugins_json).expect("replace toggle file with directory");
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        assert!(
+            !discovered.iter().any(|skill| skill.name == name),
+            "unreadable toggle file must exclude file skills"
+        );
+        let error = load_skill(&workspace, &plugins_json, &name)
+            .expect_err("unreadable toggle file must keep disabled skill unloadable");
+        assert!(error.contains("unreadable"), "{error}");
+        assert!(error.contains("cannot be loaded"), "{error}");
+    }
+
+    #[test]
+    fn missing_toggle_file_keeps_file_skill_enabled_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("missing-plugins.json");
+        let name = "workspace-missing-toggle-test119";
+        let skill_file = workspace
+            .join(".fcode")
+            .join("skills")
+            .join(name)
+            .join("SKILL.md");
+        std::fs::create_dir_all(skill_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &skill_file,
+            "---\ndescription: Missing toggle\n---\n# Body\n",
+        )
+        .expect("write skill");
+        let discovered = discover_skills_from(&workspace, &plugins_json);
+        let skill = discovered
+            .iter()
+            .find(|skill| skill.name == name)
+            .expect("discovered skill");
+        assert!(skill.enabled);
+        assert!(load_skill(&workspace, &plugins_json, name).is_ok());
+    }
+
     #[test]
     fn discovery_and_validation_rules_match_and_frontmatter_is_quoted() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3798,6 +4007,7 @@ executable = "echo"
         .expect("deny both");
         let error = load_skill(&workspace, &plugins_json, name).expect_err("all denied");
         assert!(error.contains("protected path"), "{error}");
+        assert!(!error.contains("policy denied:"), "{error}");
     }
 
     #[test]
@@ -3832,6 +4042,7 @@ executable = "echo"
             let error = load_skill(&workspace, &plugins_json, name)
                 .expect_err("hard-denied workspace skill must not load");
             assert!(error.contains("protected path"), "{error}");
+            assert!(!error.contains("policy denied:"), "{error}");
         }
     }
 

@@ -66,7 +66,7 @@ USAGE:
     fcode tree                   List fcode git worktrees
     fcode worktree <COMMAND>     create, list, inspect, diff, patch, apply, remove
     fcode bench [--json]         Run reproducible local micro-benchmarks
-    fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
+    fcode doctor [--redact] [--fix] Diagnose or repair credentials, daemon, data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
     fcode help [COMMAND]         Print this help, or the help of a command
@@ -502,6 +502,9 @@ USAGE:
 
 OPTIONS:
     --redact                         Scrub paths and details from the report
+    --fix                            Propose and apply safe local repairs
+    --yes                            Apply --fix repairs without prompting
+    --json                           Machine-readable --fix report
     -h, --help                       Show this help
 ",
     ),
@@ -1280,7 +1283,10 @@ fn run_tui(args: Vec<String>) -> Result<(), String> {
     if let Some(session_id) = extract_session_arg(&args) {
         let api = Api::with_base(url.clone())?;
         runtime
-            .block_on(api.get(&format!("/api/v1/sessions/{session_id}")))
+            .block_on(async {
+                api.get(&format!("/api/v1/sessions/{}", path_segment(&session_id)?))
+                    .await
+            })
             .map_err(|error| format!("cannot attach to session `{session_id}`: {error}"))?;
     }
     let forwarded = strip_daemon_args(args);
@@ -1542,6 +1548,18 @@ pub(super) fn urlencode(value: &str) -> String {
         .collect()
 }
 
+/// Encode an id as exactly one path segment.
+///
+/// Ids can be user input, and a raw `/`, `?`, or `#` would address a different
+/// daemon route. Dot segments are refused instead: URL parsers resolve even
+/// `%2E%2E` as `..`, so encoding cannot keep them in place.
+pub(super) fn path_segment(id: &str) -> Result<String, String> {
+    if matches!(id, "." | "..") {
+        return Err(format!("invalid id `{id}`"));
+    }
+    Ok(urlencode(id))
+}
+
 pub(super) fn truncate(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_string();
@@ -1598,6 +1616,24 @@ mod tests {
     fn default_model_carries_no_vendor_bias() {
         assert!(DEFAULT_MODEL.is_empty());
         assert_eq!(model_defaults()["model"], "");
+    }
+
+    #[test]
+    fn path_segment_keeps_an_id_in_one_segment() {
+        for (id, segment) in [
+            ("019b0000-0000-7000", "019b0000-0000-7000"),
+            ("a/b", "a%2Fb"),
+            ("a?b", "a%3Fb"),
+            ("a#b", "a%23b"),
+            ("a%2Fb", "a%252Fb"),
+            ("../a", "..%2Fa"),
+            ("...", "..."),
+        ] {
+            assert_eq!(path_segment(id).as_deref(), Ok(segment));
+        }
+        for id in [".", ".."] {
+            assert_eq!(path_segment(id), Err(format!("invalid id `{id}`")));
+        }
     }
 
     #[test]

@@ -1264,5 +1264,17 @@
   "wizard.reasonNoEndpoint": "Set an endpoint URL in Advanced settings.",
   "wizard.reasonGeneric": "Not supported by this build.",
   "diff.baselineDirtyAtLeast": "at least {count} dirty files at start",
-  "diff.baselineDirtyUnknown": "dirty state unknown at start"
+  "diff.baselineDirtyUnknown": "dirty state unknown at start",
+  "vertical.chooseOption": "Choose an option",
+  "vertical.invalidActionFields": "Invalid action fields: {error}",
+  "vertical.pillFailed": "unavailable",
+  "vertical.settingDefault": "default",
+  "vertical.settingSaved": "saved",
+  "vertical.settingsFailed": "settings failed: {error}",
+  "vertical.settingsHint": "Changes apply to this vertical pack.",
+  "vertical.settingsInvalid": "Invalid settings: {error}",
+  "vertical.settingsSave": "Save settings",
+  "vertical.settingsSaved": "settings saved",
+  "vertical.settingsTitle": "Pack settings",
+  "vertical.statusPillsInvalid": "Invalid status pills: {error}"
 }

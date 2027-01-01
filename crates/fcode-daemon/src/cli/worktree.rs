@@ -276,7 +276,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             let inspected = api
                 .get(&format!(
                     "/api/v1/worktrees/{}?cwd={}",
-                    urlencode(name),
+                    path_segment(name)?,
                     urlencode(&cwd.to_string_lossy())
                 ))
                 .await?;
@@ -320,7 +320,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             let response = api
                 .get(&format!(
                     "/api/v1/worktrees/{}/diff?cwd={}",
-                    urlencode(name),
+                    path_segment(name)?,
                     urlencode(&cwd.to_string_lossy())
                 ))
                 .await?;
@@ -361,7 +361,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             let response = api
                 .get(&format!(
                     "/api/v1/worktrees/{}/diff?cwd={}",
-                    urlencode(name),
+                    path_segment(name)?,
                     urlencode(&cwd_text)
                 ))
                 .await?;
@@ -380,7 +380,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             }
             let applied = api
                 .post(
-                    &format!("/api/v1/worktrees/{}/apply", urlencode(name)),
+                    &format!("/api/v1/worktrees/{}/apply", path_segment(name)?),
                     json!({"cwd": cwd_text, "approved": true, "patch_digest": current_digest}),
                 )
                 .await?;
@@ -407,7 +407,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             let removed = api
                 .delete(&format!(
                     "/api/v1/worktrees/{}?cwd={}&force={}",
-                    urlencode(name),
+                    path_segment(name)?,
                     urlencode(&cwd.to_string_lossy()),
                     parsed.force
                 ))
