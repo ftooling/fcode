@@ -12,6 +12,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod behavioral;
+
 use axum::Router;
 use axum::extract::State as AxumState;
 use axum::http::{StatusCode, header};
@@ -39,43 +41,223 @@ fn stub_route(index: usize) -> String {
     )
 }
 
+#[derive(Debug, Clone)]
 struct Options {
     mode: String,
     filter: Option<String>,
     json_out: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Options, String> {
+#[derive(Debug, Clone)]
+enum CliCommand {
+    Deterministic(Options),
+    Behavioral(Box<behavioral::BehavioralOptions>),
+    Regrade {
+        transcripts_dir: PathBuf,
+        json_out: Option<PathBuf>,
+    },
+}
+
+fn usage() -> &'static str {
+    "fcode-eval [--mode stub|live] [--filter <name>] [--json <path>]\n\
+fcode-eval behavioral --cases <dir> [--mock-responses <file>] [--dry-run] [--context] [--samples <n>] [--filter <id>] [--json <path>] [--save-transcripts <dir>] [--baseline <report.json>] [--write-baseline <report.json>] [--model <id>] [--base-url <url>] [--api-key-env <ENV>]\n\
+fcode-eval regrade --transcripts <dir> [--json <path>]"
+}
+
+fn parse_args() -> Result<CliCommand, String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("behavioral") {
+        args.remove(0);
+        return parse_behavioral_args(args);
+    }
+    if args.first().map(String::as_str) == Some("regrade") {
+        args.remove(0);
+        return parse_regrade_args(args);
+    }
+
     let mut mode = "stub".to_string();
     let mut filter = None;
     let mut json_out = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--mode" => {
-                mode = args.next().ok_or("--mode requires stub or live")?;
+                i += 1;
+                mode = args.get(i).cloned().ok_or("--mode requires stub or live")?;
             }
             "--filter" => {
-                filter = Some(args.next().ok_or("--filter requires a test name")?);
+                i += 1;
+                filter = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or("--filter requires a test name")?,
+                );
             }
             "--json" => {
+                i += 1;
                 json_out = Some(PathBuf::from(
-                    args.next().ok_or("--json requires an output path")?,
+                    args.get(i)
+                        .cloned()
+                        .ok_or("--json requires an output path")?,
                 ));
             }
             "-h" | "--help" => {
-                println!("fcode-eval [--mode stub|live] [--filter <name>] [--json <path>]");
+                println!("{}", usage());
                 std::process::exit(0);
             }
             other => return Err(format!("unknown option `{other}`")),
         }
+        i += 1;
     }
     if !matches!(mode.as_str(), "stub" | "live") {
         return Err(format!("unknown mode `{mode}`; use stub or live"));
     }
-    Ok(Options {
+    Ok(CliCommand::Deterministic(Options {
         mode,
         filter,
+        json_out,
+    }))
+}
+
+fn parse_behavioral_args(args: Vec<String>) -> Result<CliCommand, String> {
+    let mut cases_dir: Option<PathBuf> = None;
+    let mut filter = None;
+    let mut json_out = None;
+    let mut dry_run = false;
+    let mut context = false;
+    let mut samples_override = None;
+    let mut save_transcripts = None;
+    let mut mock_responses = None;
+    let mut baseline = None;
+    let mut write_baseline = None;
+    let mut model = None;
+    let mut base_url = None;
+    let mut api_key = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cases" => {
+                i += 1;
+                cases_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--cases requires a directory")?,
+                ));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(args.get(i).cloned().ok_or("--filter requires a case id")?);
+            }
+            "--json" => {
+                i += 1;
+                json_out = Some(PathBuf::from(args.get(i).ok_or("--json requires a path")?));
+            }
+            "--dry-run" => dry_run = true,
+            "--context" => context = true,
+            "--samples" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--samples requires a number")?;
+                let value: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --samples `{raw}`"))?;
+                samples_override = Some(value.max(1));
+            }
+            "--save-transcripts" => {
+                i += 1;
+                save_transcripts = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or("--save-transcripts requires a directory")?,
+                ));
+            }
+            "--mock-responses" => {
+                i += 1;
+                mock_responses = Some(PathBuf::from(
+                    args.get(i).ok_or("--mock-responses requires a file")?,
+                ));
+            }
+            "--baseline" => {
+                i += 1;
+                baseline = Some(PathBuf::from(
+                    args.get(i).ok_or("--baseline requires a file")?,
+                ));
+            }
+            "--write-baseline" => {
+                i += 1;
+                write_baseline = Some(PathBuf::from(
+                    args.get(i).ok_or("--write-baseline requires a file")?,
+                ));
+            }
+            "--model" => {
+                i += 1;
+                model = Some(args.get(i).cloned().ok_or("--model requires a value")?);
+            }
+            "--base-url" => {
+                i += 1;
+                base_url = Some(args.get(i).cloned().ok_or("--base-url requires a value")?);
+            }
+            "--api-key-env" => {
+                i += 1;
+                let env_name = args
+                    .get(i)
+                    .ok_or("--api-key-env requires an env var name")?;
+                api_key = std::env::var(env_name).ok();
+                if api_key.is_none() {
+                    return Err(format!("--api-key-env `{env_name}` is not set"));
+                }
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    let cases_dir = cases_dir.ok_or("--cases is required for behavioral mode")?;
+    Ok(CliCommand::Behavioral(Box::new(
+        behavioral::BehavioralOptions {
+            cases_dir,
+            filter,
+            json_out,
+            dry_run,
+            context,
+            samples_override,
+            save_transcripts,
+            mock_responses,
+            baseline,
+            write_baseline,
+            model,
+            base_url,
+            api_key,
+        },
+    )))
+}
+
+fn parse_regrade_args(args: Vec<String>) -> Result<CliCommand, String> {
+    let mut transcripts_dir: Option<PathBuf> = None;
+    let mut json_out = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--transcripts" => {
+                i += 1;
+                transcripts_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--transcripts requires a directory")?,
+                ));
+            }
+            "--json" => {
+                i += 1;
+                json_out = Some(PathBuf::from(args.get(i).ok_or("--json requires a path")?));
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    let transcripts_dir = transcripts_dir.ok_or("--transcripts is required for regrade")?;
+    Ok(CliCommand::Regrade {
+        transcripts_dir,
         json_out,
     })
 }
@@ -1636,7 +1818,68 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
-    let options = parse_args()?;
+    let command = parse_args()?;
+    match command {
+        CliCommand::Deterministic(options) => run_deterministic(options).await,
+        CliCommand::Behavioral(options) => {
+            let outcome = tokio::task::spawn_blocking(move || behavioral::run_behavioral(&options))
+                .await
+                .map_err(|e| format!("behavioral eval task failed: {e}"))??;
+            print_behavioral_summary(&outcome);
+            if outcome.failed > 0 {
+                return Err(format!("{} behavioral eval case(s) failed", outcome.failed));
+            }
+            Ok(())
+        }
+        CliCommand::Regrade {
+            transcripts_dir,
+            json_out,
+        } => {
+            let outcome = behavioral::run_regrade(&transcripts_dir, json_out.as_deref())?;
+            print_behavioral_summary(&outcome);
+            if outcome.failed > 0 {
+                return Err(format!(
+                    "{} behavioral regrade case(s) failed",
+                    outcome.failed
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_behavioral_summary(outcome: &behavioral::CommandOutcome) {
+    let total = outcome
+        .report
+        .get("report")
+        .and_then(|r| r.get("summary"))
+        .and_then(|s| s.get("tests"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let passed = outcome
+        .report
+        .get("report")
+        .and_then(|r| r.get("summary"))
+        .and_then(|s| s.get("passed"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let failed = outcome
+        .report
+        .get("report")
+        .and_then(|r| r.get("summary"))
+        .and_then(|s| s.get("failed"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    println!("behavioral-eval summary: {passed}/{total} passed, {failed} failed");
+    if !outcome.baseline_failures.is_empty() {
+        println!(
+            "behavioral-eval baseline regressions: {}",
+            outcome.baseline_failures.len()
+        );
+    }
+}
+
+async fn run_deterministic(options: Options) -> Result<(), String> {
     let (daemon_bin, cli_bin) = binary_paths()?;
     let version = Command::new(&cli_bin)
         .arg("--version")

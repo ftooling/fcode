@@ -7,6 +7,7 @@
 pub mod coala;
 pub mod error;
 pub mod notes;
+pub mod rerank;
 pub mod store;
 pub mod telemetry_store;
 pub mod text;
@@ -17,9 +18,11 @@ pub use notes::{
     MAX_NOTE_BODY_CHARS, MAX_NOTE_TITLE_CHARS, SessionNote, clean_note_text,
     normalize_note_content, render_notes_markdown,
 };
+pub use rerank::{LocalReranker, SearchMode, TrigramReranker, trigram_cosine_similarity};
 pub use store::{
-    EMBEDDING_DIM, FusedRank, HybridHit, MemoryStore, RRF_K, SCHEMA_VERSION, SearchHit, VectorHit,
-    new_summary, rrf_fuse, user_event,
+    DEFAULT_RERANK_CANDIDATES, EMBEDDING_DIM, FusedRank, HybridHit, JournalSearchHit,
+    MemoryItemHit, MemoryStore, RRF_K, SCHEMA_VERSION, SearchHit, VectorHit, new_summary, rrf_fuse,
+    user_event,
 };
 pub use telemetry_store::{
     ModelUsageRow, TelemetrySpanRecord, TelemetryStore, TelemetrySummary, estimate_cost_usd,
