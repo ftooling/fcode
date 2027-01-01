@@ -1713,7 +1713,9 @@ fn handoff_append(existing: Option<&str>, summary: &str) -> String {
         kept.replace_range(start..start + length + HANDOFF_CLOSE.len(), "");
     }
     // A summary can quote a marker; defuse it so the block stays unambiguous.
-    let summary = summary.replace("fcode:handoff", "fcode handoff");
+    let summary = summary
+        .replace(HANDOFF_OPEN, "<!-- fcode handoff -->")
+        .replace(HANDOFF_CLOSE, "<!-- /fcode handoff -->");
     let block = format!("{HANDOFF_OPEN}\n{summary}\n{HANDOFF_CLOSE}");
     match kept.trim() {
         "" => block,
@@ -2527,6 +2529,12 @@ mod tests {
             assert!(!third.contains("second"), "{third}");
             assert!(!third.contains("tail"), "{third}");
         }
+    }
+
+    #[test]
+    fn handoff_append_leaves_ordinary_marker_names_intact() {
+        let append = handoff_append(None, "Read docs/fcode:handoff.md");
+        assert!(append.contains("Read docs/fcode:handoff.md"), "{append}");
     }
 
     #[tokio::test]
