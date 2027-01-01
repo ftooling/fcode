@@ -324,7 +324,7 @@ async fn toggle_plugin(
         if api.health().await {
             let overview = api.get("/api/v1/plugins").await?;
             if daemon_has_user_plugin(&overview, name) {
-                let path = format!("/api/v1/plugins/{}/disable", urlencode(name));
+                let path = format!("/api/v1/plugins/{}/disable", path_segment(name)?);
                 match api.post(&path, json!({})).await {
                     Ok(_) => return Ok(PluginToggleOutcome::Daemon),
                     Err(error) if error.contains("plugin resource not found") => {}
@@ -1709,6 +1709,22 @@ mod tests {
         );
         assert_eq!(*disabled.lock().expect("lock"), vec!["twin".to_string()]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn toggle_workspace_disable_refuses_dot_names() {
+        for name in [".", ".."] {
+            let (api, server) = spawn_plugin_daemon_with_plugins(
+                None,
+                json!([{ "name": name, "scope": "user", "enabled": true }]),
+            )
+            .await;
+            let error = toggle_plugin(&api, name, false, Some("workspace"), || Ok(()))
+                .await
+                .expect_err("a dot name must not reach the request path");
+            assert_eq!(error, format!("invalid id `{name}`"));
+            server.abort();
+        }
     }
 
     #[tokio::test]
