@@ -598,6 +598,26 @@ test("loadSessionSummary ignores verification fields from an older summary", asy
   assert.equal(store.state.verificationChecks[0].durationMs, 8);
 });
 
+test("loadSessionSummary clears stale verification checks when summary omits the list", async () => {
+  resetState();
+  store.state.lastSeq = 11;
+  store.state.verificationStatus = "failed";
+  store.state.verificationChecks = [
+    { name: "stale", program: "cargo", args: [], passed: false, durationMs: 9, exitCode: 1, timedOut: false, output: "old" },
+  ];
+  nextSessionSnapshot = {
+    summary: {
+      id: "session-1",
+      last_seq: 12,
+      status: "idle",
+      verification_status: "not_checked",
+    },
+  };
+  await sessionActions.loadSessionSummary();
+  assert.equal(store.state.verificationStatus, "not_checked");
+  assert.deepEqual(store.state.verificationChecks, []);
+});
+
 test("addImageAttachment enforces caps, dimensions, mime and duplicates", () => {
   resetState();
   const imageState = loadTsModule("src/components/image-attachments.ts", {

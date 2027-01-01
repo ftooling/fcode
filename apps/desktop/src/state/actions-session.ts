@@ -178,9 +178,22 @@ function verificationStatusLabel(status: unknown): string {
   }
 }
 
-function fencedLiteralBlock(content: string): string {
-  let fence = "```";
-  while (content.includes(fence)) fence += "`";
+function fenceRunLength(content: string, marker: "`" | "~"): number {
+  const re = new RegExp(`(?:^|\\n)\\s{0,3}(${marker}{3,})`, "g");
+  let max = 0;
+  for (const match of content.matchAll(re)) {
+    const len = match[1]?.length ?? 0;
+    if (len > max) max = len;
+  }
+  return max;
+}
+
+export function fencedLiteralBlock(content: string): string {
+  const backticks = fenceRunLength(content, "`");
+  const tildes = fenceRunLength(content, "~");
+  const marker: "`" | "~" = backticks <= tildes ? "`" : "~";
+  const minLen = (marker === "`" ? backticks : tildes) + 1;
+  const fence = marker.repeat(Math.max(3, minLen));
   return `${fence}text\n${content}\n${fence}`;
 }
 

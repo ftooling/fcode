@@ -3383,6 +3383,80 @@ mod tests {
         assert!(message.contains("prompt-lane"), "{failed}");
     }
 
+    /// `GET /api/v1/sessions` omits verbose verification check output while the
+    /// per-session snapshot retains it (list projection stays frame-safe).
+    #[tokio::test]
+    async fn list_sessions_omits_verbose_verification_output_but_snapshot_retains_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Verification output projection",
+                "verification_checks": [
+                    {
+                        "name": "echo",
+                        "program": "sh",
+                        "args": ["-lc", "printf 'hello-from-check'"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let prompted = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "run checks" })),
+        )
+        .await;
+        assert_eq!(prompted["stop"], json!("failed"), "{prompted}");
+        assert_eq!(
+            prompted["verificationStatus"],
+            json!("failed"),
+            "{prompted}"
+        );
+        let prompted_output = prompted["verificationChecks"][0]["output"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !prompted_output.is_empty(),
+            "prompt outcome should include check output: {prompted}"
+        );
+
+        let listed = call_json(app.clone(), "GET", "/api/v1/sessions", None).await;
+        let sessions = listed["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        let listed_check = &sessions[0]["verification_checks"][0];
+        assert_eq!(listed_check["name"], json!("echo"));
+        assert!(
+            listed_check["output"].is_null() || listed_check["output"] == json!(""),
+            "list projection must omit verbose output: {listed}"
+        );
+
+        let snapshot = call_json(app, "GET", &format!("/api/v1/sessions/{id}"), None).await;
+        let snapshot_check = &snapshot["summary"]["verification_checks"][0];
+        assert_eq!(snapshot_check["name"], json!("echo"));
+        let snapshot_output = snapshot_check["output"].as_str().unwrap_or_default();
+        assert_eq!(
+            snapshot_output, prompted_output,
+            "per-session snapshot must retain verbose output: {snapshot}"
+        );
+    }
+
     #[tokio::test]
     async fn worktree_list_reports_unreadable_entry_without_failing() {
         let dir = tempfile::tempdir().expect("tempdir");

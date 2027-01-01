@@ -1993,12 +1993,11 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let effective_cwd = cwd.to_path_buf();
         let workspace_root = session_workspace_root.to_path_buf();
         let bound_canonical = if is_remote {
-            if effective_cwd.is_absolute() {
-                PathBuf::from(
-                    canonicalize_remote_path(&env_id, &effective_cwd.to_string_lossy()).await?,
-                )
+            let remote_cwd = remote_posix_cwd(&env_id, &effective_cwd);
+            if Path::new(&remote_cwd).is_absolute() {
+                PathBuf::from(canonicalize_remote_path(&env_id, &remote_cwd).await?)
             } else {
-                effective_cwd.clone()
+                PathBuf::from(remote_cwd)
             }
         } else {
             std::fs::canonicalize(&effective_cwd).map_err(|error| {
@@ -2009,9 +2008,8 @@ impl ToolDispatcher for WorkspaceDispatcher {
             })?
         };
         let workspace_root_canonical = if is_remote {
-            PathBuf::from(
-                canonicalize_remote_path(&env_id, &workspace_root.to_string_lossy()).await?,
-            )
+            let remote_root = remote_posix_cwd(&env_id, &workspace_root);
+            PathBuf::from(canonicalize_remote_path(&env_id, &remote_root).await?)
         } else {
             std::fs::canonicalize(&workspace_root).map_err(|error| {
                 CoreError::Workspace(format!(
@@ -3513,6 +3511,22 @@ fn combined_bounded_output(
     if cap == 0 {
         return String::new();
     }
+
+    let joined_len =
+        stdout.len() + usize::from(!stdout.is_empty() && !stderr.is_empty()) + stderr.len();
+    if !stdout_truncated && !stderr_truncated && joined_len <= cap {
+        if stdout.is_empty() {
+            return stderr;
+        }
+        if stderr.is_empty() {
+            return stdout;
+        }
+        let mut out = stdout;
+        out.push('\n');
+        out.push_str(&stderr);
+        return out;
+    }
+
     let marker = "\n… output truncated\n";
 
     let render = |stdout_part: &str, stderr_part: &str, truncated: bool| -> String {
@@ -3598,6 +3612,15 @@ mod verification_output_tests {
         let out = bound_verification_text(&"y".repeat(300), 64);
         assert!(out.len() <= 64);
         assert!(out.contains("output truncated"));
+    }
+
+    #[test]
+    fn combined_output_preserves_complete_output_when_it_fits_cap() {
+        let out = combined_bounded_output(b"x", false, b"y".repeat(200).as_slice(), false, 256);
+        assert_eq!(out.len(), 202);
+        assert!(out.starts_with("x\n"));
+        assert!(out.contains("yyyy"));
+        assert!(!out.contains("output truncated"), "{out}");
     }
 
     #[test]
@@ -5338,6 +5361,44 @@ mod phase4_tests {
         assert_eq!(parse_remote_canonical_pair("/srv/app\n/srv/a\rb/x\n"), None);
         assert_eq!(parse_remote_canonical_pair("/srv/app\n"), None);
         assert_eq!(parse_remote_canonical_pair(""), None);
+    }
+    #[test]
+    fn remote_posix_cwd_normalizes_ssh_workspace_uri() {
+        assert_eq!(
+            remote_posix_cwd(
+                "ssh:example.invalid",
+                Path::new("ssh://example.invalid/srv/app")
+            ),
+            "/srv/app"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_check_rejects_cwd_symlink_escaping_session_workspace_root() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let link = root.path().join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+        let spec = fcode_protocol::VerificationCheckSpec {
+            name: "noop".to_string(),
+            program: "true".to_string(),
+            args: Vec::new(),
+            timeout_ms: None,
+            output_cap: None,
+        };
+        let err = dispatcher
+            .verify_check(session, &link, root.path(), &spec)
+            .await
+            .expect_err("symlink escape must be rejected");
+        match err {
+            CoreError::Workspace(msg) => {
+                assert!(msg.contains("escapes session workspace root"), "{msg}");
+            }
+            other => panic!("expected Workspace error, got {other:?}"),
+        }
     }
 
     #[test]

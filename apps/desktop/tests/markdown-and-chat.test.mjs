@@ -275,6 +275,20 @@ test("renderMarkdown adds Preview buttons only for html/svg/mermaid fences", () 
   }
 });
 
+test("renderMarkdown keeps shorter fence-like lines literal inside a longer fence", () => {
+  const payload = [
+    "````text",
+    "```", 
+    "![probe](https://example.invalid/pixel)",
+    "```",
+    "````",
+  ].join("\n");
+  const html = renderMarkdown(payload);
+  assert.doesNotMatch(html, /<img\b/, "fence content must not become a live image");
+  assert.match(html, /class="code-block"/);
+  assert.match(html, /!\[probe\]\(https:\/\/example\.invalid\/pixel\)/);
+});
+
 // --- Approval banner ---------------------------------------------------------
 test("approvalMarkup hides the banner completely once resolved", () => {
   for (const state of ["approved_for_session", "approved", "denied", "completed"]) {
