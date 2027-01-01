@@ -2253,6 +2253,48 @@ impl SessionEngine {
         Ok(store.search(query, limit)?)
     }
 
+    /// Full-text search across the durable journal with selectable mode.
+    ///
+    /// `SearchMode::Exact` preserves existing behavior. `SearchMode::Hybrid`
+    /// applies deterministic local reranking over FTS5 candidates with no
+    /// remote network calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn search_journal_with_mode(
+        &self,
+        query: &str,
+        limit: u32,
+        mode: fcode_memory::SearchMode,
+    ) -> Result<Vec<fcode_memory::JournalSearchHit>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.search_journal(query, limit, mode, None)?)
+    }
+
+    /// Full-text search across stored CoALA memory items.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn search_memory_items(
+        &self,
+        query: &str,
+        limit: u32,
+        mode: fcode_memory::SearchMode,
+    ) -> Result<Vec<fcode_memory::MemoryItemHit>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.search_memory_items(query, limit, mode, None)?)
+    }
+
     /// Read the CoALA oplog.
     ///
     /// # Errors

@@ -837,6 +837,15 @@ pub struct MemorySearchInput {
     /// Maximum number of hits (1..=50).
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Search mode: `exact` (default) or `hybrid`.
+    ///
+    /// `hybrid` uses deterministic local trigram reranking over JSONL substring
+    /// matches and scans JSONL records for paraphrase recall. It is fully
+    /// offline and makes no remote network calls. In offline hybrid mode,
+    /// recall is based on deterministic trigram/token overlap, so synonyms with
+    /// zero surface overlap may require semantic or vector search.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Arguments accepted by [`WEB_FETCH_TOOL`].
@@ -958,26 +967,176 @@ fn memory_put_handler(context: &ToolContext, arguments: Value) -> Result<Value, 
 
 fn memory_search_handler(context: &ToolContext, arguments: Value) -> Result<Value, McpServerError> {
     let input: MemorySearchInput = parse(MEMORY_SEARCH_TOOL, arguments)?;
-    let query = input.query.trim().to_ascii_lowercase();
-    if query.is_empty() || query.len() > 256 {
+    let raw_query = input.query.trim();
+    if raw_query.is_empty() || raw_query.len() > 256 {
         return Err(McpServerError::Handler(
             "query must be 1..=256 bytes".to_string(),
         ));
     }
+    let mode = input
+        .mode
+        .as_deref()
+        .unwrap_or("exact")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "" | "exact" | "hybrid" | "local") {
+        return Err(McpServerError::Handler(format!(
+            "unknown mode `{mode}` (expected exact or hybrid)"
+        )));
+    }
     let limit = input.limit.unwrap_or(10).clamp(1, 50) as usize;
     let path = memory_path(context.policy.root());
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let hits = text
+    let query_lower = raw_query.to_ascii_lowercase();
+    let mut hits = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|record| {
             record["content"]
                 .as_str()
-                .is_some_and(|content| content.to_ascii_lowercase().contains(&query))
+                .is_some_and(|content| content.to_ascii_lowercase().contains(&query_lower))
         })
-        .take(limit)
         .collect::<Vec<_>>();
-    Ok(serde_json::json!({"hits": hits, "count": hits.len()}))
+    if matches!(mode.as_str(), "hybrid" | "local") {
+        // Offline deterministic local reranking (character trigram cosine).
+        // No remote network calls.
+        fn normalize(input: &str) -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut last_space = true;
+            for ch in input.chars().flat_map(char::to_lowercase) {
+                let mapped = if ch.is_alphanumeric() { ch } else { ' ' };
+                if mapped == ' ' {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    out.push(mapped);
+                    last_space = false;
+                }
+            }
+            out.trim().to_string()
+        }
+        fn vectorize(input: &str) -> std::collections::BTreeMap<String, f64> {
+            let normalized = normalize(input);
+            let chars: Vec<char> = normalized.chars().collect();
+            let mut counts: std::collections::BTreeMap<String, f64> =
+                std::collections::BTreeMap::new();
+            if chars.is_empty() {
+                return counts;
+            }
+            if chars.len() < 3 {
+                // For very short inputs, emit character bigrams/unigrams so short
+                // queries can still produce a non-zero overlap signal.
+                if chars.len() == 1 {
+                    counts.insert(chars.into_iter().collect(), 1.0);
+                } else {
+                    counts.insert(chars.iter().collect(), 1.0);
+                    for ch in &chars {
+                        counts.insert(ch.to_string(), 0.5);
+                    }
+                }
+                return counts;
+            }
+            for window in chars.windows(3) {
+                let gram: String = window.iter().collect();
+                *counts.entry(gram).or_insert(0.0) += 1.0;
+            }
+            for value in counts.values_mut() {
+                *value = 1.0 + (*value).ln();
+            }
+            counts
+        }
+        fn token_vectorize(input: &str) -> std::collections::BTreeMap<String, f64> {
+            let normalized = normalize(input);
+            let mut counts: std::collections::BTreeMap<String, f64> =
+                std::collections::BTreeMap::new();
+            for token in normalized.split_whitespace() {
+                if token.is_empty() {
+                    continue;
+                }
+                *counts.entry(token.to_string()).or_insert(0.0) += 1.0;
+            }
+            for value in counts.values_mut() {
+                *value = 1.0 + (*value).ln();
+            }
+            counts
+        }
+        fn cosine_map(
+            left: &std::collections::BTreeMap<String, f64>,
+            right: &std::collections::BTreeMap<String, f64>,
+        ) -> f64 {
+            if left.is_empty() || right.is_empty() {
+                return 0.0;
+            }
+            let mut dot = 0.0_f64;
+            let mut left_norm = 0.0_f64;
+            let mut right_norm = 0.0_f64;
+            for value in left.values() {
+                left_norm += value * value;
+            }
+            for (key, value) in right {
+                right_norm += value * value;
+                if let Some(l) = left.get(key) {
+                    dot += l * value;
+                }
+            }
+            if left_norm <= f64::EPSILON || right_norm <= f64::EPSILON {
+                return 0.0;
+            }
+            (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(0.0, 1.0)
+        }
+        fn score(query: &str, doc: &str) -> f64 {
+            let trigram = cosine_map(&vectorize(query), &vectorize(doc));
+            let token = cosine_map(&token_vectorize(query), &token_vectorize(doc));
+            trigram.max(token)
+        }
+        // Always include nonlexical candidates for paraphrase recall, even when
+        // substring matches exist. Scan all JSONL records and dedupe by content+metadata.
+        let mut seen: std::collections::HashSet<String> = hits
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap_or_default())
+            .collect();
+        for line in text.lines() {
+            if let Ok(record) = serde_json::from_str::<Value>(line) {
+                let key = serde_json::to_string(&record).unwrap_or_default();
+                if seen.insert(key) {
+                    hits.push(record);
+                }
+            }
+        }
+        let mut scored: Vec<(f64, bool, Value)> = hits
+            .into_iter()
+            .map(|record| {
+                let content = record["content"].as_str().unwrap_or_default();
+                let lexical = content.to_ascii_lowercase().contains(&query_lower);
+                (score(raw_query, content), lexical, record)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0).then_with(|| {
+                let a_content = a.2["content"].as_str().unwrap_or_default();
+                let b_content = b.2["content"].as_str().unwrap_or_default();
+                b_content.cmp(a_content)
+            })
+        });
+        hits = scored
+            .into_iter()
+            .filter(|(s, lexical, _)| *lexical || *s > 0.0)
+            .take(limit)
+            .map(|(s, _lexical, mut record)| {
+                if let Some(obj) = record.as_object_mut() {
+                    obj.insert("rerank_score".to_string(), serde_json::json!(s));
+                }
+                record
+            })
+            .collect();
+    } else {
+        hits.truncate(limit);
+    }
+    Ok(
+        serde_json::json!({"hits": hits, "count": hits.len(), "mode": if matches!(mode.as_str(), "hybrid" | "local") { "hybrid" } else { "exact" }}),
+    )
 }
 
 fn validate_fetch_url(raw: &str) -> Result<(url::Url, String, u16), McpServerError> {
@@ -1729,5 +1888,106 @@ mod tests {
         let ok_a = validate_fetch_url("https://ftooling.dev/fcode#section-1").expect("valid");
         let ok_b = validate_fetch_url("https://ftooling.dev/fcode#section-2").expect("valid");
         assert_eq!(fetch_redirect_key(&ok_a.0), fetch_redirect_key(&ok_b.0));
+    }
+
+    #[test]
+    fn memory_search_modes_and_short_query_hybrid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path());
+        let memory_dir = dir.path().join(".fcode");
+        std::fs::create_dir_all(&memory_dir).expect("memory dir");
+        std::fs::write(
+            memory_dir.join("memory.jsonl"),
+            concat!(
+                "{\"layer\":\"semantic\",\"content\":\"fix db index for session lookup\",\"at\":1}\n",
+                "{\"layer\":\"semantic\",\"content\":\"banana pancake recipe\",\"at\":2}\n"
+            ),
+        )
+        .expect("memory");
+
+        let exact = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "db", "mode": "exact", "limit": 10}),
+        )
+        .expect("exact");
+        assert_eq!(exact["mode"], "exact");
+        assert_eq!(exact["count"], 1);
+        assert_eq!(
+            exact["hits"][0]["content"],
+            "fix db index for session lookup"
+        );
+
+        let hybrid = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "db", "mode": "hybrid", "limit": 10}),
+        )
+        .expect("hybrid");
+        assert_eq!(hybrid["mode"], "hybrid");
+        assert_eq!(hybrid["count"], 1);
+        assert_eq!(
+            hybrid["hits"][0]["content"],
+            "fix db index for session lookup"
+        );
+        assert!(
+            hybrid["hits"][0]["rerank_score"].is_number(),
+            "hybrid mode should attach rerank_score"
+        );
+
+        let local = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "db", "mode": "local", "limit": 10}),
+        )
+        .expect("local");
+        assert_eq!(local["mode"], "hybrid");
+        assert_eq!(local["count"], 1);
+
+        let invalid =
+            memory_search_handler(&context, serde_json::json!({"query": "db", "mode": "nope"}))
+                .expect_err("invalid mode must fail");
+        assert!(invalid.to_string().contains("unknown mode"));
+
+        let paraphrase = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "session index fix", "mode": "hybrid", "limit": 10}),
+        )
+        .expect("paraphrase hybrid");
+        assert_eq!(paraphrase["mode"], "hybrid");
+        assert!(
+            paraphrase["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .any(|hit| hit["content"] == "fix db index for session lookup"),
+            "hybrid fallback should recover paraphrase match"
+        );
+    }
+
+    #[test]
+    fn memory_search_hybrid_keeps_paraphrase_when_lexical_hit_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path());
+        let memory_dir = dir.path().join(".fcode");
+        std::fs::create_dir_all(&memory_dir).expect("memory dir");
+        std::fs::write(
+            memory_dir.join("memory.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"layer":"semantic","content":"memory leak in the allocator during indexing","at":1}),
+                serde_json::json!({"layer":"semantic","content": format!("allocator heap leak {}", "banana pancake recipe ".repeat(200)), "at":2})
+            ),
+        )
+        .expect("memory");
+
+        let hybrid = memory_search_handler(
+            &context,
+            serde_json::json!({"query": "allocator heap leak", "mode": "hybrid", "limit": 10}),
+        )
+        .expect("hybrid");
+        let hits = hybrid["hits"].as_array().expect("hits");
+        assert!(
+            hits.iter()
+                .any(|hit| hit["content"] == "memory leak in the allocator during indexing"),
+            "paraphrase-relevant record must remain when a lexical hit exists"
+        );
     }
 }

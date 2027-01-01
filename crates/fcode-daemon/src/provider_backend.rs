@@ -1512,7 +1512,9 @@ fn parse_model(value: &str) -> Result<(ProviderId, String, Option<String>), Core
     Ok((provider, model.to_string(), variant))
 }
 
-fn tool_definitions() -> Vec<ToolDefinition> {
+/// Tool definitions exposed to the model for the built-in fcode agent.
+#[must_use]
+pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
             "read_file",
