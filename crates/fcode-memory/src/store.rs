@@ -292,11 +292,7 @@ impl MemoryStore {
             let transaction = self.conn.unchecked_transaction()?;
             transaction.execute_batch(MIGRATION_007)?;
             // Backfill existing memory items into the FTS index.
-            transaction.execute(
-                "INSERT INTO memory_items_fts (item_id, layer, content)
-                 SELECT id, layer, content FROM memory_items",
-                [],
-            )?;
+            transaction.execute(BACKFILL_MEMORY_ITEMS_FTS, [])?;
             transaction.pragma_update(None, "user_version", 7)?;
             transaction.commit()?;
         }
@@ -305,9 +301,28 @@ impl MemoryStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < 8 {
             let transaction = self.conn.unchecked_transaction()?;
-            // SQLite has no `ADD COLUMN IF NOT EXISTS`, so probe the columns
-            // first: databases written before the v7 collision was resolved
-            // already carry the verification columns at schema version 7.
+            // Databases written by an intermediate revision of the checks
+            // branch recorded version 7 with the verification columns but
+            // without the memory FTS table, because their v7 step predated
+            // it. Repair both layouts before recording version 8.
+            //
+            // Layout A: the FTS table and triggers. The DDL is idempotent
+            // (`IF NOT EXISTS`), so re-running it on a healthy database only
+            // recreates triggers that went missing. The backfill runs only
+            // when the table was just created, so live triggers cannot
+            // duplicate existing index entries.
+            let fts_present: bool = transaction.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'",
+                [],
+                |row| row.get::<_, i64>(0).map(|count| count > 0),
+            )?;
+            transaction.execute_batch(MIGRATION_007)?;
+            if !fts_present {
+                transaction.execute(BACKFILL_MEMORY_ITEMS_FTS, [])?;
+            }
+            // Layout B: the verification columns. SQLite has no
+            // `ADD COLUMN IF NOT EXISTS`, so probe first: databases written
+            // before the v7 collision was resolved already carry them.
             for (column, sql) in [
                 ("verification_status", ADD_VERIFICATION_STATUS),
                 ("verification_checks_json", ADD_VERIFICATION_CHECKS),
@@ -1866,6 +1881,11 @@ CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE ON memory_items BEGIN
 END;
 ";
 
+/// Schema v7 step: index memory items that existed before the FTS table
+/// was created. Also used by the v8 step to repair an FTS table that the
+/// intermediate version-7 layout never had.
+const BACKFILL_MEMORY_ITEMS_FTS: &str = "INSERT INTO memory_items_fts (item_id, layer, content) SELECT id, layer, content FROM memory_items";
+
 /// Schema v8 step: verification columns on `sessions`.
 const ADD_VERIFICATION_STATUS: &str =
     "ALTER TABLE sessions ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'not_checked'";
@@ -2479,6 +2499,156 @@ mod tests {
         assert!(
             hybrid.iter().any(|hit| hit.item.id == item_id),
             "hybrid search must find the pre-existing item via migrated backfill"
+        );
+    }
+
+    #[test]
+    fn migration_v8_repairs_intermediate_v7_layout_without_fts() {
+        // Databases written by the intermediate revision of the checks branch
+        // recorded user_version 7 with the verification columns but without
+        // the memory FTS table, and the old v8 step recorded version 8 without
+        // creating it. The v8 step must repair that layout: recreate the FTS
+        // table and triggers, backfill once, and keep the verification columns
+        // that are already present.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("intermediate.sqlite3");
+        let item = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "intermediate layout note".to_string(),
+        );
+        let item_id = item.id;
+        {
+            let store = MemoryStore::open(&path).expect("open");
+            store.put_memory_item(&item).expect("put");
+            // The current schema carries the verification columns, so rolling
+            // the version back to 7 with the FTS table and triggers dropped
+            // reproduces exactly the intermediate layout.
+            store
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS memory_items_ai;
+                     DROP TRIGGER IF EXISTS memory_items_ad;
+                     DROP TRIGGER IF EXISTS memory_items_au;
+                     DROP TABLE IF EXISTS memory_items_fts;
+                     PRAGMA user_version = 7;",
+                )
+                .expect("simulate intermediate v7 layout");
+            let columns: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('sessions')
+                     WHERE name IN ('verification_status', 'verification_checks_json')",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("verification column probe");
+            assert_eq!(columns, 2, "intermediate layout keeps verification columns");
+            let fts_exists: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("fts table probe");
+            assert_eq!(fts_exists, 0, "intermediate layout must lack the FTS table");
+            assert_eq!(store.schema_version().expect("version"), 7);
+        }
+
+        let reopened = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.schema_version().expect("version"),
+            SCHEMA_VERSION,
+            "reopen must finish the repair and record version 8"
+        );
+        let fts_exists: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts table probe");
+        assert_eq!(fts_exists, 1, "v8 repair must recreate the FTS table");
+        let triggers: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('memory_items_ai', 'memory_items_ad', 'memory_items_au')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("trigger probe");
+        assert_eq!(triggers, 3, "v8 repair must recreate the FTS triggers");
+        let indexed: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_items_fts", [], |row| {
+                row.get(0)
+            })
+            .expect("fts count");
+        let rows: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_items", [], |row| row.get(0))
+            .expect("memory item count");
+        assert_eq!(
+            indexed, rows,
+            "the repair backfills exactly once, without duplicating entries"
+        );
+
+        let exact = reopened
+            .search_memory_items("intermediate", 10, SearchMode::Exact, None)
+            .expect("exact search");
+        assert!(
+            exact.iter().any(|hit| hit.item.id == item_id),
+            "search must find the item written before the repair"
+        );
+
+        // The restored triggers keep the index in sync after the repair.
+        let second = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "written after the repair".to_string(),
+        );
+        let second_id = second.id;
+        reopened.put_memory_item(&second).expect("put second");
+        let after = reopened
+            .search_memory_items("repair", 10, SearchMode::Exact, None)
+            .expect("exact search after repair");
+        assert!(
+            after.iter().any(|hit| hit.item.id == second_id),
+            "the recreated triggers must index new items"
+        );
+    }
+
+    #[test]
+    fn migration_v8_is_idempotent_for_a_healthy_database() {
+        // A healthy v7 database must not gain duplicate FTS entries when the
+        // v8 step re-runs its idempotent repair.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("healthy.sqlite3");
+        let item = crate::coala::MemoryItem::new(
+            crate::coala::MemoryLayer::Semantic,
+            "healthy layout note".to_string(),
+        );
+        {
+            let store = MemoryStore::open(&path).expect("open");
+            store.put_memory_item(&item).expect("put");
+            // Roll back to 7 without touching the FTS table: the next open
+            // exercises the v8 repair on a layout that already has the index.
+            store
+                .conn
+                .execute_batch("PRAGMA user_version = 7;")
+                .expect("roll back version");
+        }
+        let reopened = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(reopened.schema_version().expect("version"), SCHEMA_VERSION);
+        let indexed: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_items_fts", [], |row| {
+                row.get(0)
+            })
+            .expect("fts count");
+        assert_eq!(
+            indexed, 1,
+            "the v8 repair must not backfill an existing table"
         );
     }
 

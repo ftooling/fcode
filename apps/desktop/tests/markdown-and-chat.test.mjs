@@ -57,7 +57,7 @@ function loadTsModule(rel, stubs = {}) {
       }
       return "";
     })
-    .replace(/export\s+(?=(function|const|class)\s)/g, "")
+    .replace(/export\s+(?=(?:async\s+)?(?:function|const|class)\s)/g, "")
     // `export { a, b };` re-export lists (format.ts) reference the locally
     // imported bindings, which are already in scope for the return below.
     .replace(/export\s*\{[^}]*\};?/g, "");
@@ -74,7 +74,7 @@ function loadTsModule(rel, stubs = {}) {
 
 function extractExportNames(source) {
   const names = new Set();
-  for (const match of source.matchAll(/export\s+(?:function|const|class)\s+([A-Za-z_$][\w$]*)/g)) {
+  for (const match of source.matchAll(/export\s+(?:async\s+)?(?:function|const|class)\s+([A-Za-z_$][\w$]*)/g)) {
     names.add(match[1]);
   }
   for (const match of source.matchAll(/export\s*\{([^}]+)\}/g)) {
@@ -287,6 +287,37 @@ test("renderMarkdown keeps shorter fence-like lines literal inside a longer fenc
   assert.doesNotMatch(html, /<img\b/, "fence content must not become a live image");
   assert.match(html, /class="code-block"/);
   assert.match(html, /!\[probe\]\(https:\/\/example\.invalid\/pixel\)/);
+});
+
+test("fencedLiteralBlock measures fences through CR line endings like renderMarkdown", () => {
+  const actions = loadTsModule("src/state/actions-session.ts", { i18n: { t }, format: {} });
+  for (const sep of ["\r", "\r\n"]) {
+    const payload = [
+      "failing: allocator leak",
+      "```",
+      "![probe](https://example.invalid/pixel)",
+      "```",
+      "exit code 101",
+    ].join(sep);
+    const block = actions.fencedLiteralBlock(payload);
+    const fence = /^(~~~+|`{3,})/.exec(block)?.[1] ?? "";
+    const marker = fence[0] ?? "";
+    const lines = payload.replace(/\r\n?/g, "\n").split("\n");
+    const longestRun = Math.max(
+      0,
+      ...lines.map(
+        (line) => new RegExp(`^\\s{0,3}(\\${marker}{3,})`).exec(line)?.[1].length ?? 0,
+      ),
+    );
+    assert.ok(
+      fence.length > longestRun,
+      `wrapper fence must outgrow every embedded ${marker} run for ${JSON.stringify(sep)}`,
+    );
+    assert.ok(!block.includes("\r"), "the literal block normalizes CR line endings");
+    const html = renderMarkdown(block);
+    assert.doesNotMatch(html, /<img\b/, "the hidden fence must not close the wrapper early");
+    assert.match(html, /!\[probe\]\(https:\/\/example\.invalid\/pixel\)/);
+  }
 });
 
 // --- Approval banner ---------------------------------------------------------

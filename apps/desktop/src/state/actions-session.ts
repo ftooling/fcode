@@ -178,10 +178,20 @@ function verificationStatusLabel(status: unknown): string {
   }
 }
 
+/**
+ * Normalize CRLF and lone CR line endings to LF exactly like `renderMarkdown`
+ * does, so the fence scanner and the rendered output agree on line starts.
+ * Without this a lone CR hides an embedded fence from the length scan and the
+ * wrapper can close early, letting the payload render as live Markdown.
+ */
+function normalizeLineEndings(content: string): string {
+  return content.replace(/\r\n?/g, "\n");
+}
+
 function fenceRunLength(content: string, marker: "`" | "~"): number {
   const re = new RegExp(`(?:^|\\n)\\s{0,3}(${marker}{3,})`, "g");
   let max = 0;
-  for (const match of content.matchAll(re)) {
+  for (const match of normalizeLineEndings(content).matchAll(re)) {
     const len = match[1]?.length ?? 0;
     if (len > max) max = len;
   }
@@ -189,12 +199,13 @@ function fenceRunLength(content: string, marker: "`" | "~"): number {
 }
 
 export function fencedLiteralBlock(content: string): string {
-  const backticks = fenceRunLength(content, "`");
-  const tildes = fenceRunLength(content, "~");
+  const text = normalizeLineEndings(content);
+  const backticks = fenceRunLength(text, "`");
+  const tildes = fenceRunLength(text, "~");
   const marker: "`" | "~" = backticks <= tildes ? "`" : "~";
   const minLen = (marker === "`" ? backticks : tildes) + 1;
   const fence = marker.repeat(Math.max(3, minLen));
-  return `${fence}text\n${content}\n${fence}`;
+  return `${fence}text\n${text}\n${fence}`;
 }
 
 function verificationNote(
