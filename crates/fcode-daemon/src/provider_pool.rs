@@ -296,21 +296,24 @@ fn try_extract_model_ids_from_body(body: &str) -> Result<Vec<String>, CoreError>
         CoreError::Backend(format!("model discovery returned invalid JSON: {err}"))
     })?;
     let mut ids = Vec::new();
-    if let Some(data) = value.get("data") {
-        let data = data.as_array().ok_or_else(|| {
-            CoreError::Backend("model discovery payload field 'data' must be an array".to_string())
-        })?;
+    // Select a field only when it is a real array: a JSON `null` placeholder
+    // such as `{"data": null, "models": [...]}` must fall back to the valid
+    // `models` array instead of failing on the `null`.
+    if let Some(data) = value
+        .get("data")
+        .filter(|v| v.is_array())
+        .and_then(Value::as_array)
+    {
         for entry in data {
             if let Some(id) = entry.get("id").and_then(Value::as_str) {
                 ids.push(id.to_string());
             }
         }
-    } else if let Some(models) = value.get("models") {
-        let models = models.as_array().ok_or_else(|| {
-            CoreError::Backend(
-                "model discovery payload field 'models' must be an array".to_string(),
-            )
-        })?;
+    } else if let Some(models) = value
+        .get("models")
+        .filter(|v| v.is_array())
+        .and_then(Value::as_array)
+    {
         for entry in models {
             if let Some(name) = entry.get("name").and_then(Value::as_str) {
                 ids.push(name.strip_prefix("models/").unwrap_or(name).to_string());
@@ -366,17 +369,28 @@ pub async fn probe_provider_key(
                 if let Some(pool) = pool {
                     pool.report_success(&key.id, now);
                 }
-                let model_ids =
-                    try_extract_model_ids_from_body(&resp.body_text()).unwrap_or_default();
-                let count = model_ids.len();
-                json!({
-                    "ok": true,
-                    "status": status,
-                    "latency_ms": latency_ms,
-                    "models_count": count,
-                    "models": model_ids,
-                    "error": Value::Null,
-                })
+                // An HTTP 200 with a malformed body (invalid JSON, HTML login
+                // page, non-array fields) must not be reported as verified.
+                match try_extract_model_ids_from_body(&resp.body_text()) {
+                    Ok(model_ids) => {
+                        let count = model_ids.len();
+                        json!({
+                            "ok": true,
+                            "status": status,
+                            "latency_ms": latency_ms,
+                            "models_count": count,
+                            "models": model_ids,
+                            "error": Value::Null,
+                        })
+                    }
+                    Err(err) => json!({
+                        "ok": false,
+                        "status": status,
+                        "latency_ms": latency_ms,
+                        "models_count": 0,
+                        "error": err.to_string(),
+                    }),
+                }
             } else {
                 if should_record_failure(status)
                     && let Some(pool) = pool
@@ -686,8 +700,26 @@ mod tests {
         assert!(models.is_empty());
     }
 
+    #[test]
+    fn extracts_model_ids_falls_back_to_models_when_data_is_null() {
+        let ids =
+            try_extract_model_ids_from_body(r#"{"data": null, "models": [{"name": "models/m1"}]}"#)
+                .expect("null 'data' must fall back to a valid 'models' array");
+        assert_eq!(ids, vec!["m1".to_string()]);
+    }
+
+    #[test]
+    fn extracts_model_ids_rejects_payload_without_valid_arrays() {
+        let err = try_extract_model_ids_from_body(r#"{"data": null, "models": "nope"}"#)
+            .expect_err("neither field is an array");
+        assert!(
+            err.to_string().contains("missing 'data' or 'models' array"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
-    async fn probe_provider_key_stays_safe_on_malformed_models_body() {
+    async fn probe_provider_key_fails_verification_on_malformed_models_body() {
         let secret = "tk-super-secret-1234";
         let pool = KeyPool::new(RotationStrategy::RoundRobin, 15, Vec::new());
         pool.add_key(PoolKeyEntry::new(
@@ -698,7 +730,7 @@ mod tests {
         let key = sample_key(secret);
         let transport = MockTransport {
             status: 200,
-            body: "<html>not json</html>".to_string(),
+            body: "<html>login required</html>".to_string(),
         };
 
         let value = probe_provider_key(
@@ -710,15 +742,39 @@ mod tests {
         )
         .await;
 
-        assert_eq!(value["ok"], true);
+        assert_eq!(value["ok"], false);
         assert_eq!(value["status"], 200);
         assert_eq!(value["models_count"], 0);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("invalid JSON")),
+            "unexpected error: {}",
+            value["error"]
+        );
         assert!(!value.to_string().contains(secret));
+        // HTTP 200 still proves the endpoint answered with this key, so the
+        // key stays healthy; only the model-listing verification failed.
         assert!(
             pool.summaries(Timestamp::now())
                 .iter()
                 .all(|summary| matches!(summary.health, KeyHealth::Healthy))
         );
+
+        let transport = MockTransport {
+            status: 200,
+            body: r#"{"data":[]}"#.to_string(),
+        };
+        let value = probe_provider_key(
+            &transport,
+            "https://api.example.test/v1",
+            WireKind::OpenAiChat,
+            &key,
+            Some(&pool),
+        )
+        .await;
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["models_count"], 0);
     }
 
     #[tokio::test]
