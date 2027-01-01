@@ -1261,6 +1261,7 @@ impl ProviderBackend {
             Vec::new()
         };
         if with_tools && let Some(mcp) = &self.mcp {
+            mcp.wait_for_initial_discovery(request.session_id).await;
             for descriptor in mcp.tool_definitions(request.session_id) {
                 tools.push(ToolDefinition::function(
                     descriptor.name,
