@@ -841,15 +841,38 @@ pub enum UiEvent {
 }
 
 /// Visible hook messages extracted from a hook report JSON object.
+///
+/// Supports both the compact response shape (`visible_messages: [...]`) and the
+/// real `HookDispatchReport` wire shape (`results[].{plugin,hook,message}`).
 #[must_use]
 pub fn hook_notices(report: Option<&Value>) -> Vec<String> {
+    let Some(report) = report else {
+        return Vec::new();
+    };
+    if let Some(messages) = report.get("visible_messages").and_then(Value::as_array) {
+        return messages
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
     report
-        .and_then(|value| value.get("visible_messages"))
+        .get("results")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
+        .filter_map(|result| {
+            let message = result.get("message")?.as_str()?;
+            let plugin = result
+                .get("plugin")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let hook = result
+                .get("hook")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            Some(format!("[hook:{plugin}/{hook}] {message}"))
+        })
         .collect()
 }
 
@@ -1516,16 +1539,74 @@ mod v105_tests {
 
     #[test]
     fn hook_notices_extract_visible_messages() {
-        let report = json!({
-            "event": "prompt_sent",
+        // Compact endpoint returns top-level visible_messages.
+        let compact_report = json!({
             "visible_messages": [
                 "[hook:demo/a] warning on prompt_sent: watch out",
                 "[hook:demo/b] failed on prompt_sent (timed_out): boom"
-            ],
-            "results": []
+            ]
         });
         assert_eq!(
-            hook_notices(Some(&report)),
+            hook_notices(Some(&compact_report)),
+            vec![
+                "[hook:demo/a] warning on prompt_sent: watch out".to_string(),
+                "[hook:demo/b] failed on prompt_sent (timed_out): boom".to_string(),
+            ]
+        );
+
+        // Session/prompt hook responses embed the real HookDispatchReport shape.
+        let real_report = fcode_plugin::HookDispatchReport {
+            event: "prompt_sent".to_string(),
+            blocked: false,
+            results: vec![
+                fcode_plugin::HookResult {
+                    plugin: "demo".to_string(),
+                    hook: "a".to_string(),
+                    event: "prompt_sent".to_string(),
+                    action: "warn".to_string(),
+                    status: fcode_plugin::HookOutcomeKind::Failed,
+                    ok: false,
+                    blocked: false,
+                    exit_code: Some(2),
+                    message: Some("warning on prompt_sent: watch out".to_string()),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+                fcode_plugin::HookResult {
+                    plugin: "demo".to_string(),
+                    hook: "b".to_string(),
+                    event: "prompt_sent".to_string(),
+                    action: "observe".to_string(),
+                    status: fcode_plugin::HookOutcomeKind::TimedOut,
+                    ok: false,
+                    blocked: false,
+                    exit_code: None,
+                    message: Some("failed on prompt_sent (timed_out): boom".to_string()),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 5,
+                },
+                fcode_plugin::HookResult {
+                    plugin: "demo".to_string(),
+                    hook: "silent".to_string(),
+                    event: "prompt_sent".to_string(),
+                    action: "observe".to_string(),
+                    status: fcode_plugin::HookOutcomeKind::Ok,
+                    ok: true,
+                    blocked: false,
+                    exit_code: Some(0),
+                    message: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+            ],
+        };
+        let serialized = serde_json::to_value(&real_report).expect("serialize hook report");
+        assert!(serialized.get("visible_messages").is_none());
+        assert_eq!(
+            hook_notices(Some(&serialized)),
             vec![
                 "[hook:demo/a] warning on prompt_sent: watch out".to_string(),
                 "[hook:demo/b] failed on prompt_sent (timed_out): boom".to_string(),

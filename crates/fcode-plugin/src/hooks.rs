@@ -729,6 +729,9 @@ fn resolve_hook_sandbox_helper() -> Option<std::path::PathBuf> {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
+            if path.as_os_str() == "<missing-sandbox-helper>" {
+                return None;
+            }
             return Some(path);
         }
     }
@@ -1762,5 +1765,95 @@ mod tests {
             false,
         );
         assert!(!not_fail_closed.blocked);
+    }
+
+    #[test]
+    fn missing_sandbox_helper_fails_closed_before_spawn() {
+        let guard = sandbox_helper_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *test_sandbox_helper_override()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(std::path::PathBuf::from("<missing-sandbox-helper>"));
+        let report = run_lifecycle_hooks(
+            &[target(
+                "needs-helper",
+                "prompt_sent",
+                "observe",
+                Some("sh"),
+                &["-c", "echo should-not-run"],
+                None,
+                &["hooks.lifecycle", "process"],
+            )],
+            "prompt_sent",
+            &json!({}),
+            Path::new("."),
+        );
+        *test_sandbox_helper_override()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        drop(guard);
+
+        assert_eq!(report.results.len(), 1);
+        let result = &report.results[0];
+        assert_eq!(result.status, HookOutcomeKind::Failed);
+        assert!(!result.ok);
+        assert!(
+            result
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("sandbox helper is not available")),
+            "unexpected message: {:?}",
+            result.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_descendant_holding_stdout_open_is_not_reported_as_ok() {
+        let _helper = install_sandbox_helper_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = run_lifecycle_hooks(
+            &[LifecycleHookTarget {
+                plugin: "demo".to_string(),
+                hook: PluginHookDef {
+                    name: "escaped-stdout".to_string(),
+                    event: "after_compaction".to_string(),
+                    action: "observe".to_string(),
+                    message: String::new(),
+                    executable: Some("sh".to_string()),
+                    args: vec![
+                        "-c".to_string(),
+                        // Leader exits immediately but an escaped descendant keeps
+                        // stdout pipe open, so output collection cannot complete.
+                        // Keep stdout inherited; detach into a new session so the
+                        // process-group kill cannot reap it.
+                        "setsid sh -c 'sleep 1' </dev/null 2>/dev/null & exit 0".to_string(),
+                    ],
+                    timeout_ms: Some(2_000),
+                },
+                capabilities: vec!["hooks.lifecycle".to_string(), "process".to_string()],
+            }],
+            "after_compaction",
+            &json!({}),
+            dir.path(),
+        );
+
+        assert_eq!(report.results.len(), 1);
+        let result = &report.results[0];
+        assert!(
+            !result.ok,
+            "incomplete stdout must not be reported as ok: {result:?}"
+        );
+        assert_ne!(result.status, HookOutcomeKind::Ok, "{result:?}");
+        assert!(
+            matches!(
+                result.status,
+                HookOutcomeKind::TimedOut | HookOutcomeKind::Failed
+            ),
+            "unexpected status: {:?}",
+            result.status
+        );
     }
 }

@@ -225,10 +225,15 @@ Every payload includes the canonical `event` field:
 Reports contain ordered per-hook results with `plugin`, `hook`, `event`,
 `action`, `status` (`ok`, `failed`, `timed_out`, `output_exceeded`,
 `payload_too_large`, `capability_denied`), `ok`, `blocked`, `exit_code`,
-`message`, `stdout`, `stderr`, and `duration_ms`. Session creation, prompt
-submission, file edits, `POST /api/v1/sessions/{id}/compact` (used by TUI
-`/compact`), and swarm sub-agent completion all dispatch their matching events
-and return or emit visible messages.
+`message`, `stdout`, `stderr`, and `duration_ms`. Interactive session creation
+(HTTP API and IPC `StartSession`) and TUI handoff dispatch `session_start`.
+Interactive prompt submission (HTTP/TUI prompt path and IPC `SubmitPrompt`)
+dispatches `prompt_sent`. Successful `edit_file`, `write_file`, and
+`delete_file` calls dispatch `file_changed`. `POST /api/v1/sessions/{id}/compact`
+(used by TUI `/compact`) dispatches compaction hooks. Swarm sub-agent completion
+dispatches `subagent_end`. Background scheduler jobs, ACP sessions, and
+automation planner sessions do not dispatch lifecycle hooks. Matching events
+return or emit visible messages.
 
 ## Connectors
 

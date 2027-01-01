@@ -2861,6 +2861,111 @@ mod tests {
         git_in(root, &["commit", "-q", "-m", "initial"]);
     }
 
+    fn install_session_start_hook(state: &DaemonState, stdout_prefix: &str) {
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+executable = "sh"
+args = ["-c", "printf \"{stdout_prefix} %s\" \"$FCODE_HOOK_EVENT\""]
+timeout_ms = 5000
+"#
+        );
+        let manifest = fcode_plugin::parse_manifest(&manifest_text).expect("hook manifest");
+        let mut runtime = state.plugins.write().expect("plugins lock");
+        runtime.register(
+            manifest,
+            std::path::PathBuf::from("/plugins/hooks-demo"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("start hook plugin");
+    }
+
+    #[tokio::test]
+    async fn create_session_returns_session_start_hook_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        install_session_start_hook(&state, "session");
+
+        let app = router(state);
+        let response = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "hooked",
+            })),
+        )
+        .await;
+
+        let session_start = &response["hooks"]["session_start"];
+        assert_eq!(session_start["event"], "session_start");
+        assert_eq!(session_start["blocked"], false);
+        assert_eq!(session_start["results"][0]["ok"], true);
+        assert_eq!(session_start["results"][0]["plugin"], "hooks-demo");
+        assert!(
+            session_start["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("session session_start")),
+            "unexpected hook report: {session_start}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_dispatches_session_start_hook_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        install_session_start_hook(&state, "handoff");
+
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+            })),
+        )
+        .await;
+        let parent = created["session"]["id"].as_str().expect("parent id");
+
+        let handoff = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{parent}/handoff"),
+            Some(json!({ "title": "child-handoff" })),
+        )
+        .await;
+
+        let session_start = &handoff["hooks"]["session_start"];
+        assert_eq!(session_start["event"], "session_start");
+        assert_eq!(session_start["blocked"], false);
+        assert_eq!(session_start["results"][0]["plugin"], "hooks-demo");
+        assert!(
+            session_start["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("handoff session_start")),
+            "unexpected hook report: {session_start}"
+        );
+    }
+
     #[tokio::test]
     async fn create_session_rejects_forwarded_worktree_path_on_remote_environment() {
         let dir = tempfile::tempdir().expect("tempdir");

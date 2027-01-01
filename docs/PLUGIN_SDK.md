@@ -498,9 +498,11 @@ and ordered `results`.
 
 Daemon integration:
 
-- Session creation returns `hooks.session_start` (and `hooks.prompt_sent` when
-  an inline prompt ran).
-- Prompt submission returns `hooks.prompt_sent`.
+- Interactive session creation (HTTP API, TUI handoff, IPC `StartSession`)
+  returns `hooks.session_start` (and `hooks.prompt_sent` when an inline prompt
+  ran through the HTTP/TUI prompt path).
+- Interactive prompt submission (HTTP/TUI prompt path and IPC `SubmitPrompt`)
+  returns or records `hooks.prompt_sent`.
 - Successful `edit_file`, `write_file`, and `delete_file` calls dispatch
   `file_changed` and append visible hook notes to the tool output.
 - `POST /api/v1/sessions/{id}/compact` accepts optional `dropped_messages`,
@@ -510,3 +512,5 @@ Daemon integration:
   calls this endpoint before compacting its local transcript.
 - Swarm worker completion dispatches `subagent_end` and emits visible hook
   messages on the swarm event stream.
+- Background scheduler jobs, ACP sessions, and automation planner sessions are
+  excluded from lifecycle hook dispatch.

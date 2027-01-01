@@ -127,8 +127,9 @@ pub fn hook_workspace(cwd: &str) -> PathBuf {
 
 /// Dispatch `session_start` for an already-created session.
 ///
-/// This is the shared entry point used by HTTP, handoff, IPC, ACP, schedule,
-/// and automation planner session creation paths.
+/// This is the shared entry point used by HTTP session creation, TUI handoff,
+/// and IPC `StartSession` paths. Background scheduler, ACP, and automation
+/// planner session creation do not dispatch lifecycle hooks.
 pub async fn dispatch_session_start_for_session(
     state: &DaemonState,
     session_id: fcode_protocol::SessionId,
@@ -166,7 +167,8 @@ pub async fn dispatch_session_start_for_session(
 
 /// Dispatch `prompt_sent` for a prompt submitted to an existing session.
 ///
-/// Used by IPC and scheduler paths that do not go through `turns::run_or_accept`.
+/// Used by IPC `SubmitPrompt`. Background scheduler jobs and ACP/automation
+/// planner prompts do not dispatch lifecycle hooks.
 pub async fn dispatch_prompt_sent_for_session(
     state: &DaemonState,
     session_id: fcode_protocol::SessionId,

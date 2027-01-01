@@ -482,3 +482,266 @@ pub fn test_hello(client: ClientKind) -> ClientRequest {
         client,
     })
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use fcode_core::{CoreError, ModelBackend, ModelReply, ModelRequest, ModelStep, SessionEngine};
+    use fcode_protocol::{HelloRequest, PROTOCOL_VERSION};
+    use tokio::net::UnixStream;
+
+    struct DummyBackend;
+
+    #[async_trait]
+    impl ModelBackend for DummyBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            Ok(ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
+    /// Register a `hooks-demo` plugin whose `session_start` and `prompt_sent`
+    /// hooks persist marker files inside the session workspace (the only
+    /// directory the OS sandbox lets a hook write to).
+    fn install_hook_plugin(state: &DaemonState, workspace: &std::path::Path) {
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+executable = "sh"
+args = ["-c", "printf %s \"$FCODE_HOOK_EVENT\" > {start_marker}"]
+timeout_ms = 5000
+
+[[hooks]]
+name = "prompt-sent"
+event = "prompt_sent"
+action = "warn"
+executable = "sh"
+args = ["-c", "printf %s \"$FCODE_HOOK_EVENT\" > {prompt_marker}"]
+timeout_ms = 5000
+"#,
+            start_marker = workspace.join("session_start.marker").display(),
+            prompt_marker = workspace.join("prompt_sent.marker").display(),
+        );
+        let manifest = fcode_plugin::parse_manifest(&manifest_text).expect("hook manifest");
+        let mut runtime = state.plugins.write().expect("plugins lock");
+        runtime.register(manifest, PathBuf::from("/plugins/hooks-demo"), "test", true);
+        runtime.start_all().expect("start hook plugin");
+    }
+
+    async fn read_frame(stream: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> IpcFrame {
+        let mut line = String::new();
+        let n = stream.read_line(&mut line).await.expect("read");
+        assert!(n > 0, "unexpected eof");
+        serde_json::from_str(line.trim_end()).expect("frame json")
+    }
+
+    async fn write_frame(stream: &mut tokio::net::unix::OwnedWriteHalf, frame: &IpcFrame) {
+        let mut line = serde_json::to_string(frame).expect("json");
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.expect("write");
+        stream.flush().await.expect("flush");
+    }
+
+    async fn hello(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+    ) {
+        let hello = IpcFrame::Request {
+            request_id: 1,
+            request: ClientRequest::Hello(HelloRequest {
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                client: ClientKind::Cli,
+            }),
+        };
+        write_frame(writer, &hello).await;
+        let frame = read_frame(reader).await;
+        match frame {
+            IpcFrame::Response {
+                response: ServerResponse::Hello(_),
+                ..
+            } => {}
+            other => panic!("expected hello response, got {other:?}"),
+        }
+    }
+
+    fn spawn_server(
+        server: UnixStream,
+        state: DaemonState,
+        shutdown: &CancellationToken,
+        forced: &CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let request_shutdown = shutdown.clone();
+        let daemon_shutdown = shutdown.clone();
+        let forced_shutdown = forced.clone();
+        tokio::spawn(async move {
+            let result = serve_connection(
+                server,
+                state,
+                request_shutdown,
+                daemon_shutdown,
+                forced_shutdown,
+            )
+            .await;
+            if let Err(error) = result {
+                // The client may disconnect while the daemon is shutting
+                // down; a broken pipe on teardown is not a test failure.
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    panic!("serve_connection failed: {error}");
+                }
+            }
+        })
+    }
+
+    async fn poll_marker(path: &std::path::Path) -> Option<String> {
+        for _ in 0..50 {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                return Some(contents);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn start_session_dispatches_session_start_hook() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = DaemonState::new(engine);
+        install_hook_plugin(&state, workspace.path());
+
+        let (client, server) = UnixStream::pair().expect("pair");
+        let shutdown = CancellationToken::new();
+        let forced = CancellationToken::new();
+        let handle = spawn_server(server, state, &shutdown, &forced);
+
+        let (read_half, mut write_half) = client.into_split();
+        let mut reader = BufReader::new(read_half);
+        hello(&mut reader, &mut write_half).await;
+
+        let start = IpcFrame::Request {
+            request_id: 2,
+            request: ClientRequest::StartSession {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock-provider/model".to_string(),
+                title: Some("ipc-hook".to_string()),
+                prompt: None,
+            },
+        };
+        write_frame(&mut write_half, &start).await;
+        let frame = read_frame(&mut reader).await;
+        match frame {
+            IpcFrame::Response {
+                response: ServerResponse::SessionStarted { .. },
+                ..
+            } => {}
+            other => panic!("expected SessionStarted, got {other:?}"),
+        }
+
+        // The daemon dispatches session_start inline, before replying, so the
+        // marker is expected already; the short poll keeps the read forgiving.
+        let seen = poll_marker(&workspace.path().join("session_start.marker")).await;
+        assert_eq!(
+            seen.as_deref(),
+            Some("session_start"),
+            "expected session_start hook marker to be written"
+        );
+
+        shutdown.cancel();
+        drop(write_half);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn submit_prompt_dispatches_prompt_sent_hook() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = DaemonState::new(engine);
+        install_hook_plugin(&state, workspace.path());
+
+        let (client, server) = UnixStream::pair().expect("pair");
+        let shutdown = CancellationToken::new();
+        let forced = CancellationToken::new();
+        let handle = spawn_server(server, state, &shutdown, &forced);
+
+        let (read_half, mut write_half) = client.into_split();
+        let mut reader = BufReader::new(read_half);
+        hello(&mut reader, &mut write_half).await;
+
+        write_frame(
+            &mut write_half,
+            &IpcFrame::Request {
+                request_id: 2,
+                request: ClientRequest::StartSession {
+                    cwd: workspace.path().to_string_lossy().to_string(),
+                    model: "mock-provider/model".to_string(),
+                    title: Some("ipc-hook".to_string()),
+                    prompt: None,
+                },
+            },
+        )
+        .await;
+        let session_id = match read_frame(&mut reader).await {
+            IpcFrame::Response {
+                response: ServerResponse::SessionStarted { session_id, .. },
+                ..
+            } => session_id,
+            other => panic!("expected SessionStarted, got {other:?}"),
+        };
+
+        write_frame(
+            &mut write_half,
+            &IpcFrame::Request {
+                request_id: 3,
+                request: ClientRequest::SubmitPrompt {
+                    session_id,
+                    turn_id: fcode_protocol::TurnId::new(),
+                    text: "hello hook".to_string(),
+                },
+            },
+        )
+        .await;
+        let ack = read_frame(&mut reader).await;
+        match ack {
+            IpcFrame::Response {
+                response: ServerResponse::Ack { .. },
+                ..
+            } => {}
+            other => panic!("expected Ack, got {other:?}"),
+        }
+
+        let seen = poll_marker(&workspace.path().join("prompt_sent.marker")).await;
+        assert_eq!(
+            seen.as_deref(),
+            Some("prompt_sent"),
+            "expected prompt_sent hook marker to be written"
+        );
+
+        shutdown.cancel();
+        drop(write_half);
+        let _ = handle.await;
+    }
+}
