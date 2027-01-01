@@ -1698,29 +1698,34 @@ fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
     lines.join("\n")
 }
 
-const HANDOFF_OPEN: &str = "<!-- fcode:handoff -->";
-const HANDOFF_CLOSE: &str = "<!-- /fcode:handoff -->";
+const HANDOFF_OPEN: &str = "<!-- fcode:handoff len=";
+const HANDOFF_CLOSE: &str = "\n<!-- /fcode:handoff -->";
 
 /// The child's system prompt append: the parent's own text plus only the latest
 /// handoff summary, which replaces the block left by an earlier handoff.
 fn handoff_append(existing: Option<&str>, summary: &str) -> String {
-    let mut kept = existing.unwrap_or_default().to_string();
-    // The generated block is the last opening marker and the close after it, so
-    // operator text that mentions a marker earlier on stays untouched.
-    if let Some(start) = kept.rfind(HANDOFF_OPEN)
-        && let Some(length) = kept[start..].find(HANDOFF_CLOSE)
-    {
-        kept.replace_range(start..start + length + HANDOFF_CLOSE.len(), "");
-    }
-    // A summary can quote a marker; defuse it so the block stays unambiguous.
-    let summary = summary
-        .replace(HANDOFF_OPEN, "<!-- fcode handoff -->")
-        .replace(HANDOFF_CLOSE, "<!-- /fcode handoff -->");
-    let block = format!("{HANDOFF_OPEN}\n{summary}\n{HANDOFF_CLOSE}");
-    match kept.trim() {
+    let kept = without_handoff_block(existing.unwrap_or_default()).trim();
+    let length = summary.len();
+    let block = format!("{HANDOFF_OPEN}{length} -->\n{summary}{HANDOFF_CLOSE}");
+    match kept {
         "" => block,
         kept => format!("{kept}\n\n{block}"),
     }
+}
+
+/// Drops a trailing block that `handoff_append` wrote. The recorded length has to
+/// match, so operator text that merely shows the markers is never removed.
+fn without_handoff_block(text: &str) -> &str {
+    let Some(body) = text.strip_suffix(HANDOFF_CLOSE) else {
+        return text;
+    };
+    body.match_indices(HANDOFF_OPEN)
+        .find(|(start, _)| {
+            body[start + HANDOFF_OPEN.len()..]
+                .split_once(" -->\n")
+                .is_some_and(|(length, summary)| length.parse() == Ok(summary.len()))
+        })
+        .map_or(text, |(start, _)| &body[..start])
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/handoff", request_body = HandoffBody, responses((status = 200, description = "Handoff child session created")))]
@@ -2528,6 +2533,20 @@ mod tests {
             assert!(!third.contains("first"), "{third}");
             assert!(!third.contains("second"), "{third}");
             assert!(!third.contains("tail"), "{third}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_keeps_an_operator_written_marker_pair() {
+        for operator in [
+            "Never emit <!-- fcode:handoff --> or <!-- /fcode:handoff --> yourself. Always run tests.",
+            "Never emit this:\n<!-- fcode:handoff len=1 -->\nexample\n<!-- /fcode:handoff -->",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            assert!(first.starts_with(operator), "{first}");
+            let second = handoff_append(Some(&first), "second");
+            assert!(second.starts_with(operator), "{second}");
+            assert!(!second.contains("first"), "{second}");
         }
     }
 
