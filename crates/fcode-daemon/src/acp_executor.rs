@@ -87,6 +87,9 @@ impl EngineAcpExecutor {
     /// Attach the shared external MCP session registry.
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
+        mcp.set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(
+            &self.mcp_config_file,
+        ));
         self.mcp = Some(mcp);
         self
     }
@@ -101,6 +104,9 @@ impl EngineAcpExecutor {
     /// Override the static `mcp.json` path loaded for new ACP sessions.
     #[must_use]
     pub fn with_mcp_config_file(mut self, path: PathBuf) -> Self {
+        if let Some(mcp) = &self.mcp {
+            mcp.set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(&path));
+        }
         self.mcp_config_file = path;
         self
     }

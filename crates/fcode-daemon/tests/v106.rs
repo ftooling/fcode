@@ -672,11 +672,14 @@ async fn session_notes_crud_validation_export_and_delete() {
 }
 
 async fn fake_panel_mcp_handler(
-    State(calls): State<Capture>,
+    State((calls, initialize_delay_ms)): State<(Capture, u64)>,
     Json(message): Json<Value>,
 ) -> Response {
     let method = message["method"].as_str().unwrap_or_default();
     let id = message.get("id").cloned().unwrap_or(Value::Null);
+    if method == "initialize" && initialize_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(initialize_delay_ms)).await;
+    }
     match method {
         "initialize" => json_response(json!({
             "jsonrpc": "2.0",
@@ -727,7 +730,7 @@ async fn vertical_panel_can_fetch_bounded_data_from_a_declared_mcp_tool() {
     let calls: Capture = Arc::new(Mutex::new(Vec::new()));
     let mcp_app = Router::new()
         .route("/mcp", post(fake_panel_mcp_handler))
-        .with_state(Arc::clone(&calls));
+        .with_state((Arc::clone(&calls), 0u64));
     let mcp_url = format!("{}/mcp", spawn_router(mcp_app).await);
 
     let plugin_dir = tempfile::tempdir().expect("plugin dir");
@@ -834,6 +837,137 @@ refresh_on = "manual"
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
     assert_eq!(denied["code"], json!("mcp_trust_required"));
+    assert_eq!(
+        calls.lock().expect("calls").len(),
+        1,
+        "untrusted panel fetch must not invoke the MCP tool"
+    );
+    let _ = plugin_dir;
+}
+
+#[tokio::test]
+async fn vertical_panel_waits_for_mcp_discovery_before_trust_check() {
+    let calls: Capture = Arc::new(Mutex::new(Vec::new()));
+    let mcp_app = Router::new()
+        .route("/mcp", post(fake_panel_mcp_handler))
+        .with_state((Arc::clone(&calls), 500u64));
+    let mcp_url = format!("{}/mcp", spawn_router(mcp_app).await);
+
+    let plugin_dir = tempfile::tempdir().expect("plugin dir");
+    std::fs::write(
+        plugin_dir.path().join("fcode-plugin.toml"),
+        r##"name = "mcp-vertical"
+version = "0.1.0"
+description = "MCP panel fixture"
+capabilities = ["ui.panels", "mcp.bridge"]
+
+[vertical]
+id = "mcpdemo"
+display_name = "MCP Demo"
+accent_hex = "#E5484D"
+
+[[ui_panels]]
+id = "mcp_kv"
+title = "MCP Data"
+slot = "inspector"
+kind = "key_value"
+source_mcp_tool = "fake.panel"
+refresh_on = "manual"
+"##,
+    )
+    .expect("manifest");
+    let raw = std::fs::read_to_string(plugin_dir.path().join("fcode-plugin.toml")).unwrap();
+    let manifest = fcode_plugin::parse_manifest(&raw).expect("parse manifest");
+    let mut runtime = fcode_plugin::CordisRuntime::new();
+    runtime.register(manifest, plugin_dir.path().to_path_buf(), "user", true);
+    runtime.start_all().expect("start");
+    let harness = harness_with_runtime(0, runtime).await;
+    let cwd = harness._dir.path().to_string_lossy().to_string();
+    let write_static = |trusted: bool| {
+        std::fs::write(
+            &harness.state.mcp_config_file,
+            json!({
+                "servers": [{
+                    "name": "fake",
+                    "transport": "streamable_http",
+                    "url": mcp_url,
+                    "timeout_ms": 5000,
+                    "trusted": trusted,
+                    "enabled": true
+                }]
+            })
+            .to_string(),
+        )
+        .expect("write mcp.json");
+    };
+    write_static(true);
+    let (status, created) = request_json(
+        &harness.app,
+        "POST",
+        "/api/v1/sessions",
+        Some(json!({
+            "cwd": cwd,
+            "model": "mock/model-x",
+            "runtime_mode": "approval-required"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create failed: {created}");
+    assert_eq!(created["mcp"]["tool_count"], json!(0));
+    let session_id = created["session"]["id"].as_str().expect("session");
+    let started = std::time::Instant::now();
+    let (status, panel) = request_json(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/verticals/mcpdemo/panels/mcp_kv?cwd={cwd}&session_id={session_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "panel failed: {panel}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "panel should wait for pending MCP discovery: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(panel["data"]["entries"][0]["key"], json!("source"));
+    assert_eq!(panel["data"]["entries"][0]["value"], json!("mcp"));
+    assert_eq!(calls.lock().expect("calls").len(), 1);
+
+    let _ = std::fs::remove_file(fcode_daemon::mcp_session::manifest_cache_path_for(
+        &harness.state.mcp_config_file,
+    ));
+    write_static(false);
+    let (status, untrusted_created) = request_json(
+        &harness.app,
+        "POST",
+        "/api/v1/sessions",
+        Some(json!({
+            "cwd": cwd,
+            "model": "mock/model-x",
+            "runtime_mode": "approval-required"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{untrusted_created}");
+    assert_eq!(untrusted_created["mcp"]["tool_count"], json!(0));
+    let untrusted_session = untrusted_created["session"]["id"].as_str().unwrap();
+    let started = std::time::Instant::now();
+    let (status, denied) = request_json(
+        &harness.app,
+        "GET",
+        &format!(
+            "/api/v1/verticals/mcpdemo/panels/mcp_kv?cwd={cwd}&session_id={untrusted_session}"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+    assert_eq!(denied["code"], json!("mcp_trust_required"));
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "panel trust check should wait for pending MCP discovery: {:?}",
+        started.elapsed()
+    );
     assert_eq!(
         calls.lock().expect("calls").len(),
         1,
