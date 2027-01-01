@@ -12,7 +12,7 @@ pub use app::{
     AgentRow, AppState, ApprovalCard, Command, DiffLine, Message, Mode, ModelRow, ProviderRow,
     Role, SessionRow, SwarmState, ToolCard, draw,
 };
-pub use client::{DaemonClient, PollSnapshot, UiEvent};
+pub use client::{DaemonClient, PollSnapshot, SelectionScope, UiEvent};
 pub use i18n::Locale;
 
 /// The crate name, retained for smoke checks.

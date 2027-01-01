@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fcode_core::{CoreError, PromptImage, PromptOptions, PromptTicket, TurnOutcome, TurnStop};
 use fcode_protocol::{SessionId, TurnId};
@@ -41,10 +41,14 @@ struct ActiveTurnHandle {
     turn_id: TurnId,
     abort: Option<AbortHandle>,
     started_at: Instant,
+    initiator: Option<String>,
 }
 
 /// Per-session registry of daemon-owned background turns.
 const MAX_COMPLETED_TURNS: usize = 256;
+const MAX_QUEUE_DEVICE_RECHECK_RETRIES: u32 = 5;
+const QUEUE_DEVICE_RECHECK_RETRY_BASE_MS: u64 = 50;
+const QUEUE_DEVICE_RECHECK_RETRY_MAX_MS: u64 = 2_000;
 
 #[derive(Clone)]
 struct QueuedPrompt {
@@ -54,12 +58,19 @@ struct QueuedPrompt {
     policy: SessionPolicy,
     permission: PermissionMode,
     provider: Option<String>,
+    initiator: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct QueueGate {
     generation: u64,
     paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct QueueRetryState {
+    attempts: u32,
+    scheduled: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +81,7 @@ pub struct TurnRuntime {
     queued: Mutex<HashMap<SessionId, VecDeque<QueuedPrompt>>>,
     drain_lock: Mutex<()>,
     queue_gates: Mutex<HashMap<SessionId, QueueGate>>,
+    queue_retries: Mutex<HashMap<SessionId, QueueRetryState>>,
 }
 
 impl std::fmt::Debug for TurnRuntime {
@@ -159,6 +171,18 @@ impl TurnRuntime {
             .map(|handle| handle.turn_id)
     }
 
+    /// Active turn id and initiating paired-device id for a session, when
+    /// present. The inner `None` means the turn was started by a local-owner
+    /// or static-token caller.
+    #[must_use]
+    pub fn active_turn_initiator(&self, session_id: SessionId) -> Option<(TurnId, Option<String>)> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session_id)
+            .map(|handle| (handle.turn_id, handle.initiator.clone()))
+    }
+
     /// Completed outcome for a recent turn, when retained.
     #[must_use]
     pub fn completed(&self, session_id: SessionId, turn_id: TurnId) -> Option<TurnCompletion> {
@@ -211,21 +235,27 @@ impl TurnRuntime {
         policy: SessionPolicy,
         permission: PermissionMode,
         provider: Option<String>,
+        initiator: Option<String>,
     ) -> usize {
-        let mut queued = self
-            .queued
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let queue = queued.entry(session_id).or_default();
-        queue.push_back(QueuedPrompt {
-            text,
-            images,
-            options,
-            policy,
-            permission,
-            provider,
-        });
-        queue.len()
+        let position = {
+            let mut queued = self
+                .queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let queue = queued.entry(session_id).or_default();
+            queue.push_back(QueuedPrompt {
+                text,
+                images,
+                options,
+                policy,
+                permission,
+                provider,
+                initiator,
+            });
+            queue.len()
+        };
+        self.clear_queue_retry(session_id);
+        position
     }
 
     /// Number of queued prompts for a session.
@@ -257,7 +287,62 @@ impl TurnRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&session_id);
+        self.clear_queue_retry(session_id);
         count
+    }
+
+    fn clear_queue_retry(&self, session_id: SessionId) {
+        self.queue_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
+    }
+
+    fn schedule_queue_retry(self: &Arc<Self>, state: &Arc<DaemonState>, session_id: SessionId) {
+        let attempt = {
+            let mut retries = self
+                .queue_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = retries.entry(session_id).or_default();
+            if entry.scheduled {
+                return;
+            }
+            if entry.attempts == MAX_QUEUE_DEVICE_RECHECK_RETRIES {
+                tracing::warn!(
+                    %session_id,
+                    "fast device registry retry budget exhausted; continuing capped-backoff recovery"
+                );
+            }
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.scheduled = true;
+            entry.attempts
+        };
+        let turns = Arc::clone(self);
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let shift = attempt.saturating_sub(1).min(16);
+            let delay_ms = QUEUE_DEVICE_RECHECK_RETRY_BASE_MS
+                .saturating_mul(1u64 << shift)
+                .min(QUEUE_DEVICE_RECHECK_RETRY_MAX_MS);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let still_scheduled = {
+                let mut retries = turns
+                    .queue_retries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match retries.get_mut(&session_id) {
+                    Some(entry) if entry.attempts == attempt => {
+                        entry.scheduled = false;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if still_scheduled {
+                turns.drain_queue(&state, session_id);
+            }
+        });
     }
 
     fn begin_turn_generation(&self, session_id: SessionId) -> u64 {
@@ -334,8 +419,47 @@ impl TurnRuntime {
                 item
             };
             let Some(item) = next else {
+                self.clear_queue_retry(session_id);
                 return;
             };
+            if let Some(device_id) = item.initiator.as_deref() {
+                match crate::remote_api::recheck_active_device(state, device_id) {
+                    Ok(()) => {}
+                    Err(crate::remote_api::DeviceAuthError::TransientIo) => {
+                        tracing::warn!(
+                            device_id,
+                            %session_id,
+                            "device registry unavailable; requeuing queued prompt for retry"
+                        );
+                        {
+                            let mut queued = self
+                                .queued
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            queued.entry(session_id).or_default().push_front(item);
+                        }
+                        self.schedule_queue_retry(state, session_id);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            device_id,
+                            %session_id,
+                            "dropping queued prompt from inactive remote device"
+                        );
+                        let _ = crate::remote_api::audit_event_blocking(
+                            state,
+                            &fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
+                                device_id: device_id.to_string(),
+                                session_id: session_id.to_string(),
+                                at_ms: crate::remote_api::now_unix_ms(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
             let retry = item.clone();
             match self.spawn_turn(
                 state,
@@ -347,8 +471,12 @@ impl TurnRuntime {
                 item.policy,
                 item.permission,
                 item.provider,
+                item.initiator,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    self.clear_queue_retry(session_id);
+                    return;
+                }
                 Err(CoreError::SessionBusy(_)) => {
                     let mut queued = self
                         .queued
@@ -428,6 +556,7 @@ impl TurnRuntime {
         policy: SessionPolicy,
         permission: PermissionMode,
         provider: Option<String>,
+        initiator: Option<String>,
     ) -> Result<TurnWaiter, CoreError> {
         state.ensure_prompt_environment_ready(session_id)?;
         fcode_core::validate_images(&images)?;
@@ -435,6 +564,9 @@ impl TurnRuntime {
             .engine
             .begin_prompt_with_images(session_id, turn_id, &text, &images)?;
         apply_prompt_options(&mut ticket, &options)?;
+        if let Some(working_dir) = state.session_instruction_working_dir(session_id) {
+            ticket.set_instruction_working_dir(working_dir);
+        }
         let generation = self.begin_turn_generation(session_id);
 
         let (tx, rx) = watch::channel(None);
@@ -450,6 +582,7 @@ impl TurnRuntime {
                     turn_id,
                     abort: None,
                     started_at,
+                    initiator,
                 },
             );
         }
@@ -630,6 +763,7 @@ pub fn outcome_json(outcome: &TurnOutcome) -> Value {
         "stepLimit": outcome.step_limit,
         "assistantText": outcome.assistant_text,
         "stepCount": outcome.step_count,
+        "attempts": outcome.attempts,
         "usage": outcome.usage,
     })
 }
@@ -652,16 +786,27 @@ pub fn active_json(turns: &TurnRuntime, session_id: SessionId) -> Value {
     }
 }
 
+/// Prompt payload accepted by [`run_or_accept`].
+pub struct RunPrompt {
+    pub text: String,
+    pub images: Vec<PromptImage>,
+    pub options: PromptOptions,
+}
+
 /// Convenience wrapper used by handlers: spawn and optionally await.
 pub async fn run_or_accept(
     state: &Arc<DaemonState>,
     session_id: SessionId,
-    text: String,
-    images: Vec<PromptImage>,
-    options: PromptOptions,
+    prompt: RunPrompt,
     async_requested: bool,
     enqueue: bool,
+    initiator: Option<String>,
 ) -> Result<Value, Arc<CoreError>> {
+    let RunPrompt {
+        text,
+        images,
+        options,
+    } = prompt;
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
     let permission = state.permissions.mode(session_id);
@@ -680,12 +825,13 @@ pub async fn run_or_accept(
         policy.clone(),
         permission,
         provider.clone(),
+        initiator.clone(),
     ) {
         Ok(waiter) => waiter,
         Err(CoreError::SessionBusy(session)) if enqueue => {
-            let position = state
-                .turns
-                .queue_prompt(session, text, images, options, policy, permission, provider);
+            let position = state.turns.queue_prompt(
+                session, text, images, options, policy, permission, provider, initiator,
+            );
             state.turns.drain_queue(state, session);
             return Ok(json!({
                 "accepted": true,
@@ -713,6 +859,331 @@ pub async fn run_or_accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BlockingBackend;
+
+    #[async_trait::async_trait]
+    impl fcode_core::ModelBackend for BlockingBackend {
+        async fn complete(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelReply, CoreError> {
+            std::future::pending().await
+        }
+
+        async fn step(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelStep, CoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_queue_drops_prompt_from_revoked_remote_device() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(BlockingBackend),
+        )
+        .expect("engine");
+        let started = engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock/model".to_string(),
+                title: None,
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session_id = started.summary.id;
+
+        let devices_path = dir.path().join("remote-devices.json");
+        let keypair = fcode_remote::generate_device_keypair().expect("keypair");
+        let mut registry = fcode_remote::DeviceRegistry::load(&devices_path).expect("registry");
+        registry
+            .register_device(
+                "dev-revoked",
+                "phone",
+                &keypair.public_key_hex(),
+                fcode_remote::RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        registry.revoke_device("dev-revoked").expect("revoke");
+        let audit_path = dir.path().join("remote-audit.jsonl");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_remote_devices(registry)
+                .with_remote_audit(fcode_remote::RemoteAuditLog::new(audit_path.clone())),
+        );
+
+        let position = state.turns.queue_prompt(
+            session_id,
+            "queued from revoked device".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            SessionPolicy::default(),
+            PermissionMode::Ask,
+            None,
+            Some("dev-revoked".to_string()),
+        );
+        assert_eq!(position, 1);
+        state.turns.drain_queue(&state, session_id);
+        assert_eq!(state.turns.queued_len(session_id), 0);
+        assert!(
+            !state.turns.is_running(session_id),
+            "revoked device queued prompt must not start a turn"
+        );
+        let events = state.engine.events(session_id, 0, 100).expect("events");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event.kind,
+                fcode_protocol::SessionEventKind::UserMessage { .. }
+            )),
+            "revoked device queued prompt must not be journaled: {events:?}"
+        );
+        let audit = fcode_remote::RemoteAuditLog::new(audit_path)
+            .events()
+            .expect("audit events");
+        assert!(
+            audit.iter().any(|event| matches!(
+                event,
+                fcode_remote::RemoteAuditEvent::QueuedPromptDropped {
+                    device_id,
+                    session_id: audited_session,
+                    ..
+                } if device_id == "dev-revoked" && audited_session == &session_id.to_string()
+            )),
+            "dropped queued prompt audit event missing: {audit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_queue_requeues_prompt_on_registry_io_error_and_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(BlockingBackend),
+        )
+        .expect("engine");
+        let started = engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock/model".to_string(),
+                title: None,
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session_id = started.summary.id;
+
+        let devices_path = dir.path().join("remote-devices.json");
+        let keypair = fcode_remote::generate_device_keypair().expect("keypair");
+        let mut registry = fcode_remote::DeviceRegistry::load(&devices_path).expect("registry");
+        registry
+            .register_device(
+                "dev-retry",
+                "phone",
+                &keypair.public_key_hex(),
+                fcode_remote::RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        let audit_path = dir.path().join("remote-audit.jsonl");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_remote_devices(registry)
+                .with_remote_audit(fcode_remote::RemoteAuditLog::new(audit_path.clone())),
+        );
+
+        let lock_dir = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_dir);
+        std::fs::create_dir(&lock_dir).expect("lock dir");
+        let position = state.turns.queue_prompt(
+            session_id,
+            "queued during registry outage".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            SessionPolicy::default(),
+            PermissionMode::Ask,
+            None,
+            Some("dev-retry".to_string()),
+        );
+        assert_eq!(position, 1);
+        state.turns.drain_queue(&state, session_id);
+        assert_eq!(
+            state.turns.queued_len(session_id),
+            1,
+            "transient registry error must requeue the popped prompt"
+        );
+        assert!(
+            !state.turns.is_running(session_id),
+            "prompt must not start while the registry cannot be read"
+        );
+        if audit_path.exists() {
+            let audit = fcode_remote::RemoteAuditLog::new(audit_path.clone())
+                .events()
+                .expect("audit events");
+            assert!(
+                !audit.iter().any(|event| matches!(
+                    event,
+                    fcode_remote::RemoteAuditEvent::QueuedPromptDropped { .. }
+                )),
+                "transient registry error must not drop the prompt: {audit:?}"
+            );
+        }
+
+        std::fs::remove_dir(&lock_dir).expect("remove lock dir");
+        let mut retried = false;
+        for _ in 0..300 {
+            if state.turns.is_running(session_id) {
+                retried = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            retried,
+            "bounded retry must start the prompt after recovery"
+        );
+        assert_eq!(state.turns.queued_len(session_id), 0);
+        let mut journaled = false;
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            events = state.engine.events(session_id, 0, 100).expect("events");
+            if events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    fcode_protocol::SessionEventKind::UserMessage { .. }
+                )
+            }) {
+                journaled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            journaled,
+            "retried remote prompt must be journaled: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_queue_recovers_after_fast_retry_budget_is_exhausted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(BlockingBackend),
+        )
+        .expect("engine");
+        let started = engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.path().to_string_lossy().to_string(),
+                model: "mock/model".to_string(),
+                title: None,
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session_id = started.summary.id;
+
+        let devices_path = dir.path().join("remote-devices.json");
+        let keypair = fcode_remote::generate_device_keypair().expect("keypair");
+        let mut registry = fcode_remote::DeviceRegistry::load(&devices_path).expect("registry");
+        registry
+            .register_device(
+                "dev-recovery",
+                "phone",
+                &keypair.public_key_hex(),
+                fcode_remote::RemoteScope::Prompt,
+                1_000,
+            )
+            .expect("register");
+        let audit_path = dir.path().join("remote-audit.jsonl");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_remote_devices(registry)
+                .with_remote_audit(fcode_remote::RemoteAuditLog::new(audit_path)),
+        );
+
+        let lock_dir = dir.path().join("remote-devices.json.lock");
+        let _ = std::fs::remove_file(&lock_dir);
+        std::fs::create_dir(&lock_dir).expect("lock dir");
+        state.turns.queue_prompt(
+            session_id,
+            "queued through prolonged registry outage".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            SessionPolicy::default(),
+            PermissionMode::Ask,
+            None,
+            Some("dev-recovery".to_string()),
+        );
+        state.turns.drain_queue(&state, session_id);
+
+        let mut exhausted = false;
+        for _ in 0..1_000 {
+            let attempts = state
+                .turns
+                .queue_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&session_id)
+                .map_or(0, |entry| entry.attempts);
+            if attempts > MAX_QUEUE_DEVICE_RECHECK_RETRIES {
+                exhausted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            exhausted,
+            "fast retry budget must be exhausted before testing recovery"
+        );
+        assert_eq!(state.turns.queued_len(session_id), 1);
+        assert!(!state.turns.is_running(session_id));
+
+        std::fs::remove_dir(&lock_dir).expect("remove lock dir");
+        let mut recovered = false;
+        for _ in 0..500 {
+            if state.turns.is_running(session_id) {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            recovered,
+            "capped-backoff recovery must start the queued prompt after registry recovery"
+        );
+        assert_eq!(state.turns.queued_len(session_id), 0);
+        let mut journaled = false;
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            events = state.engine.events(session_id, 0, 100).expect("events");
+            if events.iter().any(|event| {
+                matches!(
+                    event.kind,
+                    fcode_protocol::SessionEventKind::UserMessage { .. }
+                )
+            }) {
+                journaled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            journaled,
+            "recovered remote prompt must be journaled: {events:?}"
+        );
+    }
 
     #[test]
     fn completion_cache_evicts_only_the_oldest_entry() {
@@ -783,6 +1254,7 @@ mod tests {
                     turn_id,
                     abort: None,
                     started_at: Instant::now(),
+                    initiator: None,
                 },
             );
         }
@@ -807,6 +1279,23 @@ mod tests {
             turns.completed(session_id, turn_id),
             Some(Err(error)) if error.to_string().contains("panicked")
         ));
+    }
+
+    #[test]
+    fn outcome_json_exposes_total_attempts() {
+        let outcome = TurnOutcome {
+            turn_id: TurnId::new(),
+            stop: TurnStop::Completed,
+            assistant_text: Some("done".to_string()),
+            pause_reason: None,
+            step_limit: None,
+            step_count: 2,
+            attempts: 3,
+            usage: None,
+        };
+        let value = outcome_json(&outcome);
+        assert_eq!(value["stepCount"], 2);
+        assert_eq!(value["attempts"], 3);
     }
 
     #[test]

@@ -41,6 +41,7 @@ impl ModelBackend for EchoBackend {
                 reasoning_tokens: None,
                 cached_input_tokens: Some(1),
             }),
+            attempts: 1,
         })
     }
 
@@ -58,6 +59,7 @@ impl ModelBackend for EchoBackend {
                     cached_input_tokens: Some(1),
                 }),
                 calls: Vec::new(),
+                attempts: 1,
             })
         } else {
             Ok(steps.remove(0))
@@ -90,6 +92,7 @@ fn tool_call_step() -> ModelStep {
             arguments: json!({"path": "README.md"}),
             thought_signature: Some("sig-1".to_string()),
         }],
+        attempts: 1,
     }
 }
 
@@ -287,6 +290,7 @@ impl ModelBackend for LoopingBackend {
             text: "wrap-up".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -301,6 +305,7 @@ impl ModelBackend for LoopingBackend {
                 arguments: json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })
     }
 }
