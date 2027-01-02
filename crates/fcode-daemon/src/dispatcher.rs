@@ -7130,7 +7130,7 @@ message = "blocked by policy"
                 assert!(meta.file_type().is_symlink(), "{name} should be symlink");
                 assert_eq!(
                     std::fs::read_link(&link).expect("read link"),
-                    real_cargo.join(name)
+                    dunce::canonicalize(real_cargo.join(name)).expect("canonical target")
                 );
             }
 
@@ -7150,7 +7150,8 @@ message = "blocked by policy"
                 );
                 assert_eq!(
                     std::fs::read_link(&link).expect("read link"),
-                    real_cargo.join("git").join(name)
+                    dunce::canonicalize(real_cargo.join("git").join(name))
+                        .expect("canonical git target")
                 );
             }
         }
