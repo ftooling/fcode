@@ -2,11 +2,42 @@
 
 All notable changes to fcode are documented here. Release entries are generated from categorized GitHub release notes on every tag.
 
-## [Unreleased]
+## [1.2.0-rc.1] - 2027-01-02
 
 ### Fixes & Security Hardening
 
-- Repeated `/handoff` no longer stacks every earlier summary into the new session's system prompt. The child keeps your own appended instructions plus only the latest handoff summary (#236).
+- Repeated `/handoff` no longer stacks every earlier summary into the new session's system prompt. The child keeps your own appended instructions plus only the latest handoff summary (#236, #237 by @muminkoykiran).
+- `fcode` now encodes session and resource ids in every daemon request path, so ids with reserved characters no longer break requests (#198, #234 by @kaniska-praba007).
+- `fcode desktop` now includes `vite-env.d.ts` so CSS side-effect imports typecheck cleanly (#242).
+- Remote daemon HTTP guard now allows authenticated remote hosts (#125, #195).
+- Telemetry now emits an allowlisted `install_channel` property (#188, #192).
+- TUI now encodes `/attach` session ids and localizes attach messages (#191).
+- Tools refuse stale `write_file` overwrites instead of clobbering newer content (#183).
+- Plugin toggles, reloads, and desktop plugin view behavior were polished (#140, #223).
+- Plugin loader supports the `plugin/fcode-plugin.toml` subdirectory layout (#204, #206).
+- CLI now clarifies pending plugin state, empty session lists, and the extensions hint (#202, #205).
+- Release and packaging metadata were tightened: stable-pinned manifests stay aligned with release assets, preview/RC release handling is explicit, and version parity checks cover docs and website metadata (#190, #196, #203, #208).
+- CI added a Gate aggregator job for skipped path-filtered matrices and faster Rust jobs (#240, #241).
+
+### New Features
+
+- Repository `AGENTS.md` guidance is loaded into sessions, with a session toggle (#118).
+- Remote pairing, device-key auth, and scope enforcement are wired into the daemon, with SPAKE2 pairing, Ed25519 device keys, and `fcode remote` CLI commands (#125, #201).
+- Signed plugin catalog and `fcode packs` CLI (#200).
+- `fcode doctor --fix` and `--yes` for guided local repairs (#122).
+- Provider setup can sign in from `/connect`, and the provider stack adds capped jittered backoff, retry status events, and attempt counts (#149, #232).
+- `models.dev` catalog sync CLI and scheduled workflow (#197).
+- MCP startup uses cached manifests, non-blocking startup, and lazy reconnect (#228).
+- Behavioral eval runner and shipped tool fidelity checks (#231).
+- Memory search uses hybrid FTS5 and local trigram reranking (#173, #229).
+- Tools enforce a default timeout and record every tool call in the journal (#150, #207).
+- Plugin host UI extension points were expanded for vertical packs (#172).
+- Plugin lifecycle hooks landed for plugin authors (#151, #226).
+- Engine checks the workspace before starting a run and surfaces verification checks and status in the turn lifecycle (#185, #227).
+- Discovered skills are exposed through the `skills` tool (#225).
+- Desktop and website localization expanded: RTL infrastructure, Persian locale, Persian tray menu and native dialog wiring, and more Persian session, chat, git, and settings strings (#182, #184, #235 by @itsatnorz).
+- Website adds a searchable `/providers` catalog directory (#186, #194).
+- Docs and site updates include bilingual compare and changelog pages, README.tr.md, Persian README, and refreshed benchmark and stale v1.0.6 docs (#181, #211, #214, #230, #233).
 
 ## [1.1.0] - 2026-12-30
 
