@@ -87,6 +87,51 @@ const RUNTIME_REQUIREMENT_BEFORE_RE = new RegExp(
   'i',
 );
 const TOKEN_DELIMITERS = /[\s"'\x60<>()\[\]{}]/;
+const THIRD_PARTY_TOOL_PATTERN =
+  'opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue|jcode|goose|crush|pi|t3code|t3|dsh|deepseek\\s+harness';
+// Competitor names may be namespaced, as in `vendor/opencode`.
+const THIRD_PARTY_TOOL_NAME_PATTERN = `(?:${THIRD_PARTY_TOOL_PATTERN}|[A-Za-z0-9_.-]+/(?:${THIRD_PARTY_TOOL_PATTERN}))`;
+const THIRD_PARTY_TOOL_NAME_ONLY_RE = new RegExp(
+  `^(?:${THIRD_PARTY_TOOL_NAME_PATTERN})$`,
+  'i',
+);
+const THIRD_PARTY_NAME_TAIL_RE = new RegExp(
+  '(?:^|[^0-9A-Za-z_.-])`?' + THIRD_PARTY_TOOL_NAME_PATTERN + '`?$',
+  'i',
+);
+const THIRD_PARTY_ALIAS_TAIL_RE = /`([^`]+)`\)$/;
+
+function isThirdPartyToolName(name) {
+  return THIRD_PARTY_TOOL_NAME_ONLY_RE.test(name);
+}
+
+// True when a backtick-wrapped alias at the end of text is a competitor name.
+function endsWithThirdPartyAliasReference(text) {
+  const aliasMatch = THIRD_PARTY_ALIAS_TAIL_RE.exec(text);
+  if (!aliasMatch || !isThirdPartyToolName(aliasMatch[1])) return false;
+  const before = text.slice(0, aliasMatch.index);
+  return /(?:^|[^0-9A-Za-z_.-])$/.test(before);
+}
+
+// True when text ends with a third-party competitor reference. A closing
+// parenthesis is only accepted for an explicitly backtick-wrapped alias.
+function endsWithThirdPartyReference(text) {
+  if (endsWithThirdPartyAliasReference(text)) return true;
+  return THIRD_PARTY_NAME_TAIL_RE.test(text);
+}
+
+function isThirdPartyPrefix(prefix) {
+  let text = prefix.replace(/\s+$/, '');
+  // A trailing "(" is allowed, as in "`sqlite-vec` (v0.1.9)".
+  if (text.endsWith('(')) {
+    text = text.slice(0, -1).replace(/\s+$/, '');
+  }
+  return endsWithThirdPartyReference(text);
+}
+
+function isThirdPartyPreviousLine(previousLine) {
+  return endsWithThirdPartyReference(previousLine.replace(/\s+$/, ''));
+}
 
 function fail(message) {
   console.error(`VERSION_PARITY_FAIL: ${message}`);
@@ -395,11 +440,7 @@ function scanClaims(file, text, options = {}) {
       if (before.endsWith('harness-bench-')) continue;
 
       const immediatePrefix = before;
-      if (
-        /(?:opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue)`?\s*\(?\s*$/i.test(
-          immediatePrefix,
-        )
-      ) {
+      if (isThirdPartyPrefix(immediatePrefix)) {
         continue;
       }
 
@@ -407,7 +448,7 @@ function scanClaims(file, text, options = {}) {
         isBenchmarkPage &&
         before.trim() === '' &&
         /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[.,)]|\s)/.test(line.trim()) &&
-        /(?:opencode|sqlite-vec)/i.test(previousLine)
+        isThirdPartyPreviousLine(previousLine)
       ) {
         continue;
       }
