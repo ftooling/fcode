@@ -2530,6 +2530,112 @@ fn windows_plain_path(raw: &str) -> String {
     }
 }
 
+/// Prepare an isolated `CARGO_HOME` under the workspace scratch directory.
+///
+/// Sandboxed commands must not read `$HOME/.cargo/config.toml` or credentials.
+/// When `CARGO_HOME` is not already scoped inside the workspace, this creates
+/// `<workspace>/.fcode-tmp/cargo-home` and symlinks only safe read-only cache
+/// subdirectories (`registry`, `bin`, `git/db`, `git/checkouts`) from the real
+/// cargo home. The isolated directory is returned so callers can set
+/// `CARGO_HOME` explicitly.
+pub(crate) fn isolated_cargo_home_for_workspace(workspace: &Path) -> Option<PathBuf> {
+    let requested = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    let real_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    isolated_cargo_home_for_workspace_with(workspace, requested.as_deref(), real_home.as_deref())
+}
+
+fn isolated_cargo_home_for_workspace_with(
+    workspace: &Path,
+    requested: Option<&Path>,
+    real_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let requested = requested.filter(|path| !path.as_os_str().is_empty());
+    let real_home = real_home.filter(|path| !path.as_os_str().is_empty());
+
+    if let Some(path) = requested {
+        let canonical_workspace = std::fs::canonicalize(workspace).ok();
+        let contained = canonical_workspace.as_ref().is_some_and(|root| {
+            std::fs::canonicalize(path)
+                .map(|candidate| candidate.starts_with(root))
+                .unwrap_or_else(|_| {
+                    // A not-yet-created path inside the workspace is safe only
+                    // if it has no parent-traversal components.
+                    path.starts_with(root)
+                        && !path
+                            .components()
+                            .any(|part| matches!(part, std::path::Component::ParentDir))
+                })
+        });
+        if contained {
+            return Some(path.to_path_buf());
+        }
+    }
+
+    let cargo_home = workspace
+        .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME)
+        .join("cargo-home");
+    std::fs::create_dir_all(&cargo_home).ok()?;
+
+    #[cfg(unix)]
+    {
+        let source = requested
+            .map(PathBuf::from)
+            .or_else(|| real_home.map(|home| home.join(".cargo")));
+        if let Some(source) = source {
+            // Match the sandbox allowlist: registry and bin are allowlisted as
+            // whole directories, while git is only partially allowlisted
+            // (git/db, git/checkouts). Never symlink git as a whole directory.
+            for name in ["registry", "bin"] {
+                let src = source.join(name);
+                let dst = cargo_home.join(name);
+                if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
+                    continue;
+                }
+                let meta = match std::fs::symlink_metadata(&src) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    continue;
+                }
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+
+            let git_src = source.join("git");
+            if git_src.is_dir() || git_src.is_symlink() {
+                let git_dst = cargo_home.join("git");
+                let _ = std::fs::create_dir_all(&git_dst);
+                for name in ["db", "checkouts"] {
+                    let src = git_src.join(name);
+                    let dst = git_dst.join(name);
+                    if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
+                        continue;
+                    }
+                    let meta = match std::fs::symlink_metadata(&src) {
+                        Ok(meta) => meta,
+                        Err(_) => continue,
+                    };
+                    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (requested, real_home);
+    }
+
+    Some(cargo_home)
+}
+
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
     let tmp = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
     let _ = std::fs::create_dir_all(&tmp);
@@ -2558,10 +2664,13 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
     command.env("TMP", &tmp);
     command.env("TEMP", &tmp);
     command.env("FCODE_SANDBOXED", "1");
-    // A sandboxed command must not be able to read a credential-bearing global
-    // git config; repository-local config still applies.
+    // Sandboxed commands must not read credential-bearing global git config or
+    // user cargo config/credentials. Repository-local config still applies.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
+    if let Some(cargo_home) = isolated_cargo_home_for_workspace(workspace) {
+        command.env("CARGO_HOME", &cargo_home);
+    }
     if cfg!(windows) {
         // Elevated Windows parents can create the workspace with the
         // Administrators group as owner while the AppContainer token sees the
@@ -6726,5 +6835,259 @@ message = "blocked by policy"
                 "FIFO must not be opened or recorded"
             );
         }
+    }
+
+    #[test]
+    fn isolated_cargo_home_uses_workspace_when_not_scoped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let fake_home = dir.path().join("home");
+        let real_cargo = fake_home.join(".cargo");
+        std::fs::create_dir_all(real_cargo.join("registry")).expect("registry");
+        std::fs::create_dir_all(real_cargo.join("git").join("db")).expect("git db");
+        std::fs::create_dir_all(real_cargo.join("git").join("checkouts")).expect("git checkouts");
+        std::fs::create_dir_all(real_cargo.join("bin")).expect("bin");
+        std::fs::write(real_cargo.join("config.toml"), "[net]\noffline=true\n").expect("config");
+        std::fs::write(real_cargo.join("credentials.toml"), "token = \"secret\"\n")
+            .expect("credentials");
+
+        let cargo_home = isolated_cargo_home_for_workspace_with(&workspace, None, Some(&fake_home))
+            .expect("cargo home");
+        assert_eq!(
+            cargo_home,
+            workspace
+                .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME)
+                .join("cargo-home")
+        );
+        assert!(cargo_home.is_dir());
+        assert!(
+            !cargo_home.join("config.toml").exists(),
+            "config.toml must not be copied or linked"
+        );
+        assert!(
+            !cargo_home.join("credentials.toml").exists(),
+            "credentials must not be copied or linked"
+        );
+
+        #[cfg(unix)]
+        {
+            for name in ["registry", "bin"] {
+                let link = cargo_home.join(name);
+                let meta = std::fs::symlink_metadata(&link).expect("symlink metadata");
+                assert!(meta.file_type().is_symlink(), "{name} should be symlink");
+                assert_eq!(
+                    std::fs::read_link(&link).expect("read link"),
+                    real_cargo.join(name)
+                );
+            }
+
+            let git_dir = cargo_home.join("git");
+            let git_meta = std::fs::symlink_metadata(&git_dir).expect("git metadata");
+            assert!(git_meta.file_type().is_dir(), "git should be a real dir");
+            assert!(
+                !git_meta.file_type().is_symlink(),
+                "git must not be symlinked as a whole directory"
+            );
+            for name in ["db", "checkouts"] {
+                let link = git_dir.join(name);
+                let meta = std::fs::symlink_metadata(&link).expect("git child metadata");
+                assert!(
+                    meta.file_type().is_symlink(),
+                    "git/{name} should be symlink"
+                );
+                assert_eq!(
+                    std::fs::read_link(&link).expect("read link"),
+                    real_cargo.join("git").join(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_cargo_home_ignores_empty_cargo_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(fake_home.join(".cargo").join("registry")).expect("registry");
+
+        let cargo_home = isolated_cargo_home_for_workspace_with(
+            &workspace,
+            Some(Path::new("")),
+            Some(fake_home.as_path()),
+        )
+        .expect("cargo home");
+        assert_eq!(
+            cargo_home,
+            workspace
+                .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME)
+                .join("cargo-home")
+        );
+    }
+
+    #[test]
+    fn isolated_cargo_home_respects_workspace_scoped_cargo_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let requested = workspace.join(".fcode-tmp").join("custom-cargo-home");
+        std::fs::create_dir_all(&requested).expect("requested");
+
+        let cargo_home = isolated_cargo_home_for_workspace_with(
+            &workspace,
+            Some(requested.as_path()),
+            Some(dir.path().join("home").as_path()),
+        )
+        .expect("cargo home");
+        assert_eq!(cargo_home, requested);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandboxed_cargo_does_not_read_host_cargo_config_under_landlock() {
+        if !fcode_tools::landlock_supported() {
+            eprintln!("skipping: landlock unsupported");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"landlock-cargo-home-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        )
+        .expect("cargo toml");
+        std::fs::create_dir_all(workspace.join("src")).expect("src");
+        std::fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib");
+
+        let fake_home = dir.path().join("home");
+        let real_cargo = fake_home.join(".cargo");
+        std::fs::create_dir_all(&real_cargo).expect("cargo dir");
+        std::fs::write(
+            real_cargo.join("config.toml"),
+            "this is not valid toml = [\n",
+        )
+        .expect("broken config");
+        std::fs::write(real_cargo.join("credentials.toml"), "token = \"secret\"\n")
+            .expect("credentials");
+
+        let isolated = isolated_cargo_home_for_workspace_with(&workspace, None, Some(&fake_home))
+            .expect("isolated cargo home");
+
+        let mut command: tokio::process::Command = sandboxed_command(
+            "sh",
+            &[
+                "-c".to_string(),
+                "HOME=\"$1\" USERPROFILE=\"$1\" exec cargo --version".to_string(),
+                "sh".to_string(),
+                fake_home.to_string_lossy().into_owned(),
+            ],
+            &workspace,
+            false,
+        )
+        .expect("sandboxed command")
+        .into();
+        command.current_dir(&workspace);
+        sanitize_environment(&mut command, &workspace);
+        command.env("CARGO_HOME", &isolated);
+
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+            .await
+            .expect("cargo --version should not hang")
+            .expect("spawn cargo --version");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "cargo --version should succeed with isolated CARGO_HOME.\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+        assert!(
+            !stderr.contains("Permission denied") && !stdout.contains("Permission denied"),
+            "sandboxed cargo must not hit host cargo config permission errors.\nstdout:\n{}\nstderr:\n{}",
+            stdout,
+            stderr
+        );
+
+        let mut metadata: tokio::process::Command = sandboxed_command(
+            "sh",
+            &[
+                "-c".to_string(),
+                "HOME=\"$1\" USERPROFILE=\"$1\" exec cargo metadata --no-deps --offline --format-version=1".to_string(),
+                "sh".to_string(),
+                fake_home.to_string_lossy().into_owned(),
+            ],
+            &workspace,
+            false,
+        )
+        .expect("sandboxed command")
+        .into();
+        metadata.current_dir(&workspace);
+        sanitize_environment(&mut metadata, &workspace);
+        metadata.env("CARGO_HOME", &isolated);
+        let metadata_output = tokio::time::timeout(Duration::from_secs(60), metadata.output())
+            .await
+            .expect("cargo metadata should not hang")
+            .expect("spawn cargo metadata");
+        let metadata_stdout = String::from_utf8_lossy(&metadata_output.stdout);
+        let metadata_stderr = String::from_utf8_lossy(&metadata_output.stderr);
+        assert!(
+            metadata_output.status.success(),
+            "cargo metadata should resolve the workspace with isolated CARGO_HOME.\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            metadata_output.status,
+            metadata_stdout,
+            metadata_stderr
+        );
+        assert!(
+            !metadata_stderr.contains("Permission denied")
+                && !metadata_stdout.contains("Permission denied")
+                && !metadata_stderr.contains("os error 13")
+                && !metadata_stdout.contains("os error 13"),
+            "sandboxed cargo metadata must not hit host cargo config permission errors.\nstdout:\n{}\nstderr:\n{}",
+            metadata_stdout,
+            metadata_stderr
+        );
+
+        let mut cred: tokio::process::Command = sandboxed_command(
+            "sh",
+            &[
+                "-c".to_string(),
+                "cat \"$1/.cargo/credentials.toml\"".to_string(),
+                "sh".to_string(),
+                fake_home.to_string_lossy().into_owned(),
+            ],
+            &workspace,
+            false,
+        )
+        .expect("sandboxed command")
+        .into();
+        cred.current_dir(&workspace);
+        sanitize_environment(&mut cred, &workspace);
+        cred.env("CARGO_HOME", &isolated);
+        let cred_output = tokio::time::timeout(Duration::from_secs(10), cred.output())
+            .await
+            .expect("credential read should not hang")
+            .expect("spawn credential read");
+        assert!(
+            !cred_output.status.success(),
+            "reading host cargo credentials from sandbox should fail.\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            cred_output.status,
+            String::from_utf8_lossy(&cred_output.stdout),
+            String::from_utf8_lossy(&cred_output.stderr)
+        );
+        let cred_stderr = String::from_utf8_lossy(&cred_output.stderr);
+        let cred_stdout = String::from_utf8_lossy(&cred_output.stdout);
+        assert!(
+            cred_stderr.contains("Permission denied")
+                || cred_stdout.contains("Permission denied")
+                || cred_stderr.contains("os error 13"),
+            "credential read should fail closed with permission error.\nstdout:\n{}\nstderr:\n{}",
+            cred_stdout,
+            cred_stderr
+        );
     }
 }
