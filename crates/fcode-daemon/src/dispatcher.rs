@@ -2609,9 +2609,11 @@ pub(crate) fn isolated_cargo_home_for_workspace(workspace: &Path) -> Option<Path
     isolated_cargo_home_for_workspace_with(workspace, requested.as_deref(), real_home.as_deref())
 }
 
-fn absolutize_path(path: &Path) -> PathBuf {
+fn absolutize_path(path: &Path, base: Option<&Path>) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
+    } else if let Some(base) = base {
+        base.join(path)
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -2624,13 +2626,22 @@ fn isolated_cargo_home_for_workspace_with(
     requested: Option<&Path>,
     real_home: Option<&Path>,
 ) -> Option<PathBuf> {
+    isolated_cargo_home_for_workspace_with_base(workspace, requested, real_home, None)
+}
+
+fn isolated_cargo_home_for_workspace_with_base(
+    workspace: &Path,
+    requested: Option<&Path>,
+    real_home: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let requested = requested.filter(|path| !path.as_os_str().is_empty());
     let real_home = real_home.filter(|path| !path.as_os_str().is_empty());
-    let canonical_workspace = std::fs::canonicalize(workspace).ok();
+    let canonical_workspace = dunce::canonicalize(workspace).ok();
 
     if let Some(path) = requested {
-        let abs = absolutize_path(path);
-        let canonical_abs = std::fs::canonicalize(&abs).ok();
+        let abs = absolutize_path(path, current_dir);
+        let canonical_abs = dunce::canonicalize(&abs).ok();
         let contained = canonical_workspace.as_ref().is_some_and(|root| {
             canonical_abs
                 .as_ref()
@@ -2656,8 +2667,8 @@ fn isolated_cargo_home_for_workspace_with(
     {
         let source = requested
             .map(|path| {
-                std::fs::canonicalize(absolutize_path(path))
-                    .unwrap_or_else(|_| absolutize_path(path))
+                let abs = absolutize_path(path, current_dir);
+                dunce::canonicalize(&abs).unwrap_or(abs)
             })
             .or_else(|| real_home.map(|home| home.join(".cargo")));
         if let Some(source) = source {
@@ -2706,8 +2717,8 @@ fn isolated_cargo_home_for_workspace_with(
         use std::os::windows::process::CommandExt;
         let source = requested
             .map(|path| {
-                std::fs::canonicalize(absolutize_path(path))
-                    .unwrap_or_else(|_| absolutize_path(path))
+                let abs = absolutize_path(path, current_dir);
+                dunce::canonicalize(&abs).unwrap_or(abs)
             })
             .or_else(|| real_home.map(|home| home.join(".cargo")));
         if let Some(source) = source {
@@ -7086,7 +7097,8 @@ message = "blocked by policy"
             Some(dir.path().join("home").as_path()),
         )
         .expect("cargo home");
-        assert_eq!(cargo_home, requested);
+        let expected = dunce::canonicalize(&requested).unwrap_or(requested);
+        assert_eq!(cargo_home, expected);
     }
 
     #[cfg(unix)]
@@ -7153,15 +7165,14 @@ message = "blocked by policy"
         std::fs::create_dir_all(host_cargo.join("git").join("db")).expect("git db");
         std::fs::create_dir_all(host_cargo.join("git").join("checkouts")).expect("git checkouts");
 
-        let old_cwd = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&workspace).expect("chdir workspace");
-        let cargo_home = isolated_cargo_home_for_workspace_with(
+        let canonical_host_cargo = dunce::canonicalize(&host_cargo).unwrap_or(host_cargo);
+        let cargo_home = isolated_cargo_home_for_workspace_with_base(
             &workspace,
             Some(Path::new("../host-cargo")),
             None,
-        );
-        std::env::set_current_dir(old_cwd).expect("restore cwd");
-        let cargo_home = cargo_home.expect("cargo home");
+            Some(&workspace),
+        )
+        .expect("cargo home");
 
         for name in ["registry", "bin"] {
             let link = std::fs::read_link(cargo_home.join(name)).expect("read link");
@@ -7170,7 +7181,7 @@ message = "blocked by policy"
                 "{name} link must be absolute: {}",
                 link.display()
             );
-            assert_eq!(link, host_cargo.join(name));
+            assert_eq!(link, canonical_host_cargo.join(name));
         }
         let git_db = std::fs::read_link(cargo_home.join("git").join("db")).expect("db link");
         assert!(
@@ -7178,7 +7189,7 @@ message = "blocked by policy"
             "git/db link must be absolute: {}",
             git_db.display()
         );
-        assert_eq!(git_db, host_cargo.join("git").join("db"));
+        assert_eq!(git_db, canonical_host_cargo.join("git").join("db"));
     }
 
     #[cfg(unix)]
