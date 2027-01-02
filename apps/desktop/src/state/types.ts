@@ -17,6 +17,16 @@ export interface ToolView {
   ok?: boolean;
   output: string;
 }
+export interface VerificationCheckView {
+  name: string;
+  program: string;
+  args: string[];
+  passed: boolean;
+  exitCode?: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  output: string;
+}
 export interface MessageImageView {
   name?: string;
   mimeType?: string;
@@ -315,6 +325,10 @@ export interface UiState {
   /** Cumulative journal-reconstructed spend of the active session, when known. */
   sessionSpend: SessionSpendView | null;
   sessionStatus: string;
+  /** Verification state of the latest turn: not_checked, passed, or failed. */
+  verificationStatus: string;
+  /** Bounded verification check outcomes from the latest attempt. */
+  verificationChecks: VerificationCheckView[];
   title: string;
   model: string;
   models: Json[];
