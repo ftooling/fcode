@@ -367,7 +367,7 @@ export function applyEvents(incoming: Json[]): void {
       }
       case "tool_call_requested": {
         const args = data.arguments ?? {};
-        const target = String(args.path ?? args.query ?? args.program ?? "");
+        const target = String(args.path ?? args.query ?? args.program ?? args.name ?? "");
         let message = state.messages.at(-1);
         if (!message || message.role !== "assistant") {
           message = { role: "assistant", text: "", tools: [] };

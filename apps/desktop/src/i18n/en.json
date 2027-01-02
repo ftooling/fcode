@@ -683,6 +683,7 @@
   "env.ssh": "SSH",
   "env.refresh": "Refresh",
   "chat.exploredSummary": "Explored {files} files · {searches} searches",
+  "chat.loadedSkillsSummary": "Loaded {count} skills",
   "chat.copyMessage": "Copy",
   "chat.copied": "Copied",
   "chat.editResend": "Edit & resend",

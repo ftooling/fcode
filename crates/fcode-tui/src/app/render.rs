@@ -1156,6 +1156,7 @@ pub fn display_workspace_path(value: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolCategory {
     Explore,
+    Skill,
     Web,
     Command,
     Edit,
@@ -1166,6 +1167,7 @@ fn tool_category(tool: &str) -> ToolCategory {
     match tool {
         "read_file" | "glob_files" | "search" | "list_dir" | "git_status" | "git_diff"
         | "git_log" => ToolCategory::Explore,
+        "skill" => ToolCategory::Skill,
         "web_fetch" | "docs_lookup" => ToolCategory::Web,
         "run_command" | "project_diagnostics" => ToolCategory::Command,
         "edit_file" | "write_file" | "delete_file" => ToolCategory::Edit,
@@ -1182,6 +1184,10 @@ fn tool_group_summary(tools: &[ToolCard]) -> String {
             let files = tools.len() - searches;
             format!("Explored {files} files, {searches} searches")
         }
+        ToolCategory::Skill => format!(
+            "Loaded {} skills",
+            tools.iter().filter(|card| card.ok == Some(true)).count()
+        ),
         ToolCategory::Web => format!("Fetched {} pages", tools.len()),
         ToolCategory::Command => format!("Ran {} commands", tools.len()),
         ToolCategory::Edit => format!("Edited {} files", tools.len()),
@@ -1847,6 +1853,28 @@ mod tests {
         assert_eq!(
             display_workspace_path("/workspace/acme-api"),
             "/workspace/acme-api"
+        );
+    }
+
+    #[test]
+    fn skill_group_summary_counts_only_successful_loads() {
+        let card = |ok: Option<bool>| ToolCard {
+            call_id: "call-skill".to_string(),
+            tool: "skill".to_string(),
+            target: "review".to_string(),
+            ok,
+            output: String::new(),
+        };
+        let tools = [
+            card(Some(true)),
+            card(Some(false)),
+            card(None),
+            card(Some(true)),
+        ];
+        assert_eq!(tool_group_summary(&tools), "Loaded 2 skills");
+        assert_eq!(
+            tool_group_summary(&[card(Some(false)), card(None)]),
+            "Loaded 0 skills"
         );
     }
 
