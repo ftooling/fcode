@@ -79,8 +79,10 @@
 }
 
 @media (max-width: 960px) {
+  /* Keep the EN / TR switch in the docs top bar, like the homepage header. */
   .VPNavBar .lang-switch {
-    display: none !important;
+    display: inline-flex;
+    flex-shrink: 0;
   }
 }
 
@@ -433,6 +435,14 @@
   .site-header .header-controls > .lang-switch a {
     padding: 0 0.42rem;
     font-size: 0.72rem;
+  }
+}
+
+/* At 320 px the landing bar is too narrow for the mark, the wordmark, the
+   language switch, the theme toggle and the menu toggle together. */
+@media (max-width: 359px) {
+  .site-header .brand-wordmark {
+    display: none;
   }
 }
 

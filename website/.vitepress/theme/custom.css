@@ -387,6 +387,23 @@ body {
   }
 }
 
+/* At 320 px the docs bar is too narrow for the mark, the wordmark, the
+   language switch, search and the hamburger together.  Keep the mark.
+   Hide the wordmark visually so the home link keeps its accessible name. */
+@media (max-width: 359px) {
+  .VPNavBarTitle .brand-wordmark {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+}
+
 .VPFooter {
   display: none !important;
 }
