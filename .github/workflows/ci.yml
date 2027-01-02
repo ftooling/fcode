@@ -490,3 +490,77 @@ jobs:
 
       - name: actionlint
         run: actionlint .github/workflows/*.yml
+
+  # Branch protection requires every job listed here, but the path-filtered
+  # matrices above report "skipped" on pull requests that do not touch their
+  # paths, which would leave the required checks pending forever. This final
+  # aggregator always runs and turns "success or intentionally skipped" into a
+  # single green check, while still failing on any real failure or cancellation.
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - rust
+      - rust-macos
+      - desktop
+      - eval
+      - docs
+      - hygiene
+      - workflow-hardening
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      RESULT_CHANGES: ${{ needs.changes.result }}
+      RESULT_RUST: ${{ needs.rust.result }}
+      RESULT_RUST_MACOS: ${{ needs.rust-macos.result }}
+      RESULT_DESKTOP: ${{ needs.desktop.result }}
+      RESULT_EVAL: ${{ needs.eval.result }}
+      RESULT_DOCS: ${{ needs.docs.result }}
+      RESULT_HYGIENE: ${{ needs.hygiene.result }}
+      RESULT_WORKFLOW_HARDENING: ${{ needs.workflow-hardening.result }}
+    steps:
+      - name: Verify required job results
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          status=0
+
+          require_success() {
+            local label="$1"
+            local value="$2"
+            if [ "$value" != "success" ]; then
+              echo "ci-gate: $label finished with '$value', expected 'success'" >&2
+              status=1
+            fi
+          }
+
+          require_success_or_skipped() {
+            local label="$1"
+            local value="$2"
+            case "$value" in
+              success|skipped) ;;
+              *)
+                echo "ci-gate: $label finished with '$value', expected 'success' or 'skipped'" >&2
+                status=1
+                ;;
+            esac
+          }
+
+          require_success "changes" "$RESULT_CHANGES"
+          require_success "docs" "$RESULT_DOCS"
+          require_success "hygiene" "$RESULT_HYGIENE"
+          require_success "workflow-hardening" "$RESULT_WORKFLOW_HARDENING"
+          require_success_or_skipped "rust" "$RESULT_RUST"
+          require_success_or_skipped "rust-macos" "$RESULT_RUST_MACOS"
+          require_success_or_skipped "desktop" "$RESULT_DESKTOP"
+          require_success_or_skipped "eval" "$RESULT_EVAL"
+
+          if [ "$status" -ne 0 ]; then
+            echo "ci-gate: one or more required jobs did not pass" >&2
+            exit 1
+          fi
+
+          echo "ci-gate: all required jobs passed or were intentionally skipped"
