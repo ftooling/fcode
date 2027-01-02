@@ -1,11 +1,11 @@
 ---
-description: "fcode v1.1.0'un OpenCode, Claude Code, Codex CLI, Zed Agent ve Goose ile mimari ve iş akışı karşılaştırması ve dürüst ödünleşimler."
-tagline: "fcode v1.1.0'ın OpenCode, Claude Code, Codex CLI, Zed Agent ve Goose ile karşılaştırması."
+description: "fcode v1.2.0'un OpenCode, Claude Code, Codex CLI, Zed Agent ve Goose ile mimari ve iş akışı karşılaştırması ve dürüst ödünleşimler."
+tagline: "fcode v1.2.0'ın OpenCode, Claude Code, Codex CLI, Zed Agent ve Goose ile karşılaştırması."
 ---
 
 # Karşılaştırma
 
-fcode v1.1.0 itibarıyla bu sayfa, fcode'un nasıl kurulduğunu ve bir iş akışına
+fcode v1.2.0 itibarıyla bu sayfa, fcode'un nasıl kurulduğunu ve bir iş akışına
 nasıl oturduğunu OpenCode, Claude Code, Codex CLI, Zed Agent ve Goose ile
 karşılaştırır. Yol haritası vaatlerini değil, depo belgelerindeki yayımlanmış
 davranışı anlatır. Rakiplerle ilgili sütunlar [Kıyaslamalar](/tr/benchmarks)
@@ -16,7 +16,7 @@ kalmadan önce güncel ayrıntıları satıcısıyla doğrulayın.
 Ölçülen açılış ve RSS sayıları burada tekrarlanmaz. Eşleştirilmiş aynı
 çalıştırıcı ölçümleri, ortam, yöntem ve uyarılar
 [Kıyaslamalar](/tr/benchmarks) sayfasındadır. Yayımlanan güncel çalıştırma
-v1.0.6 üzerinde kaydedildi ve henüz v1.1.0 için bir kıyaslama çalıştırması
+v1.0.6 üzerinde kaydedildi ve henüz v1.2.0 için bir kıyaslama çalıştırması
 kaydedilmedi.
 
 ## Bir bakışta mimari
@@ -116,7 +116,7 @@ ve yetenekleri kurulum sırasında doğrular ve standart bir stdio MCP sunucu
 girdisi saklar; araç çağrıları araç adını ve JSON bağımsız değişkenlerini
 iletir, çalışma zamanı uygulaması ise köprü sürecine aittir. Üç eşlik eden
 köprü deposu (`agy-bridge`, `codex-bridge` ve `claude-bridge`) planlanmıştır ve
-v1.1.0'da pakete dahil
+v1.2.0'da pakete dahil
 değildir; manifest ve kurulum yolu vardır ve altı yerel MCP ön ayarı bugün
 çalışır. Bkz. [Harness Köprüleri](./harness-bridges.md) ve
 [Uzantılar](./extensions.md).
@@ -143,7 +143,7 @@ değildir; manifest ve kurulum yolu vardır ve altı yerel MCP ön ayarı bugün
   sandbox'ı yoktur, Linux Landlock ağ kuralları yalnızca TCP'yi kapsar ve
   SignPath üretim Authenticode imzalaması HSM sürüm sertifikasını beklerken
   fcode sürüm dosyaları şu anda imzasızdır. Bkz. [Güvenlik Modeli](./security.md).
-- **Devir köprüleri.** Eşlik eden harness köprü depoları v1.1.0'da pakete dahil
+- **Devir köprüleri.** Eşlik eden harness köprü depoları v1.2.0'da pakete dahil
   değil, planlanmıştır. İncelenmiş bir üçüncü taraf manifestini bugün
   kurabilirsiniz, ancak fcode tarafından paketlenen hazır bir köprü yoktur.
 

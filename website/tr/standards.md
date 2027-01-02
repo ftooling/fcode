@@ -5,7 +5,7 @@ tagline: "fcode'un izlediği protokoller ve biçimler, denetleyebileceğiniz sab
 
 # Açık Standartlar
 
-Durum: v1.1.0. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
+Durum: v1.2.0. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
 
 ## Standartlara uygunluk
 
@@ -20,7 +20,7 @@ v1.0.6 çalıştırması `benchmarks/results.json` ve `benchmarks/harness-bench-
 
 ## Protokol yüzeyleri
 
-| Protokol | v1.1.0 içindeki sürüm | Giriş noktası |
+| Protokol | v1.2.0 içindeki sürüm | Giriş noktası |
 |---|---|---|
 | **MCP** (Model Context Protocol) | `rmcp` 3.14.0 ile müzakere edilir; `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` destekler | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` ve `--protocol 2` | `fcode acp --protocol 1\|2` |

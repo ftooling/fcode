@@ -1,6 +1,6 @@
 ---
-description: "fcode v1.1.0, v1.0.10 ve v1.0.6 sürüm notları; öne çıkanlar, düzeltmeler, güvenlik sertleştirmesi ve GitHub Releases bağlantıları."
-tagline: "fcode v1.1.0, v1.0.10 ve v1.0.6 için GitHub Releases bağlantılı sürüm notları."
+description: "fcode v1.2.0 ve v1.1.0 sürüm notları; öne çıkanlar, düzeltmeler, güvenlik sertleştirmesi ve GitHub Releases bağlantıları."
+tagline: "fcode v1.2.0 ve v1.1.0 için GitHub Releases bağlantılı sürüm notları."
 ---
 
 # Sürüm Notları
@@ -9,9 +9,46 @@ Web için fcode sürüm notları,
 [`CHANGELOG.md`](https://github.com/ftooling/fcode/blob/main/CHANGELOG.md)
 dosyasından türetilmiştir. Kanonik değişiklik günlüğü ve etiketlenmiş tüm
 derlemeler [GitHub Releases](https://github.com/ftooling/fcode/releases)
-sayfasında yaşar. Bu sayfa fcode v1.1.0 sürümünü yansıtır.
+sayfasında yaşar. Bu sayfa fcode v1.2.0 sürümünü yansıtır.
+
+## v1.2.0 (2027-01-02)
+
+[v1.2.0 sürümü](https://github.com/ftooling/fcode/releases/tag/v1.2.0) ·
+[v1.1.0 ile tam fark](https://github.com/ftooling/fcode/compare/v1.1.0...v1.2.0)
+
+### Yeni özellikler
+
+- **Depo `AGENTS.md` rehberliği.** Oturumlar `AGENTS.md` dosyasındaki depo rehberliğini yükler; oturum bazında açılıp kapatılabilir.
+- **Uzak eşleme ve kapsamlı cihaz erişimi.** Daemon, SPAKE2 eşleme, Ed25519 cihaz anahtarları, kapsam zorlaması ve `fcode remote` CLI komutlarını destekler.
+- **İmzalı eklenti kataloğu ve `fcode packs`.** İncelenmiş dikey paketleri imzalı katalogdan kurun.
+- **`fcode doctor --fix`.** İsteğe bağlı `--yes` onay akışıyla yönlendirmeli yerel onarımlar.
+- **Sağlayıcı kurulumu oturum açma ve dayanıklı istekler.** `/connect` oturum açma akışlarını tamamlayabilir; sağlayıcı istekleri üst sınırli jitter'lı geri çekilme, yeniden deneme durum olayları ve deneme sayıları kullanır.
+- **`models.dev` katalog eşitlemesi.** Bir eşitleme CLI'ı ve zamanlanmış iş akışı sağlayıcı model metadatasını güncel tutar.
+- **Daha hızlı ve daha güvenli MCP başlangıcı.** Başlangıç önbellekli manifestler, engellemeyen başlatma ve tembel yeniden bağlanma kullanır.
+- **Davranışsal değerlendirmeler ve araç doğruluk kontrolleri.** Eval koşucusu, gönderilen araç doğruluğu senaryolarını kapsar.
+- **Hibrit bellek araması.** Bellek araması FTS5 sıralamasını yerel trigram yeniden sıralamasıyla birleştirir.
+- **Araç zaman aşımı ve journal kaydı.** Araçlar varsayılan bir zaman aşımı uygular ve her araç çağrısı journal'a kaydedilir.
+- **Eklenti host ve yaşam döngüsü uzantıları.** Dikey paketler UI uzantı noktaları ve eklenti yaşam döngüsü kancaları kazanır.
+- **Çalışma alanı ön kontrolü ve doğrulama durumu.** Motor çalıştırmadan önce çalışma alanını kontrol eder ve tur durumunda doğrulama kontrollerini gösterir.
+- **Skills aracı.** Keşfedilen beceriler `skills` aracı üzerinden sunulur.
+- **Yerelleştirme ve sağlayıcı dizini.** Masaüstü ve web sitesi RTL altyapısı, daha geniş Farsça kapsamı ve aranabilir `/providers` katalog dizini kazandı.
+
+### Düzeltmeler ve güvenlik sertleştirmesi
+
+- **Handoff özetleri sınırlı kalır.** Tekrarlanan `/handoff` işlemleri çocuk oturum isteminde yalnızca en son handoff özetini tutar.
+- **Güvenli daemon istek yolları.** Oturum ve kaynak kimlikleri her daemon istek yolunda kodlanır.
+- **Masaüstü typecheck düzeltmesi.** `fcode desktop`, CSS yan etki içe aktarımları için `vite-env.d.ts` içerir.
+- **Uzak HTTP koruması.** Kimliği doğrulanmış uzak hostlar uzak daemon HTTP koruması tarafından kabul edilir.
+- **Telemetri kanal metadatası.** Telemetri izin verilen `install_channel` özelliğini gönderir.
+- **TUI attach ve yerelleştirme.** `/attach` oturum kimlikleri kodlanır ve attach mesajları yerelleştirilir.
+- **Bayat yazma koruması.** `write_file`, daha yeni içeriğin üzerine yazmak yerine bayat üzerine yazmaları reddeder.
+- **Eklenti iş akışı iyileştirmeleri.** Eklenti açma/kapatma, yeniden yükleme, masaüstü eklenti görünümü davranışı ve alt dizin manifest yükleme düzeltildi.
+- **CLI netliği.** CLI çıktısı bekleyen eklenti durumunu, boş oturum listelerini ve extensions ipucunu netleştirir.
+- **Sürüm metadatası ve CI kapıları.** Sürüm manifestleri hizalı kalır, prerelease işleme açıktır, sürüm paritesi kontrolleri belge ve web sitesi metadatasını kapsar ve CI bir Gate toplayıcı işi ekler.
+- **Sağlayıcı ve çalışma alanı güvenilirliği.** Boş argümanlı OpenAI uyumlu SSE araç çağrıları boş JSON nesnesine normalize edilir; yalıtılmış çalışma alanı oturumları native Win32 junction'lı sandbox güvenli bir `CARGO_HOME`, `--ro` ile özel cargo önbellek kökleri ve worktree bağlantı temizliği kullanır.
 
 ## v1.1.0 (2026-12-30)
+
 
 [v1.1.0 sürümü](https://github.com/ftooling/fcode/releases/tag/v1.1.0) ·
 [v1.0.10 ile tam fark](https://github.com/ftooling/fcode/compare/v1.0.10...v1.1.0)

@@ -7,7 +7,7 @@ tagline: "What fcode sends only when you opt in, and what stays on your machine.
 
 Last updated: 2026-12-26
 
-`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.1.0 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
+`fcode` is a local-first native coding-agent harness maintained by `ftooling`. This policy covers v1.2.0 and explains what diagnostics can leave your machine, why they exist, and the controls you have.
 
 ## Summary
 

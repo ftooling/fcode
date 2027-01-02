@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.1.0:
+Verbatim output on v1.2.0:
 
 ```text
 fcode: native coding-agent harness
@@ -77,7 +77,7 @@ There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
 points at `fcode providers connect <id>` instead of picking a provider on your
 behalf. `fcode --version` prints the package version and baked short git commit
-SHA (`fcode 1.1.0 (commit <sha>)`).
+SHA (`fcode 1.2.0 (commit <sha>)`).
 
 ## Headless runs
 

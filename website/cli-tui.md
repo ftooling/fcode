@@ -27,7 +27,7 @@ browser and are never fetched by a local `fcode` binary.
 
 ## `fcode --help`
 
-Output of `fcode --help` on v1.1.0:
+Output of `fcode --help` on v1.2.0:
 
 ```text
 fcode: native coding-agent harness
@@ -96,7 +96,7 @@ WORKTREE OPTIONS:
 
 The default route comes from `FCODE_MODEL`, falling back to the first ready
 provider. `fcode --version` prints the version and baked short git commit SHA
-(`fcode 1.1.0 (commit abc1234)`).
+(`fcode 1.2.0 (commit abc1234)`).
 
 ## Headless runs
 

@@ -5,7 +5,7 @@ tagline: "Model sağlayıcılarını bağlayın, anahtarları yönetin ve açık
 
 # Sağlayıcılar ve Modeller
 
-Durum: v1.1.0. fcode'da model yönlendirme açık kalır ve iki kural her yerde geçerlidir:
+Durum: v1.2.0. fcode'da model yönlendirme açık kalır ve iki kural her yerde geçerlidir:
 
 1. **Açık model listeleri**: her sağlayıcı kendi model kimliği listesini taşır. Listede olmayan bir rota, herhangi bir HTTP isteği oluşturulmadan önce `ModelNotAllowed` hatasıyla başarısız olur.
 2. **Gizli yedek yok**: bir rota değişikliği ya açık bir `RouteChanged` olayıdır ya da kullanıcının görebileceği bir hatadır.

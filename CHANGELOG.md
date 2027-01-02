@@ -2,7 +2,7 @@
 
 All notable changes to fcode are documented here. Release entries are generated from categorized GitHub release notes on every tag.
 
-## [1.2.0-rc.1] - 2027-01-02
+## [1.2.0] - 2027-01-02
 
 ### Fixes & Security Hardening
 
@@ -18,6 +18,9 @@ All notable changes to fcode are documented here. Release entries are generated 
 - CLI now clarifies pending plugin state, empty session lists, and the extensions hint (#202, #205).
 - Release and packaging metadata were tightened: stable-pinned manifests stay aligned with release assets, preview/RC release handling is explicit, and version parity checks cover docs and website metadata (#190, #196, #203, #208).
 - CI added a Gate aggregator job for skipped path-filtered matrices and faster Rust jobs (#240, #241).
+- Desktop settings and provider setup screenshots were refreshed (#245).
+- OpenAI-compatible provider SSE tool calls with empty arguments are normalized to an empty JSON object (#246).
+- Isolated workspace sessions now use a sandbox-safe `CARGO_HOME` with native Win32 junctions, support custom cargo cache roots with `--ro`, and clean up worktree links (#249).
 
 ### New Features
 
@@ -38,6 +41,8 @@ All notable changes to fcode are documented here. Release entries are generated 
 - Desktop and website localization expanded: RTL infrastructure, Persian locale, Persian tray menu and native dialog wiring, and more Persian session, chat, git, and settings strings (#182, #184, #235 by @itsatnorz).
 - Website adds a searchable `/providers` catalog directory (#186, #194).
 - Docs and site updates include bilingual compare and changelog pages, README.tr.md, Persian README, and refreshed benchmark and stale v1.0.6 docs (#181, #211, #214, #230, #233).
+
+**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.1.0...v1.2.0
 
 ## [1.1.0] - 2026-12-30
 

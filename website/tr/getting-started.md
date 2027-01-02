@@ -5,7 +5,7 @@ tagline: "fcode'u kurun ve ilk doğrulanmış kodlama görevinizi komut satırı
 
 # Başlangıç
 
-fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.1.0 sürümünü kapsar ve kurulumdan doğrulanmış bir değişikliğe
+fcode, Rust ile yazılmış yerel bir kodlama ajanı düzeneğidir. Journal'ın ve ajan döngüsünün sahibi tek bir daemon'dur; terminal, masaüstü uygulaması ve düzenleyici entegrasyonları bu daemon'un istemcileridir. Bu sayfa v1.2.0 sürümünü kapsar ve kurulumdan doğrulanmış bir değişikliğe
 kadar yol gösterir.
 
 <figure class="shot">

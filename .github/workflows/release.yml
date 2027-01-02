@@ -450,7 +450,7 @@ jobs:
           set -euo pipefail
           dist_tag="latest"
           if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
-            dist_tag="preview"
+            dist_tag="next"
           fi
           echo "npm dist-tag: ${dist_tag}"
           pack_dir="$(mktemp -d)"
@@ -474,7 +474,7 @@ jobs:
             manifest="dist/npm/${package_dir}/package.json"
             name="$(node -p "require('./${manifest}').name")"
             version="$(node -p "require('./${manifest}').version")"
-            if [ "${dist_tag}" = "preview" ]; then
+            if [ "${dist_tag}" = "next" ]; then
               previous_latest="$(npm_latest_dist_tag "${name}")"
               printf '%s %s\n' "${name}" "${previous_latest}" >> "${latest_before}"
             fi
@@ -507,12 +507,12 @@ jobs:
             fi
             (cd "dist/npm/${package_dir}" && npm publish --access public --provenance --tag "${dist_tag}")
           done
-          if [ "${dist_tag}" = "preview" ]; then
+          if [ "${dist_tag}" = "next" ]; then
             while read -r name previous; do
               [ -n "${name}" ] || continue
               current="$(npm_latest_dist_tag "${name}")"
               if [ "${current}" != "${previous}" ]; then
-                echo "::error::npm latest dist-tag for ${name} changed from '${previous}' to '${current}' while publishing preview" >&2
+                echo "::error::npm latest dist-tag for ${name} changed from '${previous}' to '${current}' while publishing next" >&2
                 exit 1
               fi
             done < "${latest_before}"

@@ -5,7 +5,7 @@ tagline: "Protocols and formats fcode follows, with pinned versions you can chec
 
 # Open Standards
 
-Status: v1.1.0. fcode speaks protocols it does not own. This page records what
+Status: v1.2.0. fcode speaks protocols it does not own. This page records what
 is actually pinned in the tree: crate versions come from `Cargo.lock`, protocol
 versions from the negotiation code: so you can check the claim against the
 source.
@@ -25,7 +25,7 @@ The v1.0.6 run is recorded in `benchmarks/results.json` and
 
 ## Protocol surfaces
 
-| Protocol | Version in v1.1.0 | Entry point |
+| Protocol | Version in v1.2.0 | Entry point |
 |---|---|---|
 | **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
 | **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
