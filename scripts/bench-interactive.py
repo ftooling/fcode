@@ -303,6 +303,7 @@ def run_once(
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_DATA_HOME": str(home / ".local" / "share"),
             "XDG_STATE_HOME": str(home / ".local" / "state"),
+            "FCODE_DATA_DIR": str(home / ".local" / "share" / "fcode"),
             "TERM": "xterm-256color",
             "LANG": "C.UTF-8",
             "DO_NOT_TRACK": "1",

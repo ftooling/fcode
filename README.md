@@ -110,7 +110,7 @@ fcode run "..."      # single-shot headless run
 
 ## Benchmarks
 
-Historical v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) remains the latest committed baseline. A maintainer must manually run the benchmarks workflow via workflow dispatch and commit its artifacts to refresh `benchmarks/results.json` and the harness JSON: 1.27 ms warm `fcode --version` startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS for the same command, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Historical v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) remains the latest committed baseline. A maintainer must manually dispatch `.github/workflows/benchmarks.yml`, commit its rendered artifacts, and update the published benchmark pages from that rendered output to refresh `benchmarks/results.json` and the harness JSON: 1.27 ms warm `fcode --version` startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS for the same command, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
 <summary>How fcode compares (upstream docs checked 2026-12-23; measured CLI versions from run 51396888809 and results.json)</summary>

@@ -96,7 +96,7 @@ const THIRD_PARTY_TOOL_NAME_ONLY_RE = new RegExp(
   'i',
 );
 const THIRD_PARTY_NAME_TAIL_RE = new RegExp(
-  '`?' + THIRD_PARTY_TOOL_NAME_PATTERN + '`?$',
+  '(?:^|[^0-9A-Za-z_.-])`?' + THIRD_PARTY_TOOL_NAME_PATTERN + '`?$',
   'i',
 );
 const THIRD_PARTY_ALIAS_TAIL_RE = /`([^`]+)`\)$/;
@@ -105,11 +105,18 @@ function isThirdPartyToolName(name) {
   return THIRD_PARTY_TOOL_NAME_ONLY_RE.test(name);
 }
 
+// True when a backtick-wrapped alias at the end of text is a competitor name.
+function endsWithThirdPartyAliasReference(text) {
+  const aliasMatch = THIRD_PARTY_ALIAS_TAIL_RE.exec(text);
+  if (!aliasMatch || !isThirdPartyToolName(aliasMatch[1])) return false;
+  const before = text.slice(0, aliasMatch.index);
+  return /(?:^|[^0-9A-Za-z_.-])$/.test(before);
+}
+
 // True when text ends with a third-party competitor reference. A closing
 // parenthesis is only accepted for an explicitly backtick-wrapped alias.
 function endsWithThirdPartyReference(text) {
-  const aliasMatch = THIRD_PARTY_ALIAS_TAIL_RE.exec(text);
-  if (aliasMatch) return isThirdPartyToolName(aliasMatch[1]);
+  if (endsWithThirdPartyAliasReference(text)) return true;
   return THIRD_PARTY_NAME_TAIL_RE.test(text);
 }
 

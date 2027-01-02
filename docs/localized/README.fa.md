@@ -110,7 +110,7 @@ fcode run "..."  # اجرای یک‌باره و بدون رابط تعاملی
 
 ## بنچمارک‌ها
 
-شواهد نسخهٔ v1.0.6 ([اجرا 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)، [results.json](../../benchmarks/results.json)) همچنان نسخهٔ پایهٔ آخرین است. یک نگه‌دار باید به‌صورت دستی workflow dispatch اجرای workflow را بزند و ابزارهای آن را commit کند تا `benchmarks/results.json` و harness JSON به‌روز شوند: راه‌اندازی گرم `fcode --version` در ۱٫۲۷ میلی‌ثانیه روی Ubuntu (و ۳۰٫۹۲ میلی‌ثانیه روی Windows)، اوج RSS برابر ۴٫۱ MiB برای همان دستور، ۴۶٬۲۶۹ ویرایش `LINE#HASH` در ثانیه و ۷ از ۷ (۱۰۰٪) در Hermes Harness-Bench. جدول‌های کامل و محدودیت‌ها: [docs/BENCHMARKS.md](../BENCHMARKS.md).
+شواهد نسخهٔ v1.0.6 ([اجرا 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)، [results.json](../../benchmarks/results.json)) همچنان آخرین مبنای ثبت‌شده است. یک نگه‌دارنده باید به‌صورت دستی `.github/workflows/benchmarks.yml` را با workflow dispatch اجرا کند، خروجی‌های رندرشدهٔ آن را commit کند و صفحه‌های منتشرشدهٔ benchmark را از همان خروجی رندرشده به‌روز کند تا `benchmarks/results.json` و harness JSON تازه شوند: راه‌اندازی گرم `fcode --version` در ۱٫۲۷ میلی‌ثانیه روی Ubuntu (و ۳۰٫۹۲ میلی‌ثانیه روی Windows)، اوج RSS برابر ۴٫۱ MiB برای همان دستور، ۴۶٬۲۶۹ ویرایش `LINE#HASH` در ثانیه و ۷ از ۷ (۱۰۰٪) در Hermes Harness-Bench. جدول‌های کامل و محدودیت‌ها: [docs/BENCHMARKS.md](../BENCHMARKS.md).
 
 <details>
 <summary>مقایسهٔ fcode با دیگران (مستندات بالادستی بررسی‌شده در ۲۰۲۶-۱۲-۲۳؛ نسخه‌های CLI اندازه‌گیری‌شده از اجرای 51396888809 و results.json)</summary>

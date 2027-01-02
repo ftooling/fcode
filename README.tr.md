@@ -110,7 +110,7 @@ fcode run "..."      # tek seferlik başsız çalıştırma
 
 ## Kıyaslamalar
 
-v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) halen son en kataloglanmış bazdır. Bir bakıcının workflow dispatch yoluyla workflow'ı manuel olarak çalıştırıp çıktılarını commit etmesi gerekir; aksi halde `benchmarks/results.json` ve harness JSON yenilenir: Ubuntu'da 1.27 ms sıcak `fcode --version` açılışı (Windows'ta 30.92 ms), aynı komut için 4.1 MiB tepe RSS, 46.269 `LINE#HASH` düzenleme/s ve Hermes Harness-Bench'te 7/7 (100.0%). Tam tablolar ve sınırlar: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) halen son kaydedilmiş bazdır. Bir bakımcının `.github/workflows/benchmarks.yml` workflow'unu workflow dispatch ile manuel çalıştırıp, üretilen çıktılarını commit etmesi ve yayınlanan benchmark sayfalarını render edilen çıktıdan güncellemesi gerekir; aksi halde `benchmarks/results.json` ve harness JSON yenilenmez: Ubuntu'da 1.27 ms sıcak `fcode --version` açılışı (Windows'ta 30.92 ms), aynı komut için 4.1 MiB tepe RSS, 46.269 `LINE#HASH` düzenleme/s ve Hermes Harness-Bench'te 7/7 (100.0%). Tam tablolar ve sınırlar: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
 <summary>fcode nasıl karşılaştırılır (üst kaynak belgeler 2026-12-23 tarihinde denetlendi; ölçülen CLI sürümleri 51396888809 çalıştırmasından ve results.json dosyasından)</summary>

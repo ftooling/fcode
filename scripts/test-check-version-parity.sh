@@ -220,6 +220,25 @@ v2.6.4 is pinned.
 EOF
 expect_pass "namespaced competitor previous line is ignored" "$dir"
 
+# A product token ending with a competitor name is not a third-party reference.
+dir="$tmp/third-party-api-suffix"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "fcode API v1.0.6 is the current release."
+expect_fail "competitor suffix inside product token is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A wrapped version after a product token ending with a competitor name is rejected.
+dir="$tmp/third-party-api-suffix-wrapped"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/README.md" <<'EOF'
+# fcode
+
+Current release: fcode v1.2.0.
+
+fcode API
+v1.0.6 is the current release.
+EOF
+expect_fail "competitor suffix inside wrapped product token is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
 # A prerelease workspace keeps public current-release references and generated
 # llms output on the latest stable release while website/package.json follows
 # the workspace version.

@@ -7,11 +7,12 @@ were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 The latest committed baseline is the historical v1.0.6 run. It remains the
-published evidence until a maintainer manually runs the benchmarks workflow via
-workflow dispatch and commits its artifacts to refresh `benchmarks/results.json` and
-`benchmarks/harness-bench-v<version>.json`. Raw evidence for that v1.0.6
-baseline: `benchmarks/results.json` (schema 1, release 1.0.6) and
-`benchmarks/harness-bench-v1.0.6.json`, from
+published evidence until a maintainer manually dispatches
+`.github/workflows/benchmarks.yml`, commits its rendered artifacts, and updates
+the published benchmark pages from that rendered output to refresh
+`benchmarks/results.json` and `benchmarks/harness-bench-v<version>.json`. Raw
+evidence for that v1.0.6 baseline: `benchmarks/results.json` (schema 1, release
+1.0.6) and `benchmarks/harness-bench-v1.0.6.json`, from
 [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)
 (commit `e1b15f2`, 2026-12-23T17:46:35Z).
 
