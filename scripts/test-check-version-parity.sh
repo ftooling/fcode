@@ -229,7 +229,7 @@ expect_fail "competitor suffix inside product token is rejected" "$dir" "'v1.0.6
 # A wrapped version after a product token ending with a competitor name is rejected.
 dir="$tmp/third-party-api-suffix-wrapped"
 write_fixture "$dir" "1.2.0"
-cat >"$dir/README.md" <<'EOF'
+cat >"$dir/website/benchmarks.md" <<'EOF'
 # fcode
 
 Current release: fcode v1.2.0.
