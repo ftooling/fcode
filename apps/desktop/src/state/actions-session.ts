@@ -9,7 +9,7 @@ import type { ApprovalDecision } from "../components/approval";
 import { parseDiff } from "../components/chat";
 import { t } from "../i18n";
 import { pushPromptHistory } from "../lib/composer-history";
-import { formatId, humanStatus, modelWithEffort, statusClass, workspaceName, type Json } from "../lib/format";
+import { formatId, humanStatus, modelWithEffort, normalizeVerificationStatus, parseVerificationChecks, statusClass, workspaceName, type Json } from "../lib/format";
 import { parseMentionPaths } from "../lib/mentions";
 import {
   selectionQueue,
@@ -45,7 +45,7 @@ import {
 import { el, hooks, pushSystemNote, syncWindowTitle } from "./actions-context";
 import { handleSettingsSlash, patchSettings, refreshCatalog } from "./actions-settings";
 import { handleWorkspaceSlash } from "./actions-workspace";
-import type { Attachment, MessageImageView, PermissionMode, ToolView, UiState } from "./types";
+import type { Attachment, MessageImageView, PermissionMode, ToolView, UiState, VerificationCheckView } from "./types";
 
 const ACTIVE_SESSION_STORAGE = "fcode-active-session";
 
@@ -167,6 +167,98 @@ export function localizeSpendCapError(message: string): string | null {
   return t(key, { spent: `$${match[2]}`, cap: `$${match[3]}` });
 }
 
+function verificationStatusLabel(status: unknown): string {
+  switch (normalizeVerificationStatus(status)) {
+    case "passed":
+      return t("verification.passed");
+    case "failed":
+      return t("verification.failed");
+    default:
+      return t("verification.notChecked");
+  }
+}
+
+/**
+ * Normalize CRLF and lone CR line endings to LF exactly like `renderMarkdown`
+ * does, so the fence scanner and the rendered output agree on line starts.
+ * Without this a lone CR hides an embedded fence from the length scan and the
+ * wrapper can close early, letting the payload render as live Markdown.
+ */
+function normalizeLineEndings(content: string): string {
+  return content.replace(/\r\n?/g, "\n");
+}
+
+function fenceRunLength(content: string, marker: "`" | "~"): number {
+  const re = new RegExp(`(?:^|\\n)\\s{0,3}(${marker}{3,})`, "g");
+  let max = 0;
+  for (const match of normalizeLineEndings(content).matchAll(re)) {
+    const len = match[1]?.length ?? 0;
+    if (len > max) max = len;
+  }
+  return max;
+}
+
+export function fencedLiteralBlock(content: string): string {
+  const text = normalizeLineEndings(content);
+  const backticks = fenceRunLength(text, "`");
+  const tildes = fenceRunLength(text, "~");
+  const marker: "`" | "~" = backticks <= tildes ? "`" : "~";
+  const minLen = (marker === "`" ? backticks : tildes) + 1;
+  const fence = marker.repeat(Math.max(3, minLen));
+  return `${fence}text\n${text}\n${fence}`;
+}
+
+function verificationNote(
+  status: string,
+  checks: VerificationCheckView[],
+  attempt = 1,
+  maxAttempts = attempt,
+): string {
+  const label = verificationStatusLabel(status);
+  const header = status === "not_checked"
+    ? `${t("verification.label")} · ${label}`
+    : `${t("verification.label")} · ${label} (${attempt}/${maxAttempts})`;
+  const blocks = [header];
+  for (const check of checks) {
+    const command = check.args.length
+      ? `${check.program} ${check.args.join(" ")}`
+      : check.program;
+    let block = `${check.passed ? "✓" : "✗"} ${check.name} · ${command} (${check.durationMs} ms)`;
+    if (!check.passed && check.output.trim()) {
+      const lines = check.output.trim().split(/\r?\n/).slice(0, 3).map((line) => line.trim());
+      block += `\n${lines.join("\n")}`;
+    }
+    blocks.push(fencedLiteralBlock(block));
+  }
+  return blocks.join("\n");
+}
+
+function pushSystemNoteKeepingStreamTail(text: string): void {
+  const last = state.messages.at(-1);
+  if (last?.role === "assistant" && last.streaming) {
+    state.messages.splice(state.messages.length - 1, 0, {
+      role: "system",
+      text,
+      tools: [],
+    });
+    return;
+  }
+  pushSystemNote(text);
+}
+
+function applyVerificationFields(source: Json, options: { clearMissingChecks?: boolean } = {}): void {
+  const status = source.verification_status ?? source.verificationStatus;
+  if (status !== undefined) {
+    state.verificationStatus = normalizeVerificationStatus(status);
+  }
+  const checks = source.verification_checks ?? source.verificationChecks;
+  if (checks !== undefined) {
+    state.verificationChecks = parseVerificationChecks(checks);
+  } else if (options.clearMissingChecks && status !== undefined) {
+    state.verificationChecks = [];
+  }
+}
+
 function markPendingToolsSettled(output: string): void {
   for (const message of state.messages) {
     for (const tool of message.tools) {
@@ -220,6 +312,8 @@ export function applyEvents(incoming: Json[]): void {
           pendingUserPromptText = "";
         }
         state.messages.push({ role: "user", text, tools: [], images });
+        state.verificationStatus = "not_checked";
+        state.verificationChecks = [];
         break;
       }
       case "assistant_message": {
@@ -273,7 +367,7 @@ export function applyEvents(incoming: Json[]): void {
       }
       case "tool_call_requested": {
         const args = data.arguments ?? {};
-        const target = String(args.path ?? args.query ?? args.program ?? "");
+        const target = String(args.path ?? args.query ?? args.program ?? args.name ?? "");
         let message = state.messages.at(-1);
         if (!message || message.role !== "assistant") {
           message = { role: "assistant", text: "", tools: [] };
@@ -379,6 +473,18 @@ export function applyEvents(incoming: Json[]): void {
         });
         break;
       }
+      case "verification_completed": {
+        const status = normalizeVerificationStatus(data.status);
+        const checks = parseVerificationChecks(data.checks);
+        state.verificationStatus = status;
+        state.verificationChecks = checks;
+        const attempt = Math.max(1, Number(data.attempt ?? 1));
+        const maxAttempts = Math.max(attempt, Number(data.max_attempts ?? attempt));
+        pushSystemNoteKeepingStreamTail(
+          verificationNote(status, checks, attempt, maxAttempts),
+        );
+        break;
+      }
       case "error": {
         // An error carries no turn id, so the turn being streamed is the one
         // this error ended. Closing it stops a straggler delta reopening text.
@@ -444,6 +550,8 @@ export async function loadEvents(reset = false): Promise<void> {
     state.diff = [];
     state.diffCall = null;
     state.diffPath = null;
+    state.verificationStatus = "not_checked";
+    state.verificationChecks = [];
   }
   const page = await apiGet<{ events: Json[] }>(
     `/api/v1/sessions/${session}/events?after_seq=${state.lastSeq}&limit=200`,
@@ -511,6 +619,11 @@ export async function loadSessionSummary(): Promise<void> {
     state.sessionStatus = summary.status ?? state.sessionStatus;
     if (summary.model) setBaseModel(String(summary.model));
     state.cwd = summary.cwd ?? state.cwd;
+    const rawSummarySeq = summary.last_seq ?? summary.lastSeq;
+    const summarySeq = rawSummarySeq == null ? null : Number(rawSummarySeq);
+    if (summarySeq === null || !Number.isFinite(summarySeq) || summarySeq >= state.lastSeq) {
+      applyVerificationFields(summary, { clearMissingChecks: true });
+    }
     if (state.sessionStatus === "idle" && !state.pending) {
       markPendingToolsSettled("interrupted");
     }
@@ -673,6 +786,8 @@ function applyNewDraft(options: NewDraftOptions = {}): void {
   state.sessionSpend = null;
   state.sessionMcp = null;
   state.sessionStatus = "idle";
+  state.verificationStatus = "not_checked";
+  state.verificationChecks = [];
   state.title = "new session";
   pendingUserImages = [];
   pendingUserPromptText = "";
@@ -812,6 +927,8 @@ async function createSessionTask(
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
+  state.verificationStatus = "not_checked";
+  state.verificationChecks = [];
   state.approval = null;
   state.sessionMcp = null;
   state.sessionSpend = null;
@@ -905,6 +1022,8 @@ function commitSessionSwitch(
   state.events = [];
   state.messages = [];
   state.lastSeq = 0;
+  state.verificationStatus = "not_checked";
+  state.verificationChecks = [];
   state.diff = [];
   state.diffCall = null;
   state.diffPath = null;

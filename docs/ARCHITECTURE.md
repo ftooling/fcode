@@ -68,6 +68,11 @@ desktop -> (HTTP/SSE through Tauri commands only)
 - Every transition is appended in one transaction with its projection update.
 - Event kinds are additively tagged JSON. v1.0 added `SessionBranched`,
   `ModelChanged`, and `parent_id`; older journals remain readable.
+- `SessionEventKind::VerificationCompleted` records each verification attempt
+  (`turn_id`, `attempt`, `max_attempts`, `status`, bounded `checks`). Schema v7
+  projects `verification_status` (`not_checked` default) and
+  `verification_checks_json` onto `sessions`, so a missing check run is
+  explicit and never reported as `passed` (ADR 0027).
 
 ### Turn ownership
 
@@ -85,7 +90,11 @@ desktop -> (HTTP/SSE through Tauri commands only)
 ```text
 user event
   -> provider.step(request)
-  -> if final text: AssistantMessage
+  -> if final text:
+       if no verification checks: VerificationCompleted(not_checked)
+       else run bounded checks -> VerificationCompleted(passed|failed)
+       if failed and retries remain: append feedback, continue
+       if failed after cap: assistant message + TurnStop::Failed
   -> else for each tool call:
        claim ToolCallRequested (provider call id + reasoning preserved)
        dispatch through policy gate
@@ -277,6 +286,7 @@ The daemon's `WorkspaceDispatcher` implements the engine's `ToolDispatcher`:
 | Tool | Contract |
 |---|---|
 | `read_file` | UTF-8 file + `LINE#HASH` anchors; optional line range |
+| `skill` | load an enabled skill's bounded `SKILL.md` by name, fenced as untrusted guidance |
 | `search` | nucleo/gitignore-aware path and content search |
 | `edit_file` | atomic replace/delete/insert_after anchored by line + 4-char hash |
 | `write_file` | create/replace a workspace file |
@@ -285,6 +295,12 @@ The daemon's `WorkspaceDispatcher` implements the engine's `ToolDispatcher`:
 Every invocation carries the canonical session `cwd`. The dispatcher builds a
 fresh `Policy` for that root, canonicalizes the target, and rejects escapes.
 Writes are atomic and preserve CRLF. Shell output and tool output are bounded.
+
+The system prompt also carries a bounded catalog of enabled skills (name,
+scope, sanitized description). `skill` loads `SKILL.md` only through confined,
+non-symlink paths, caps the file at 32 KiB, and returns malformed or unreadable
+files as normal tool errors. Workspace skill text is fenced as untrusted
+guidance and cannot widen policy or approvals.
 
 `ReadOnlyRegistry` marks planner/critic/scout/reviewer/researcher sessions.
 Those sessions may read and search but cannot write or shell; the denial is a
@@ -335,7 +351,7 @@ dirty worker worktree.
 
 - `GET /healthz`
 - sessions: list, create, snapshot, events, prompt, cancel, end, model switch,
-  branch
+  branch, verification get/set
 - `GET /api/v1/sessions/{id}/stream`: SSE replay + live events
 - swarms: start, list, view, events, stream
 - models, providers
@@ -376,10 +392,18 @@ Windows, `bash` elsewhere) launched in the selected workspace.
   `POST /api/v1/providers/connect` plus the existing advanced manage/key/test/
   delete endpoints.
 - `SessionEngine` stores per-session options (`max_steps`, `max_tokens`,
-  `system_prompt_append`) keyed by session id; `PromptOptions` layer per-turn
-  overrides and model switches. Provider default `max_tokens` derives from the
-  model catalog output limit unless overridden per request or by
-  `FCODE_MAX_TOKENS`.
+  `system_prompt_append`, `verification_checks`, `verification_max_retries`)
+  keyed by session id; `PromptOptions` layer per-turn overrides and model
+  switches. Provider default `max_tokens` derives from the model catalog
+  output limit unless overridden per request or by `FCODE_MAX_TOKENS`.
+- Verification checks are configured at session creation or through
+  `GET`/`POST /api/v1/sessions/{id}/verification`. The engine runs at most 8
+  checks with clamped timeout/output bounds when the model finishes tool
+  calling, journals `VerificationCompleted`, feeds failures back to the model
+  up to the retry cap, and reports `verificationStatus`/`verificationChecks` in
+  turn outcomes plus `verification_status`/`verification_checks` in session
+  summaries. CLI (`fcode run`, `fcode sessions show <id>`), TUI, and Desktop
+  surface the status and bounded results.
 - Each model step journals `StepCompleted` (`turn_id`, step, model, token usage,
   tool calls, duration, and `attempts`), in addition to `ToolCallRequested` and
   `ToolCallCompleted`. Retried provider attempts emit `ProviderRetry`
@@ -454,6 +478,8 @@ closed instead of guessing.
 | Backend panic | caught; turn ends with journaled `Error`; session returns idle |
 | Tool panic | caught; failed `ToolCallCompleted`; model can correct |
 | Tool timeout | engine limit (default 300 s, dispatcher may override per tool); failed `ToolCallCompleted` with reason and `timeout_ms`; model can correct |
+| Verification check fails | bounded output recorded; feedback to model up to retry cap; turn ends `Failed` with `VerificationStatus::Failed` after cap |
+| No verification checks | explicit `not_checked` status, never `passed` |
 | Client disconnect | turn continues; journal is authoritative |
 | Daemon restart | stale turns healed; orphan claims closed exactly once |
 | Worker conflict | worker fails; conflict event; declared writes are protected, post-execution paths are reported |

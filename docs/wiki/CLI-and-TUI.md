@@ -6,7 +6,7 @@ speaks HTTP and SSE to the daemon: it never owns a second history.
 
 ## `fcode --help`
 
-Verbatim output on v1.0.6:
+Verbatim output on v1.1.0:
 
 ```text
 fcode: native coding-agent harness
@@ -15,20 +15,24 @@ USAGE:
     fcode                        Start the interactive TUI
     fcode <directory>            Start the TUI in a workspace
     fcode tui                    Explicit TUI entry point
+    fcode attach <SESSION_ID>    Attach the TUI live to a running daemon session
     fcode run <prompt>           Run one real agent turn
     fcode swarm <goal>           Orchestrate a plan/critic/worker swarm
     fcode daemon [OPTIONS]       Start the daemon
-    fcode acp [--protocol 1|2]   Start the ACP server with the real engine
+    fcode acp [--protocol 1|2] [--setup]
+                                 Start the ACP server or provider setup
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, reload
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload, sync
     fcode sessions               List sessions
+    fcode remote <COMMAND>       pair, devices, revoke paired remote devices
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
-    fcode automations <COMMAND>  list, plan, add, run, toggle, remove
-    fcode schedule <COMMAND>     Alias for automations (add, list, remove, enable, disable)
+    fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
+    fcode schedule <COMMAND>     Alias for automations
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode packs <COMMAND>        Search, inspect, install, update, remove signed vertical packs
     fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
@@ -40,6 +44,8 @@ USAGE:
     fcode doctor [--redact] [--fix] Diagnose or repair credentials, daemon, data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
+    fcode help [COMMAND]         Print this help, or the help of a command
+    --profile <NAME>             Runtime profile: dev (8900), rc (8898), stable (8899)
     --version, -h, --help
 
 RUN OPTIONS:
@@ -63,7 +69,7 @@ WORKTREE OPTIONS:
     --output, -o <PATH>   Write exact patch bytes to a file (patch)
     --digest <SHA256>     Require the reviewed patch digest before applying (apply, required with --yes)
     --yes, --approve      Confirm applying the reviewed patch named by --digest (apply)
-    --force               Remove a dirty, gitignored-file-containing, unreadable or unreachable-detached worktree or unmerged branch (remove)
+    --force               Remove a dirty, unreadable or unreachable-detached worktree or unmerged branch (remove)
     --json                Machine-readable JSON output
 ```
 
@@ -71,7 +77,7 @@ There is no built-in default route. `fcode run` resolves `--model`, then
 `FCODE_MODEL`, then the first ready route; with nothing ready it stops and
 points at `fcode providers connect <id>` instead of picking a provider on your
 behalf. `fcode --version` prints the package version and baked short git commit
-SHA (`fcode 1.0.6 (commit <sha>)`).
+SHA (`fcode 1.1.0 (commit <sha>)`).
 
 ## Headless runs
 
@@ -359,7 +365,7 @@ for the protocol versions involved.
 
 TUI session commands include `/new`, `/rename <title>`, `/delete confirm`, `/copy`, `/open`, and `/brand` (wordmark reveal). Typing `@` opens a fuzzy picker over git-tracked files; Tab or Enter inserts `@path`, and sending attaches the referenced file content as bounded context.
 
-## v1.0.6 notes, vertical panels, and detached turns
+## Notes, vertical panels, and detached turns
 
 - `fcode notes list|add|delete|export` manages per-session notes stored in the
   SQLite journal database. TUI commands are `/note <title> [:: body]` and

@@ -51,6 +51,12 @@ test("session control keys exist in both locales", () => {
   }
 });
 
+test("skill tool calls keep the skill name target and summary copy", () => {
+  assert.match(actions, /args\.name/);
+  assert.ok(en["chat.loadedSkillsSummary"]?.trim(), "en missing chat.loadedSkillsSummary");
+  assert.ok(tr["chat.loadedSkillsSummary"]?.trim(), "tr missing chat.loadedSkillsSummary");
+});
+
 function loadTsModule(rel, stubs = {}) {
   const source = readFileSync(new URL(rel, desktopRoot), "utf8");
   const { outputText } = ts.transpileModule(source, {

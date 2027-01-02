@@ -530,7 +530,7 @@ export function renderMarkdown(value: string): string {
     const fence = FENCE_RE.exec(line);
     if (fence) {
       const marker = fence[1][0];
-      const closeRe = marker === "`" ? /^\s{0,3}`{3,}\s*$/ : /^\s{0,3}~{3,}\s*$/;
+      const closeRe = new RegExp(`^\\s{0,3}[${marker}]{${fence[1].length},}\\s*$`);
       const body: string[] = [];
       i += 1;
       while (i < lines.length && !closeRe.test(lines[i])) {

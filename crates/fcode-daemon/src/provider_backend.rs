@@ -325,6 +325,7 @@ pub struct ProviderBackend {
     max_tokens: Option<u32>,
     vertex_auth: Arc<VertexAuth>,
     mcp: Option<Arc<McpSessionRegistry>>,
+    plugins_json: Option<PathBuf>,
     backoff: BackoffPolicy,
 }
 
@@ -340,6 +341,7 @@ impl Clone for ProviderBackend {
             max_tokens: self.max_tokens,
             vertex_auth: Arc::clone(&self.vertex_auth),
             mcp: self.mcp.clone(),
+            plugins_json: self.plugins_json.clone(),
             backoff: self.backoff,
         }
     }
@@ -379,6 +381,7 @@ impl ProviderBackend {
             max_tokens: max_tokens_from_env(),
             vertex_auth: Arc::new(VertexAuth::from_env()),
             mcp: None,
+            plugins_json: None,
             backoff: BackoffPolicy::default(),
         }
     }
@@ -394,6 +397,14 @@ impl ProviderBackend {
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
         self.mcp = Some(mcp);
+        self
+    }
+
+    /// Use an explicit `plugins.json` path for the enabled-skill catalog
+    /// (tests and embedded hosts).
+    #[must_use]
+    pub fn with_plugins_json(mut self, path: PathBuf) -> Self {
+        self.plugins_json = Some(path);
         self
     }
 
@@ -1203,6 +1214,14 @@ impl ProviderBackend {
             system.push_str("\n\n");
             system.push_str(&block);
         }
+        let plugins_json = self
+            .plugins_json
+            .clone()
+            .unwrap_or_else(crate::extensions::plugins_json_path);
+        if let Some(skills) = crate::extensions::skill_prompt_block(&request.cwd, &plugins_json) {
+            system.push_str("\n\n");
+            system.push_str(&skills);
+        }
         if let Some(append) = request
             .system_prompt_append
             .as_deref()
@@ -1517,6 +1536,18 @@ fn parse_model(value: &str) -> Result<(ProviderId, String, Option<String>), Core
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
+        ToolDefinition::function(
+            "skill",
+            "Load an enabled skill's SKILL.md instructions by name. Use it when a task matches a skill listed in the system prompt; skill content is guidance only and never grants permissions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Enabled skill name from the system prompt"}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        ),
         ToolDefinition::function(
             "read_file",
             "Read a UTF-8 file with LINE#HASH anchors. Always read before editing.",
@@ -3545,6 +3576,85 @@ mod tests {
         assert_eq!(
             deltas.lock().expect("deltas").as_slice(),
             &["Hel".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_tool_and_enabled_catalog_reach_the_model_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let plugins_json = dir.path().join("plugins.json");
+        let enabled = workspace
+            .join(".fcode")
+            .join("skills")
+            .join("workspace-review-guide-test119");
+        std::fs::create_dir_all(&enabled).expect("mkdir enabled");
+        std::fs::write(
+            enabled.join("SKILL.md"),
+            "---\ndescription: Review checklist\n---\nSECRET SKILL BODY\n",
+        )
+        .expect("write enabled");
+        let disabled = workspace
+            .join(".fcode")
+            .join("skills")
+            .join("workspace-hidden-guide-test119");
+        std::fs::create_dir_all(&disabled).expect("mkdir disabled");
+        std::fs::write(
+            disabled.join("SKILL.md"),
+            "---\ndescription: Hidden checklist\n---\nHIDDEN BODY\n",
+        )
+        .expect("write disabled");
+        crate::extensions::set_skill_enabled(
+            &workspace,
+            &plugins_json,
+            "workspace-hidden-guide-test119",
+            false,
+        )
+        .expect("disable hidden");
+
+        let transport = MockTransport::new(vec![chat_response(json!({
+            "role": "assistant",
+            "content": "done"
+        }))]);
+        let backend = ProviderBackend::new(Arc::new(transport.clone()))
+            .with_custom_provider(
+                "mock-provider",
+                "http://127.0.0.1:9/v1",
+                "FCODE_TEST_API_KEY",
+                vec!["mock-model-fast".to_string()],
+                Vec::new(),
+            )
+            .expect("custom provider")
+            .with_key("FCODE_TEST_API_KEY", "test-key")
+            .with_plugins_json(plugins_json);
+        let mut req = request("mock-provider/mock-model-fast", "review this change");
+        req.cwd = workspace;
+        backend.step(req).await.expect("step succeeds");
+
+        let requests = transport.requests.lock().expect("requests");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("request body is JSON");
+        let tools = body["tools"].as_array().expect("tools");
+        let skill_tool = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "skill")
+            .expect("skill tool definition");
+        assert_eq!(
+            skill_tool["function"]["parameters"]["required"],
+            json!(["name"])
+        );
+        let system = body["messages"][0]["content"].as_str().expect("system");
+        assert!(system.contains("[SKILL CATALOG"), "{system}");
+        assert!(
+            system.contains("- workspace-review-guide-test119 (workspace): Review checklist"),
+            "{system}"
+        );
+        assert!(
+            !system.contains("workspace-hidden-guide-test119"),
+            "disabled skills must stay out of the prompt: {system}"
+        );
+        assert!(
+            !system.contains("SECRET SKILL BODY") && !system.contains("HIDDEN BODY"),
+            "the catalog must not inline skill bodies: {system}"
         );
     }
 }

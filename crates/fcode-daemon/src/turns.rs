@@ -609,6 +609,7 @@ impl TurnRuntime {
                         TurnStop::Completed => "completed",
                         TurnStop::Cancelled => "cancelled",
                         TurnStop::Paused => "max_steps_reached",
+                        TurnStop::Failed => "failed",
                     };
                     crate::posthog::capture_turn_summary(
                         &policy,
@@ -664,6 +665,7 @@ impl TurnFinishOutcome {
     fn from_completion(completion: &TurnCompletion) -> Self {
         match completion {
             Ok(outcome) if matches!(outcome.stop, TurnStop::Completed) => Self::Completed,
+            Ok(outcome) if matches!(outcome.stop, TurnStop::Failed) => Self::Failed,
             Ok(_) => Self::Cancelled,
             Err(_) => Self::Failed,
         }
@@ -758,6 +760,7 @@ pub fn outcome_json(outcome: &TurnOutcome) -> Value {
             TurnStop::Completed => "completed",
             TurnStop::Cancelled => "cancelled",
             TurnStop::Paused => "paused",
+            TurnStop::Failed => "failed",
         },
         "pauseReason": outcome.pause_reason,
         "stepLimit": outcome.step_limit,
@@ -765,6 +768,8 @@ pub fn outcome_json(outcome: &TurnOutcome) -> Value {
         "stepCount": outcome.step_count,
         "attempts": outcome.attempts,
         "usage": outcome.usage,
+        "verificationStatus": outcome.verification_status,
+        "verificationChecks": outcome.verification_checks,
     })
 }
 
@@ -1292,6 +1297,8 @@ mod tests {
             step_count: 2,
             attempts: 3,
             usage: None,
+            verification_status: fcode_protocol::VerificationStatus::NotChecked,
+            verification_checks: Vec::new(),
         };
         let value = outcome_json(&outcome);
         assert_eq!(value["stepCount"], 2);
