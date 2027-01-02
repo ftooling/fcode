@@ -2699,6 +2699,9 @@ fn extra_read_only_cargo_cache_roots(
         if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
             continue;
         }
+        if !path.is_dir() {
+            continue;
+        }
         if let Some(canonical) = canonicalize_strict_or_missing(&path) {
             roots.push(canonical);
         }
@@ -2745,6 +2748,60 @@ fn isolated_cargo_home_for_workspace_with(
     isolated_cargo_home_for_workspace_with_base(workspace, requested, real_home, None)
 }
 
+fn reconcile_cache_link(dst: &Path, desired_src: Option<&Path>) -> bool {
+    let want_target = desired_src
+        .filter(|src| src.is_dir())
+        .and_then(canonicalize_strict_or_missing);
+
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() {
+                return true;
+            }
+            let current_target = dunce::canonicalize(dst).ok();
+            if want_target
+                .as_ref()
+                .is_some_and(|target| current_target.as_ref() == Some(target))
+            {
+                return true;
+            }
+            #[cfg(windows)]
+            let remove = std::fs::remove_dir(dst);
+            #[cfg(not(windows))]
+            let remove = std::fs::remove_file(dst);
+            if remove.is_err() {
+                return !cfg!(windows);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return !cfg!(windows),
+    }
+
+    let Some(target) = want_target else {
+        return true;
+    };
+    if dst == target {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&target, dst);
+    }
+    #[cfg(windows)]
+    {
+        if fcode_winjob::create_directory_junction(dst, &target).is_err() {
+            return false;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dst, target);
+    }
+
+    true
+}
+
 fn isolated_cargo_home_for_workspace_with_base(
     workspace: &Path,
     requested: Option<&Path>,
@@ -2771,122 +2828,59 @@ fn isolated_cargo_home_for_workspace_with_base(
     let scratch = ensure_workspace_scratch_dir(workspace)?;
     let cargo_home = ensure_real_subdir(&scratch, "cargo-home")?;
 
-    #[cfg(unix)]
-    {
-        let source = requested
-            .map(|path| {
-                let abs = absolutize_path(path, current_dir);
-                canonicalize_strict_or_missing(&abs)
-            })
-            .and_then(|path| path)
-            .or_else(|| real_home.map(|home| home.join(".cargo")));
-        if let Some(source) = source {
-            // Match the sandbox allowlist: registry and bin are allowlisted as
-            // whole directories, while git is only partially allowlisted
-            // (git/db, git/checkouts). Never symlink git as a whole directory.
-            for name in ["registry", "bin"] {
-                let src = source.join(name);
-                let dst = cargo_home.join(name);
-                if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
-                    continue;
-                }
-                let meta = match std::fs::symlink_metadata(&src) {
-                    Ok(meta) => meta,
-                    Err(_) => continue,
-                };
-                if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                    continue;
-                }
-                let _ = std::os::unix::fs::symlink(&src, &dst);
-            }
+    let source = requested
+        .map(|path| {
+            let abs = absolutize_path(path, current_dir);
+            canonicalize_strict_or_missing(&abs)
+        })
+        .and_then(|path| path)
+        .or_else(|| real_home.map(|home| home.join(".cargo")));
 
-            let git_src = source.join("git");
-            if git_src.is_dir() || git_src.is_symlink() {
-                let git_dst = ensure_real_subdir(&cargo_home, "git")?;
-                for name in ["db", "checkouts"] {
-                    let src = git_src.join(name);
-                    let dst = git_dst.join(name);
-                    if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
-                        continue;
-                    }
-                    let meta = match std::fs::symlink_metadata(&src) {
-                        Ok(meta) => meta,
-                        Err(_) => continue,
-                    };
-                    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    let _ = std::os::unix::fs::symlink(&src, &dst);
-                }
+    if let Some(source) = source {
+        // Match the sandbox allowlist: registry and bin are allowlisted as
+        // whole directories, while git is only partially allowlisted
+        // (git/db, git/checkouts). Never symlink git as a whole directory.
+        for name in ["registry", "bin"] {
+            if !reconcile_cache_link(&cargo_home.join(name), Some(&source.join(name))) {
+                return None;
             }
         }
-    }
-    #[cfg(windows)]
-    {
-        let source = requested
-            .map(|path| {
-                let abs = absolutize_path(path, current_dir);
-                canonicalize_strict_or_missing(&abs)
-            })
-            .and_then(|path| path)
-            .or_else(|| real_home.map(|home| home.join(".cargo")));
-        if let Some(source) = source {
-            for name in ["registry", "bin"] {
-                let src = source.join(name);
-                let dst = cargo_home.join(name);
-                if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
-                    continue;
-                }
-                let meta = match std::fs::symlink_metadata(&src) {
-                    Ok(meta) => meta,
-                    Err(_) => continue,
+
+        let git_src = source.join("git");
+        let git_dst_meta = std::fs::symlink_metadata(cargo_home.join("git")).ok();
+        let git_dst_is_real_dir = git_dst_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
+        if git_src.is_dir() || git_src.is_symlink() || git_dst_is_real_dir {
+            let git_dst = ensure_real_subdir(&cargo_home, "git")?;
+            for name in ["db", "checkouts"] {
+                let desired = if git_src.is_dir() || git_src.is_symlink() {
+                    Some(git_src.join(name))
+                } else {
+                    None
                 };
-                if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                    continue;
-                }
-                let Some(abs_src) = canonicalize_strict_or_missing(&src) else {
-                    continue;
-                };
-                if fcode_winjob::create_directory_junction(&dst, &abs_src).is_err() {
+                if !reconcile_cache_link(&git_dst.join(name), desired.as_deref()) {
                     return None;
                 }
             }
-
-            let git_src = source.join("git");
-            if git_src.is_dir() || git_src.is_symlink() {
-                let git_dst = ensure_real_subdir(&cargo_home, "git")?;
-                for name in ["db", "checkouts"] {
-                    let src = git_src.join(name);
-                    let dst = git_dst.join(name);
-                    if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
-                        continue;
-                    }
-                    let meta = match std::fs::symlink_metadata(&src) {
-                        Ok(meta) => meta,
-                        Err(_) => continue,
-                    };
-                    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    let Some(abs_src) = canonicalize_strict_or_missing(&src) else {
-                        continue;
-                    };
-                    if fcode_winjob::create_directory_junction(&dst, &abs_src).is_err() {
-                        return None;
-                    }
-                }
-            }
         }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (requested, real_home);
     }
 
     Some(cargo_home)
 }
 
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
+    let requested_cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    sanitize_environment_for_cargo_home(command, workspace, requested_cargo_home.as_deref());
+}
+
+fn sanitize_environment_for_cargo_home(
+    command: &mut tokio::process::Command,
+    workspace: &Path,
+    requested_cargo_home: Option<&Path>,
+) {
     let scratch = ensure_workspace_scratch_dir(workspace);
     let tmp = scratch.unwrap_or_else(std::env::temp_dir);
     // Drop every inherited variable before re-adding the filtered set so
@@ -2918,7 +2912,15 @@ fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path)
     // user cargo config/credentials. Repository-local config still applies.
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
-    if let Some(cargo_home) = isolated_cargo_home_for_workspace(workspace) {
+    let real_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    if let Some(cargo_home) = isolated_cargo_home_for_workspace_with(
+        workspace,
+        requested_cargo_home,
+        real_home.as_deref(),
+    ) {
         command.env("CARGO_HOME", &cargo_home);
     }
     if cfg!(windows) {
@@ -7287,6 +7289,61 @@ message = "blocked by policy"
 
     #[cfg(unix)]
     #[test]
+    fn isolated_cargo_home_reconciles_cache_links_when_source_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+
+        let source_a = dir.path().join("cargo-a");
+        std::fs::create_dir_all(source_a.join("registry")).expect("registry a");
+        std::fs::create_dir_all(source_a.join("bin")).expect("bin a");
+        std::fs::create_dir_all(source_a.join("git").join("db")).expect("git db a");
+        let canonical_a = dunce::canonicalize(&source_a).unwrap_or_else(|_| source_a.clone());
+
+        let cargo_home = isolated_cargo_home_for_workspace_with(&workspace, Some(&source_a), None)
+            .expect("cargo home a");
+        assert_eq!(
+            std::fs::read_link(cargo_home.join("registry")).expect("registry link a"),
+            canonical_a.join("registry")
+        );
+        assert_eq!(
+            std::fs::read_link(cargo_home.join("bin")).expect("bin link a"),
+            canonical_a.join("bin")
+        );
+        assert_eq!(
+            std::fs::read_link(cargo_home.join("git").join("db")).expect("git db link a"),
+            canonical_a.join("git").join("db")
+        );
+
+        let source_b = dir.path().join("cargo-b");
+        std::fs::create_dir_all(source_b.join("registry")).expect("registry b");
+        let canonical_b = dunce::canonicalize(&source_b).unwrap_or_else(|_| source_b.clone());
+
+        let cargo_home_b =
+            isolated_cargo_home_for_workspace_with(&workspace, Some(&source_b), None)
+                .expect("cargo home b");
+        assert_eq!(cargo_home_b, cargo_home);
+        assert_eq!(
+            std::fs::read_link(cargo_home.join("registry")).expect("registry link b"),
+            canonical_b.join("registry"),
+            "registry link must follow the new source"
+        );
+        assert!(
+            std::fs::symlink_metadata(cargo_home.join("bin")).is_err(),
+            "stale bin link must be removed when new source has no bin"
+        );
+        assert!(
+            std::fs::symlink_metadata(cargo_home.join("git").join("db")).is_err(),
+            "stale git/db link must be removed when new source has no git"
+        );
+        assert!(
+            cargo_home.join("git").is_dir(),
+            "real cargo-home/git directory should remain so future git cache links stay possible"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn isolated_cargo_home_preparation_keeps_git_status_clean() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("ws");
@@ -7426,7 +7483,7 @@ message = "blocked by policy"
             .expect("sandboxed command")
             .into();
             command.current_dir(&workspace);
-            sanitize_environment(&mut command, &workspace);
+            sanitize_environment_for_cargo_home(&mut command, &workspace, Some(&custom_cargo));
             command
                 .env("CARGO_HOME", &isolated)
                 .env("isolated", &isolated)
