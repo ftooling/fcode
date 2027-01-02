@@ -1740,6 +1740,36 @@ fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
     lines.join("\n")
 }
 
+const HANDOFF_OPEN: &str = "<!-- fcode:handoff len=";
+const HANDOFF_CLOSE: &str = "\n<!-- /fcode:handoff -->";
+
+/// The child's system prompt append: the parent's own text plus only the latest
+/// handoff summary, which replaces the block left by an earlier handoff.
+fn handoff_append(existing: Option<&str>, summary: &str) -> String {
+    let kept = without_handoff_block(existing.unwrap_or_default()).trim();
+    let length = summary.len();
+    let block = format!("{HANDOFF_OPEN}{length} -->\n{summary}{HANDOFF_CLOSE}");
+    match kept {
+        "" => block,
+        kept => format!("{kept}\n\n{block}"),
+    }
+}
+
+/// Drops a trailing block that `handoff_append` wrote. The recorded length has to
+/// match, so operator text that merely shows the markers is never removed.
+fn without_handoff_block(text: &str) -> &str {
+    let Some(body) = text.strip_suffix(HANDOFF_CLOSE) else {
+        return text;
+    };
+    body.match_indices(HANDOFF_OPEN)
+        .find(|(start, _)| {
+            body[start + HANDOFF_OPEN.len()..]
+                .split_once(" -->\n")
+                .is_some_and(|(length, summary)| length.parse() == Ok(summary.len()))
+        })
+        .map_or(text, |(start, _)| &body[..start])
+}
+
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/handoff", request_body = HandoffBody, responses((status = 200, description = "Handoff child session created")))]
 async fn handoff_session(
     State(state): State<Arc<DaemonState>>,
@@ -1773,10 +1803,7 @@ async fn handoff_session(
         .map(ToString::to_string)
         .unwrap_or_else(|| snapshot.summary.model.clone());
     let base_options = state.engine.session_options(parent_id);
-    let append = match base_options.system_prompt_append {
-        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
-        _ => summary.clone(),
-    };
+    let append = handoff_append(base_options.system_prompt_append.as_deref(), &summary);
     let (parent_env_id, is_remote, parent_local_only) = {
         let _bind_guard = state.environments.lock_bind_sync();
         let parent_local_only = state.session_is_local_only(parent_id);
@@ -2578,6 +2605,93 @@ mod tests {
         );
         assert_eq!(handoff["remote_workspace"], json!(false));
         assert!(!state.engine.session_is_remote(handoff_id));
+    }
+
+    #[test]
+    fn handoff_append_keeps_operator_text_that_mentions_the_markers() {
+        for operator in [
+            "Keep literal <handoff-summary> in examples. Always run tests.",
+            "Keep literal <!-- fcode:handoff --> in examples. Always run tests.",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            let second = handoff_append(Some(&first), "second <!-- /fcode:handoff --> tail");
+            let third = handoff_append(Some(&second), "third");
+            assert!(third.starts_with(operator), "{third}");
+            assert!(third.contains("third"), "{third}");
+            assert!(!third.contains("first"), "{third}");
+            assert!(!third.contains("second"), "{third}");
+            assert!(!third.contains("tail"), "{third}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_keeps_an_operator_written_marker_pair() {
+        for operator in [
+            "Never emit <!-- fcode:handoff --> or <!-- /fcode:handoff --> yourself. Always run tests.",
+            "Never emit this:\n<!-- fcode:handoff len=1 -->\nexample\n<!-- /fcode:handoff -->",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            assert!(first.starts_with(operator), "{first}");
+            let second = handoff_append(Some(&first), "second");
+            assert!(second.starts_with(operator), "{second}");
+            assert!(!second.contains("first"), "{second}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_leaves_ordinary_marker_names_intact() {
+        let append = handoff_append(None, "Read docs/fcode:handoff.md");
+        assert!(append.contains("Read docs/fcode:handoff.md"), "{append}");
+    }
+
+    #[tokio::test]
+    async fn repeated_handoff_does_not_stack_earlier_summaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "system_prompt_append": "workspace rule",
+            })),
+        )
+        .await;
+        let mut current = created["session"]["id"].as_str().expect("id").to_string();
+        let mut parent = String::new();
+        for _ in 0..3 {
+            parent.clone_from(&current);
+            let handoff = call_json(
+                app.clone(),
+                "POST",
+                &format!("/api/v1/sessions/{current}/handoff"),
+                Some(json!({})),
+            )
+            .await;
+            current = handoff["session"]["id"].as_str().expect("id").to_string();
+        }
+        let append = state
+            .engine
+            .session_options(current.parse().expect("uuid"))
+            .system_prompt_append
+            .expect("append");
+        assert!(append.contains("workspace rule"), "{append}");
+        assert_eq!(
+            append.matches("Handoff from session").count(),
+            1,
+            "{append}"
+        );
+        assert!(
+            append.contains(&format!("Handoff from session `{parent}`")),
+            "{append}"
+        );
     }
 
     #[tokio::test]
