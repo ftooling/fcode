@@ -369,6 +369,32 @@ fn locale_switches_ui_labels_without_touching_prompt_invariants() {
     );
 }
 
+#[test]
+fn skill_calls_group_and_show_the_skill_name() {
+    let mut state = AppState {
+        session_status: "idle".into(),
+        messages: vec![assistant_with_tools(vec![
+            tool("skill", "review-guide"),
+            tool("skill", "release-guide"),
+        ])],
+        ..AppState::default()
+    };
+
+    state.expanded_tool_groups = false;
+    let collapsed = render(&state, 120, 36);
+    assert!(
+        collapsed.contains("Loaded 2 skills"),
+        "skill calls should collapse under their own summary"
+    );
+
+    state.expanded_tool_groups = true;
+    let expanded = render(&state, 120, 36);
+    assert!(
+        expanded.contains("review-guide") && expanded.contains("release-guide"),
+        "expanded skill cards should show the skill names"
+    );
+}
+
 fn mascot_text(expression: Expression, tick: u64) -> String {
     mascot::lines(expression, tick)
         .iter()

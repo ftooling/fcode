@@ -1192,6 +1192,7 @@ pub(crate) fn tool_target(arguments: &Value) -> String {
         .as_str()
         .or_else(|| arguments["query"].as_str())
         .or_else(|| arguments["program"].as_str())
+        .or_else(|| arguments["name"].as_str())
         .unwrap_or("")
         .to_string()
 }
@@ -1292,6 +1293,14 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_target_reads_skill_name_arguments() {
+        assert_eq!(
+            tool_target(&serde_json::json!({"name": "review-guide"})),
+            "review-guide"
+        );
+    }
 
     #[test]
     fn wrap_hard_breaks_an_unbroken_token() {

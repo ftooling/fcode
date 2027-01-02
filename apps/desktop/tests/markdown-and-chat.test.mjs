@@ -425,6 +425,8 @@ test("toolCategory maps every semantic bucket and isolates unknown tools", () =>
   assert.equal(toolCategory("edit_file"), "edit");
   assert.equal(toolCategory("write_file"), "edit");
   assert.equal(toolCategory("delete_file"), "edit");
+  assert.equal(toolCategory("skill"), "skill");
+  assert.equal(toolGroupKey("skill"), "skill");
   assert.equal(toolCategory("run_shell"), "other");
   assert.equal(toolGroupKey("run_shell"), "other:run_shell");
   assert.notEqual(toolGroupKey("run_shell"), toolGroupKey("mystery_tool"));
@@ -436,6 +438,10 @@ test("web, command and edit runs collapse into category groups", () => {
   assert.equal((web.match(/class="tool-group"/g) ?? []).length, 1);
   assert.match(web, /Fetched 2 pages/);
   assert.equal((web.match(/class="tool-card"/g) ?? []).length, 2);
+
+  const skills = renderToolsMarkup([tool("skill", 0), tool("skill", 1)]);
+  assert.equal((skills.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(skills, /Loaded 2 skills/);
 
   const command = renderToolsMarkup([tool("run_command", 0), tool("project_diagnostics", 1)]);
   assert.equal((command.match(/class="tool-group"/g) ?? []).length, 1);
@@ -508,7 +514,19 @@ test("toolGroupSummary covers every category", () => {
   assert.equal(toolGroupSummary([tool("web_fetch", 0), tool("web_fetch", 1)]), "Fetched 2 pages");
   assert.equal(toolGroupSummary([tool("run_command", 0)]), "Ran 1 commands");
   assert.equal(toolGroupSummary([tool("edit_file", 0)]), "Edited 1 files");
+  assert.equal(toolGroupSummary([tool("skill", 0), tool("skill", 1)]), "Loaded 2 skills");
   assert.equal(toolGroupSummary([tool("run_shell", 0)]), "Called run_shell 1 times");
+});
+
+test("skill group summary counts only successful loads", () => {
+  const tools = [
+    toolWithOk("skill", 0, true),
+    toolWithOk("skill", 1, false),
+    toolWithOk("skill", 2, undefined),
+  ];
+  assert.equal(toolGroupSummary(tools), "Loaded 1 skills");
+  const html = renderToolsMarkup(tools);
+  assert.match(html, /Loaded 1 skills/);
 });
 
 // --- Message hover actions ---------------------------------------------------

@@ -286,6 +286,7 @@ The daemon's `WorkspaceDispatcher` implements the engine's `ToolDispatcher`:
 | Tool | Contract |
 |---|---|
 | `read_file` | UTF-8 file + `LINE#HASH` anchors; optional line range |
+| `skill` | load an enabled skill's bounded `SKILL.md` by name, fenced as untrusted guidance |
 | `search` | nucleo/gitignore-aware path and content search |
 | `edit_file` | atomic replace/delete/insert_after anchored by line + 4-char hash |
 | `write_file` | create/replace a workspace file |
@@ -294,6 +295,12 @@ The daemon's `WorkspaceDispatcher` implements the engine's `ToolDispatcher`:
 Every invocation carries the canonical session `cwd`. The dispatcher builds a
 fresh `Policy` for that root, canonicalizes the target, and rejects escapes.
 Writes are atomic and preserve CRLF. Shell output and tool output are bounded.
+
+The system prompt also carries a bounded catalog of enabled skills (name,
+scope, sanitized description). `skill` loads `SKILL.md` only through confined,
+non-symlink paths, caps the file at 32 KiB, and returns malformed or unreadable
+files as normal tool errors. Workspace skill text is fenced as untrusted
+guidance and cannot widen policy or approvals.
 
 `ReadOnlyRegistry` marks planner/critic/scout/reviewer/researcher sessions.
 Those sessions may read and search but cannot write or shell; the denial is a
