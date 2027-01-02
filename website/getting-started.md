@@ -7,7 +7,7 @@ tagline: "Install fcode and run your first verified coding task from the command
 
 fcode is a native Rust coding-agent harness. One daemon owns the journal and the
 agent loop; the terminal, the desktop app, and editor integrations are clients of
-that daemon. This page covers v1.1.0 and gets you from install to a verified
+that daemon. This page covers v1.2.0 and gets you from install to a verified
 change.
 
 <figure class="shot">

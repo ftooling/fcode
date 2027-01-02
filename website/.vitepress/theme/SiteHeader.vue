@@ -127,8 +127,8 @@ onBeforeUnmount(() => {
 
       <div class="header-controls">
         <LocaleSwitcher :locale="resolvedLocale" />
-        <a class="release-chip" href="https://github.com/ftooling/fcode/releases/tag/v1.1.0" target="_blank" rel="noopener noreferrer">
-          v1.1.0<span class="sr-only"> {{ copy.releaseNote }} ({{ copy.externalLabel }})</span>
+        <a class="release-chip" href="https://github.com/ftooling/fcode/releases/tag/v1.2.0" target="_blank" rel="noopener noreferrer">
+          v1.2.0<span class="sr-only"> {{ copy.releaseNote }} ({{ copy.externalLabel }})</span>
         </a>
         <button
           ref="menuButton"

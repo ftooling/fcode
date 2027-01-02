@@ -92,7 +92,7 @@ raw config and global/workspace folder actions.
 
 ```toml
 name = "release-notes"
-version = "1.1.0"
+version = "1.2.0"
 description = "Draft release notes from the journal"
 capabilities = ["process", "files"]
 

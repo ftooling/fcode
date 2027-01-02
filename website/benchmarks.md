@@ -38,7 +38,7 @@ byte counts, and SHA-256 values are in
 [docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md).
 
 ::: info Measurement vintage
-No benchmark run has been recorded on v1.1.0 yet. Figures below were recorded on
+No benchmark run has been recorded on v1.2.0 yet. Figures below were recorded on
 v1.0.6 (`benchmarks/results.json`) in CI
 [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)
 on the runners below (commit `e1b15f2`, 2026-12-23T17:46:35Z). No number on this

@@ -1,11 +1,11 @@
 ---
-description: "Architectural and workflow comparison of fcode v1.1.0 with OpenCode, Claude Code, Codex CLI, Zed Agent, and Goose, with honest trade-offs."
-tagline: "How fcode v1.1.0 compares with OpenCode, Claude Code, Codex CLI, Zed Agent, and Goose."
+description: "Architectural and workflow comparison of fcode v1.2.0 with OpenCode, Claude Code, Codex CLI, Zed Agent, and Goose, with honest trade-offs."
+tagline: "How fcode v1.2.0 compares with OpenCode, Claude Code, Codex CLI, Zed Agent, and Goose."
 ---
 
 # Compare
 
-As of fcode v1.1.0, this page compares how fcode is built and how it fits a
+As of fcode v1.2.0, this page compares how fcode is built and how it fits a
 workflow against OpenCode, Claude Code, Codex CLI, Zed Agent, and Goose. It
 describes shipped behavior from the repository documentation, not roadmap
 promises. Competitor columns follow the architecture table checked against
@@ -16,7 +16,7 @@ standardize on a tool.
 Measured startup and RSS numbers are not repeated here. The
 [Benchmarks](/benchmarks) page carries the paired same-runner measurements,
 environment, method, and caveats. The current published run was recorded on
-v1.0.6, and no v1.1.0 benchmark run has been recorded yet.
+v1.0.6, and no v1.2.0 benchmark run has been recorded yet.
 
 ## Architecture at a glance
 
@@ -109,7 +109,7 @@ the bridge manifest at install time and stores a standard stdio MCP server
 entry; tool calls forward the tool name and JSON arguments, and runtime
 enforcement belongs to the bridge process. The three companion bridge
 repositories (`agy-bridge`, `codex-bridge`, and `claude-bridge`) are planned and
-not bundled in v1.1.0; the manifest and
+not bundled in v1.2.0; the manifest and
 install path exist, and the six native MCP presets work today. See
 [Harness Bridges](./harness-bridges.md) and [Extensions](./extensions.md).
 
@@ -134,7 +134,7 @@ install path exist, and the six native MCP presets work today. See
   currently unsigned while SignPath production Authenticode signing waits for the
   HSM release certificate. See the [Security Model](./security.md).
 - **Delegation bridges.** Companion harness bridge repositories are planned, not
-  bundled in v1.1.0. You can install a reviewed third-party manifest today, but
+  bundled in v1.2.0. You can install a reviewed third-party manifest today, but
   there is no prebuilt bridge shipped by fcode.
 
 ## Workflow fit

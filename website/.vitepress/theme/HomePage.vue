@@ -238,11 +238,11 @@ onBeforeUnmount(() => {
                 <img :src="withBase('/fcode-mascot.svg')" width="44" height="44" :alt="copy.hero.mascotAlt" decoding="async" />
               </span>
               <span class="status-pill is-stable">{{ copy.hero.latestRelease }}</span>
-              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.1.0" target="_blank" rel="noopener noreferrer">
-                v1.1.0<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
+              <a class="mono-tag hero-version" href="https://github.com/ftooling/fcode/releases/tag/v1.2.0" target="_blank" rel="noopener noreferrer">
+                v1.2.0<span class="sr-only"> {{ copy.hero.releaseNotes }} ({{ copy.hero.externalNewTab }})</span>
               </a>
             </div>
-            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.1.0" target="_blank" rel="noopener noreferrer">
+            <a class="hero-release-link" href="https://github.com/ftooling/fcode/releases/tag/v1.2.0" target="_blank" rel="noopener noreferrer">
               {{ copy.hero.releaseNotes }}<span class="sr-only"> ({{ copy.hero.externalNewTab }})</span>
             </a>
             <span class="sr-only" role="status" aria-live="polite">

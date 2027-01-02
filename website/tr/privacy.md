@@ -7,7 +7,7 @@ tagline: "fcode'un yalnızca izin verdiğinizde gönderdikleri ve makinenizde ka
 
 Son güncelleme: 2026-12-26
 
-`fcode`, `ftooling` tarafından bakımı yapılan yerel öncelikli, native bir kodlama ajanı harness'ıdır. Bu sayfa v1.1.0 sürümünü anlatır. Hangi tanılamaların makinenizden ayrılabileceğini, neden var olduklarını ve sahip olduğunuz kontrolleri açıklar.
+`fcode`, `ftooling` tarafından bakımı yapılan yerel öncelikli, native bir kodlama ajanı harness'ıdır. Bu sayfa v1.2.0 sürümünü anlatır. Hangi tanılamaların makinenizden ayrılabileceğini, neden var olduklarını ve sahip olduğunuz kontrolleri açıklar.
 
 ## Özet
 

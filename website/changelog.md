@@ -1,6 +1,6 @@
 ---
-description: "Release notes for fcode v1.1.0, v1.0.10, and v1.0.6, with highlights, fixes, security hardening, and links to GitHub Releases."
-tagline: "Web release notes for fcode v1.1.0, v1.0.10, and v1.0.6 with links to GitHub Releases."
+description: "Release notes for fcode v1.2.0 and v1.1.0, with highlights, fixes, security hardening, and links to GitHub Releases."
+tagline: "Web release notes for fcode v1.2.0 and v1.1.0 with links to GitHub Releases."
 ---
 
 # Changelog
@@ -9,7 +9,43 @@ fcode release notes for the web, derived from
 [`CHANGELOG.md`](https://github.com/ftooling/fcode/blob/main/CHANGELOG.md).
 The canonical changelog and every tagged build live on
 [GitHub Releases](https://github.com/ftooling/fcode/releases). This page reflects
-fcode v1.1.0.
+fcode v1.2.0.
+
+## v1.2.0 (2027-01-02)
+
+[v1.2.0 release](https://github.com/ftooling/fcode/releases/tag/v1.2.0) ·
+[Full diff from v1.1.0](https://github.com/ftooling/fcode/compare/v1.1.0...v1.2.0)
+
+### New features
+
+- **Repository `AGENTS.md` guidance.** Sessions load repository guidance from `AGENTS.md`, with a session toggle.
+- **Remote pairing and scoped device access.** The daemon supports SPAKE2 pairing, Ed25519 device keys, scope enforcement, and `fcode remote` CLI commands.
+- **Signed plugin catalog and `fcode packs`.** Install reviewed vertical packs from a signed catalog.
+- **`fcode doctor --fix`.** Guided local repairs with an optional `--yes` confirmation flow.
+- **Provider setup sign-in and resilient requests.** `/connect` can complete sign-in flows, and provider requests use capped jittered backoff with retry status events and attempt counts.
+- **`models.dev` catalog sync.** A sync CLI and scheduled workflow keep provider model metadata current.
+- **Faster, safer MCP startup.** Startup uses cached manifests, non-blocking startup, and lazy reconnect.
+- **Behavioral evals and tool fidelity checks.** The eval runner covers shipped tool fidelity scenarios.
+- **Hybrid memory search.** Memory search combines FTS5 ranking with local trigram reranking.
+- **Tool timeouts and journaled tool calls.** Tools enforce a default timeout and every tool call is recorded in the journal.
+- **Plugin host and lifecycle extensions.** Vertical packs gain UI extension points and plugin lifecycle hooks.
+- **Workspace preflight and verification status.** The engine checks the workspace before a run and surfaces verification checks in turn status.
+- **Skills tool.** Discovered skills are exposed through the `skills` tool.
+- **Localization and provider directory.** Desktop and website gained RTL infrastructure, broader Persian coverage, and a searchable `/providers` catalog directory.
+
+### Fixes and security hardening
+
+- **Handoff summaries stay bounded.** Repeated `/handoff` keeps only the latest handoff summary in the child session prompt.
+- **Safe daemon request paths.** Session and resource ids are encoded in every daemon request path.
+- **Desktop typecheck fix.** `fcode desktop` includes `vite-env.d.ts` for CSS side-effect imports.
+- **Remote HTTP guard.** Authenticated remote hosts are accepted by the remote daemon HTTP guard.
+- **Telemetry channel metadata.** Telemetry emits an allowlisted `install_channel` property.
+- **TUI attach and localization.** `/attach` session ids are encoded and attach messages are localized.
+- **Stale write protection.** `write_file` refuses stale overwrites instead of clobbering newer content.
+- **Plugin workflow polish.** Plugin toggles, reloads, desktop plugin view behavior, and subdirectory manifest loading were fixed.
+- **CLI clarity.** CLI output clarifies pending plugin state, empty session lists, and the extensions hint.
+- **Release metadata and CI gates.** Release manifests stay aligned, prerelease handling is explicit, version parity checks cover docs and website metadata, and CI adds a Gate aggregator job.
+- **Provider and workspace reliability.** OpenAI-compatible SSE tool calls with empty arguments normalize to an empty JSON object, and isolated workspace sessions use a sandbox-safe `CARGO_HOME` with native Win32 junctions, custom cargo cache roots with `--ro`, and worktree link cleanup.
 
 ## v1.1.0 (2026-12-30)
 

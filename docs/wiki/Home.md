@@ -4,10 +4,10 @@
 the journal and the agent loop; a Ratatui terminal, a Tauri v2 desktop app, and
 a headless CLI are clients of that daemon.
 
-Version: **v1.1.0** · License: **AGPL-3.0-or-later** · Documentation:
+Version: **v1.2.0** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **public**
 
-## What is in v1.1.0
+## What is in v1.2.0
 
 - `/connect` searches an embedded catalog of 330 providers and uses a two-step
   setup (pick provider, paste key or one-click local/Vertex ADC, Connect and

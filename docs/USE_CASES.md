@@ -1,6 +1,6 @@
 # Use Cases
 
-Workflows the v1.1.0 engine, CLI, TUI, and desktop support.
+Workflows the v1.2.0 engine, CLI, TUI, and desktop support.
 
 ---
 

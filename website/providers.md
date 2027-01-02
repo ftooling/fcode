@@ -5,7 +5,7 @@ tagline: "Connect model providers, manage keys and set explicit model lists."
 
 # Providers & Models
 
-Status: v1.1.0. Model routing in fcode stays explicit, and two rules hold
+Status: v1.2.0. Model routing in fcode stays explicit, and two rules hold
 everywhere:
 
 1. **Explicit model lists**: every provider carries its own list of model ids.

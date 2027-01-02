@@ -5,7 +5,7 @@ tagline: "Proje kurulumu, katkı kuralları ve tüm yerel kontroller nasıl çal
 
 # Katkıda Bulunma
 
-Durum: v1.1.0. fcode, AGPL-3.0-or-later altında geliştirilir. Katkıda bulunan sözleşmesi, ürünün tabi tutulduğu sözleşmenin aynısıdır: küçük değişiklikler, gerçek kanıt ve arkasında çalıştırılabilir bir komut olmadan hiçbir iddia yok.
+Durum: v1.2.0. fcode, AGPL-3.0-or-later altında geliştirilir. Katkıda bulunan sözleşmesi, ürünün tabi tutulduğu sözleşmenin aynısıdır: küçük değişiklikler, gerçek kanıt ve arkasında çalıştırılabilir bir komut olmadan hiçbir iddia yok.
 
 Kanonik belge depodaki [`CONTRIBUTING.md`](https://github.com/ftooling/fcode/blob/main/CONTRIBUTING.md) dosyasıdır. Bu sayfa onun gezilebilir sürümüdür.
 

@@ -1,8 +1,23 @@
 # fcode Roadmap
 
-Status: latest release is v1.1.0 ([Releases](https://github.com/ftooling/fcode/releases)). The milestones below are upcoming work.
+Status: latest release is v1.2.0 ([Releases](https://github.com/ftooling/fcode/releases)). The milestones below are upcoming work.
 
 ---
+
+## v1.2.0: shipped
+
+Milestone: [v1.2.0](https://github.com/ftooling/fcode/milestone/2)
+
+Shipped highlights:
+
+- Repository `AGENTS.md` guidance loaded into sessions, with a session toggle ([#118](https://github.com/ftooling/fcode/issues/118)).
+- Remote pairing, device-key auth, and scope enforcement in the daemon, plus `fcode remote` CLI commands ([#125](https://github.com/ftooling/fcode/issues/125)).
+- Signed plugin catalog and `fcode packs` CLI.
+- `fcode doctor --fix` for guided local repairs ([#122](https://github.com/ftooling/fcode/issues/122)).
+- Provider setup sign-in, resilient provider requests, and `models.dev` catalog sync.
+- Faster MCP startup with cached manifests, non-blocking startup, and lazy reconnect ([#64](https://github.com/ftooling/fcode/issues/64)).
+- Hybrid memory search, tool timeouts, journaled tool calls, plugin lifecycle hooks, and skill discovery.
+- Desktop and website localization expansion with RTL/Persian coverage and a searchable provider catalog.
 
 ## v1.1.0: shipped
 
@@ -30,27 +45,6 @@ Open:
 
 - Website pages show the product with real pictures ([#163](https://github.com/ftooling/fcode/issues/163), [PR #165](https://github.com/ftooling/fcode/pull/165)).
 - Amazon Bedrock row overlaps the Anthropic row in Connect a provider ([#166](https://github.com/ftooling/fcode/issues/166)).
-
-## v1.2.0: next
-
-Milestone: [v1.2.0](https://github.com/ftooling/fcode/milestone/2)
-
-- Follow a project's `AGENTS.md` without granting permissions ([#118](https://github.com/ftooling/fcode/issues/118)).
-- Let the agent load enabled installed skills ([#119](https://github.com/ftooling/fcode/issues/119)).
-- Keep long sessions inside the model context window ([#120](https://github.com/ftooling/fcode/issues/120)).
-- Start sessions without waiting for offline MCP servers, use cached tool lists, and cover offline startup, reconnect, and disabled tools with mocked daemon tests ([#64](https://github.com/ftooling/fcode/issues/64)).
-- Review and edit the handoff summary before the new session starts, plus a CLI command, parent link, pre-compaction hint, and tests ([#62](https://github.com/ftooling/fcode/issues/62)).
-- Set spend caps in CLI, TUI, and Desktop, with a typed budget error and a soft warning before the hard stop ([#63](https://github.com/ftooling/fcode/issues/63)).
-- Install a plugin's programs together with the plugin ([#115](https://github.com/ftooling/fcode/issues/115)).
-- Import sessions from other coding agents ([#121](https://github.com/ftooling/fcode/issues/121)).
-- Sign in to remote MCP servers with OAuth ([#124](https://github.com/ftooling/fcode/issues/124)).
-- Ask to widen file access when the OS sandbox denies a command ([#61](https://github.com/ftooling/fcode/issues/61)).
-- Repair common problems with `fcode doctor --fix` ([#122](https://github.com/ftooling/fcode/issues/122)).
-- `.deb` and AppImage packages for Linux ([#123](https://github.com/ftooling/fcode/issues/123)).
-- Publish WinGet submission and AUR package ([#66](https://github.com/ftooling/fcode/issues/66)).
-- crates.io OIDC Trusted Publishing, MCP Registry `server.json`, and Zed ACP check ([#67](https://github.com/ftooling/fcode/issues/67)).
-
----
 
 ## v1.3.0: later
 

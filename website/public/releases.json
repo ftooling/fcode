@@ -2,6 +2,14 @@
   "schema_version": 1,
   "releases": [
     {
+      "tag": "v1.2.0",
+      "version": "1.2.0",
+      "name": "fcode v1.2.0",
+      "published_at": "2027-01-02T00:00:00Z",
+      "url": "https://github.com/ftooling/fcode/releases/tag/v1.2.0",
+      "notes": "### New Features\n\n* Repository `AGENTS.md` guidance is loaded into sessions, with a session toggle.\n* Remote pairing, device-key auth, and scope enforcement in the daemon, with SPAKE2 pairing, Ed25519 device keys, and `fcode remote` CLI commands.\n* Signed plugin catalog and `fcode packs` CLI.\n* `fcode doctor --fix` and `--yes` for guided local repairs.\n* Provider setup can sign in from `/connect`, with capped jittered backoff, retry status events, and attempt counts.\n* `models.dev` catalog sync CLI and scheduled workflow.\n* MCP startup uses cached manifests, non-blocking startup, and lazy reconnect.\n* Behavioral eval runner and shipped tool fidelity checks.\n* Memory search uses hybrid FTS5 and local trigram reranking.\n* Tools enforce a default timeout and record every tool call in the journal.\n* Plugin host UI extension points and plugin lifecycle hooks for vertical packs.\n* Engine workspace preflight checks and turn verification status.\n* Discovered skills are exposed through the `skills` tool.\n* Desktop and website localization expanded with RTL infrastructure, Persian locale coverage, and Persian tray/native dialog wiring.\n* Website adds a searchable `/providers` catalog directory.\n\n### Fixes & Security Hardening\n\n* Repeated `/handoff` keeps only the latest handoff summary in the child session prompt.\n* Daemon request paths encode session and resource ids safely.\n* `fcode desktop` includes `vite-env.d.ts` for clean CSS side-effect typechecks.\n* Remote daemon HTTP guard allows authenticated remote hosts.\n* Telemetry emits an allowlisted `install_channel` property.\n* TUI encodes `/attach` session ids and localizes attach messages.\n* Stale `write_file` overwrites are refused instead of clobbering newer content.\n* Plugin toggle, reload, and desktop plugin view behavior polished.\n* Plugin loader supports the `plugin/fcode-plugin.toml` subdirectory layout.\n* CLI clarifies pending plugin state, empty session lists, and the extensions hint.\n* Release and packaging metadata tightened with explicit prerelease handling and version parity checks.\n* CI adds a Gate aggregator job for skipped path-filtered matrices and faster Rust jobs.\n* Desktop settings and provider setup screenshots refreshed.\n* OpenAI-compatible provider SSE tool calls with empty arguments normalize to an empty JSON object.\n* Isolated workspace sessions use a sandbox-safe `CARGO_HOME` with native Win32 junctions, support custom cargo cache roots with `--ro`, and clean up worktree links.\n\n**Full Changelog**: https://github.com/ftooling/fcode/compare/v1.1.0...v1.2.0"
+    },
+    {
       "tag": "v1.1.0",
       "version": "1.1.0",
       "name": "fcode v1.1.0",

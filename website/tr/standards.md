@@ -5,7 +5,7 @@ tagline: "fcode'un izlediği protokoller ve biçimler, denetleyebileceğiniz sab
 
 # Açık Standartlar
 
-Durum: v1.1.0. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
+Durum: v1.2.0. fcode, sahibi olmadığı protokolleri konuşur. Bu sayfa, ağaçta gerçekte neyin sabitlendiğini kaydeder: crate sürümleri `Cargo.lock` dosyasından, protokol sürümleri müzakere kodundan gelir; böylece iddiayı kaynağa karşı denetleyebilirsiniz.
 
 ## Standartlara uygunluk
 
@@ -20,10 +20,10 @@ v1.0.6 çalıştırması `benchmarks/results.json` ve `benchmarks/harness-bench-
 
 ## Protokol yüzeyleri
 
-| Protokol | v1.1.0 içindeki sürüm | Giriş noktası |
+| Protokol | v1.2.0 içindeki sürüm | Giriş noktası |
 |---|---|---|
-| **MCP** (Model Context Protocol) | `rmcp` 3.14.0 ile müzakere edilir; `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` destekler | `fcode mcp serve`, `fcode mcp <COMMAND>` |
-| **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` ve `--protocol 2` | `fcode acp --protocol 1\|2` |
+| **MCP** (Model Context Protocol) | `rmcp` 3.17.0 ile müzakere edilir; `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` destekler | `fcode mcp serve`, `fcode mcp <COMMAND>` |
+| **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.10.0; `--protocol 1` ve `--protocol 2` | `fcode acp --protocol 1\|2` |
 | **HTTP + SSE** | loopback HTTP üzerinden JSON, yeniden oynatma ve canlı delta'lar için `text/event-stream` | `http://127.0.0.1:8899` |
 
 Asistan yanıtları, OpenAI uyumlu ya da Ollama sağlayıcısı SSE döndürdüğünde
@@ -36,7 +36,7 @@ istemci akan metni journal yanıtıyla uzlaştırır.
 
 ### MCP
 
-`crates/fcode-mcp`, `rmcp` 3.14.0 üzerine kurulu stdio aracılığıyla gerçek bir MCP sunucusudur. Protokol sürümü `initialize` sırasında müzakere edilir: rmcp, bildiği her istemci tercihini, `2026-07-28` dahil ve ona kadar kabul eder. Sunucu `serverInfo.name = fcode-mcp` ve crate sürümüne eşit `serverInfo.version` bildirir.
+`crates/fcode-mcp`, `rmcp` 3.17.0 üzerine kurulu stdio aracılığıyla gerçek bir MCP sunucusudur. Protokol sürümü `initialize` sırasında müzakere edilir: rmcp, bildiği her istemci tercihini, `2026-07-28` dahil ve ona kadar kabul eder. Sunucu `serverInfo.name = fcode-mcp` ve crate sürümüne eşit `serverInfo.version` bildirir.
 
 Sunucunun sundukları:
 
@@ -120,12 +120,12 @@ Journal yalnızca eklemelidir, dondurulmuş bellek anlık görüntülerine sahip
 | Crate | Sürüm | Neden burada |
 |---|---|---|
 | `jiff` | 1.x (`Cargo.lock` içinde `1.1.1`) | tüm tarih/saat işleri; `chrono` `deny.toml` tarafından yasaklanmış |
-| `rmcp` | 3.14.0 | MCP sunucusu, şema kilitleri, aynı kaynak doğrulaması |
+| `rmcp` | 3.17.0 | MCP sunucusu, şema kilitleri, aynı kaynak doğrulaması |
 | `gix` | 0.90.0 | depo okumaları ve worktree keşfi |
 | `ratatui` | 0.30.2 (`crossterm` 0.29) | TUI; DECSET 2026 senkronize çıktı |
 | `axum` | 0.8.9 | daemon HTTP (`http1`, `json`, `query`, `tokio` ötesinde varsayılan özellik yok) |
 | `reqwest` | 0.12.28 | rustls üzerinden sağlayıcı HTTP |
-| `tokio` | 1.54.2 | async çalışma zamanı |
+| `tokio` | 1.55.0 | async çalışma zamanı |
 | `utoipa` | 6.0.0 | daemon API'sinin OpenAPI açıklaması |
 | Tauri | 2.13.1 | masaüstü kabuğu |
 
@@ -150,5 +150,5 @@ grep -A1 '^name = "ratatui"' Cargo.lock
 grep -n chrono deny.toml
 
 # MCP protocol constants as compiled
-grep -rn 'V_2026_07_28' ~/.cargo/registry/src/*/rmcp-3.14.0/src/model.rs
+grep -rn 'V_2026_07_28' ~/.cargo/registry/src/*/rmcp-3.17.0/src/model.rs
 ```

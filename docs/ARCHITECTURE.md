@@ -1,6 +1,6 @@
 # fcode Architecture
 
-Status: v1.1.0. Covers capability routing, key pools, plugin runtime, automation
+Status: v1.2.0. Covers capability routing, key pools, plugin runtime, automation
 routines, telemetry, and full EN/TR i18n.
 Scope: the native Rust engine, provider runtime, swarm, clients, and security
 boundaries that exist in this repository.

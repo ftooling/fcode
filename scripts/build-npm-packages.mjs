@@ -446,16 +446,23 @@ function buildPlatformPackage(platform, version, archivePath, workDir, outRoot) 
       "",
     ].join("\n"),
   );
+  const mainManifest = JSON.parse(
+    readFileSync(path.join(root, "packaging", "npm", "main", "package.json"), "utf8"),
+  );
   const manifest = {
     name: packageName,
     version,
     description: `Native fcode programs for ${platform.id}.`,
-    license: "AGPL-3.0-or-later",
-    homepage: "https://ftooling.dev/fcode/",
-    repository: {
+    license: mainManifest.license || "AGPL-3.0-or-later",
+    homepage: mainManifest.homepage || "https://ftooling.dev/fcode/",
+    repository: mainManifest.repository || {
       type: "git",
-      url: "https://github.com/ftooling/fcode",
+      url: "git+https://github.com/ftooling/fcode.git",
     },
+    author: mainManifest.author,
+    bugs: mainManifest.bugs,
+    funding: mainManifest.funding,
+    keywords: mainManifest.keywords,
     os: [platform.os],
     cpu: [platform.cpu],
     main: "index.js",
