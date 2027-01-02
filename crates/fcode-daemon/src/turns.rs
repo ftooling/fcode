@@ -166,6 +166,8 @@ impl ReservedTurn {
                 step_count: 0,
                 attempts: 0,
                 usage: None,
+                verification_status: fcode_protocol::VerificationStatus::NotChecked,
+                verification_checks: Vec::new(),
             }),
             Err(error) => Err(Arc::new(error)),
         };

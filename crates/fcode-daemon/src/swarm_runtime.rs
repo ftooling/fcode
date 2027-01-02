@@ -203,6 +203,7 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                     TurnStop::Completed => "completed",
                     TurnStop::Paused => "paused",
                     TurnStop::Cancelled => "cancelled",
+                    TurnStop::Failed => "failed",
                 };
                 dispatch_subagent_end_hooks(
                     self.plugins.as_ref(),

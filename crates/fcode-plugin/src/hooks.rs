@@ -1115,11 +1115,13 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    #[cfg(unix)]
     struct SandboxHelperGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         _dir: tempfile::TempDir,
     }
 
+    #[cfg(unix)]
     impl Drop for SandboxHelperGuard {
         fn drop(&mut self) {
             *test_sandbox_helper_override()
@@ -1128,6 +1130,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn install_sandbox_helper_script() -> SandboxHelperGuard {
         let guard = sandbox_helper_lock()
             .lock()
