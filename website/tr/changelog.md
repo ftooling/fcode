@@ -19,10 +19,10 @@ sayfasında yaşar. Bu sayfa fcode v1.2.0 sürümünü yansıtır.
 ### Yeni özellikler
 
 - **Depo `AGENTS.md` rehberliği.** Oturumlar `AGENTS.md` dosyasındaki depo rehberliğini yükler; oturum bazında açılıp kapatılabilir.
-- **Uzak eşleme ve kapsamlı cihaz erişimi.** Daemon, SPAKE2 eşleme, Ed25519 cihaz anahtarları, kapsam zorlaması ve `fcode remote` CLI komutlarını destekler.
+- **Uzak eşleştirme ve yetki kapsamıyla sınırlı cihaz erişimi.** Daemon, SPAKE2 eşleme, Ed25519 cihaz anahtarları, kapsam zorlaması ve `fcode remote` CLI komutlarını destekler.
 - **İmzalı eklenti kataloğu ve `fcode packs`.** İncelenmiş dikey paketleri imzalı katalogdan kurun.
 - **`fcode doctor --fix`.** İsteğe bağlı `--yes` onay akışıyla yönlendirmeli yerel onarımlar.
-- **Sağlayıcı kurulumu oturum açma ve dayanıklı istekler.** `/connect` oturum açma akışlarını tamamlayabilir; sağlayıcı istekleri üst sınırli jitter'lı geri çekilme, yeniden deneme durum olayları ve deneme sayıları kullanır.
+- **Sağlayıcı kurulumu oturum açma ve dayanıklı istekler.** `/connect` oturum açma akışlarını tamamlayabilir; sağlayıcı istekleri üst sınırı olan jitter'lı geri çekilme, yeniden deneme durum olayları ve deneme sayıları kullanır.
 - **`models.dev` katalog eşitlemesi.** Bir eşitleme CLI'ı ve zamanlanmış iş akışı sağlayıcı model metadatasını güncel tutar.
 - **Daha hızlı ve daha güvenli MCP başlangıcı.** Başlangıç önbellekli manifestler, engellemeyen başlatma ve tembel yeniden bağlanma kullanır.
 - **Davranışsal değerlendirmeler ve araç doğruluk kontrolleri.** Eval koşucusu, gönderilen araç doğruluğu senaryolarını kapsar.

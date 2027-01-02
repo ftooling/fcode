@@ -27,8 +27,8 @@ The v1.0.6 run is recorded in `benchmarks/results.json` and
 
 | Protocol | Version in v1.2.0 | Entry point |
 |---|---|---|
-| **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.14.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
-| **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.9.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
+| **MCP** (Model Context Protocol) | negotiated by `rmcp` 3.17.0; supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28` | `fcode mcp serve`, `fcode mcp <COMMAND>` |
+| **ACP** (Agent Client Protocol) | `agent-client-protocol` 5.10.0; `--protocol 1` and `--protocol 2` | `fcode acp --protocol 1\|2` |
 | **HTTP + SSE** | JSON over loopback HTTP, `text/event-stream` for replay and live deltas | `http://127.0.0.1:8899` |
 
 Assistant replies stream token by token when an OpenAI-compatible or Ollama
@@ -41,7 +41,7 @@ journal reply.
 
 ### MCP
 
-`crates/fcode-mcp` is a real MCP server over stdio built on `rmcp` 3.14.0. The
+`crates/fcode-mcp` is a real MCP server over stdio built on `rmcp` 3.17.0. The
 protocol version is negotiated during `initialize`: rmcp accepts any client
 preference it knows, up to and including `2026-07-28`. The server reports
 `serverInfo.name = fcode-mcp` and `serverInfo.version` equal to the crate
@@ -171,12 +171,12 @@ journal (symlink aliases included), and IPC frames capped at 4 MiB.
 | Crate | Version | Why it is here |
 |---|---|---|
 | `jiff` | 1.x (`1.1.1` in `Cargo.lock`) | all date/time work; `chrono` is banned by `deny.toml` |
-| `rmcp` | 3.14.0 | MCP server, schema locks, same-origin validation |
+| `rmcp` | 3.17.0 | MCP server, schema locks, same-origin validation |
 | `gix` | 0.90.0 | repository reads and worktree discovery |
 | `ratatui` | 0.30.2 (`crossterm` 0.29) | TUI; DECSET 2026 synchronized output |
 | `axum` | 0.8.9 | daemon HTTP (no default features beyond `http1`, `json`, `query`, `tokio`) |
 | `reqwest` | 0.12.28 | provider HTTP over rustls |
-| `tokio` | 1.54.2 | async runtime |
+| `tokio` | 1.55.0 | async runtime |
 | `utoipa` | 6.0.0 | OpenAPI description of the daemon API |
 | Tauri | 2.13.1 | desktop shell |
 
@@ -203,5 +203,5 @@ grep -A1 '^name = "ratatui"' Cargo.lock
 grep -n chrono deny.toml
 
 # MCP protocol constants as compiled
-grep -rn 'V_2026_07_28' ~/.cargo/registry/src/*/rmcp-3.14.0/src/model.rs
+grep -rn 'V_2026_07_28' ~/.cargo/registry/src/*/rmcp-3.17.0/src/model.rs
 ```
