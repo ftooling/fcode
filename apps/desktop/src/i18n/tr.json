@@ -683,6 +683,7 @@
   "env.ssh": "SSH",
   "env.refresh": "Yenile",
   "chat.exploredSummary": "{files} dosya incelendi · {searches} arama yapıldı",
+  "chat.loadedSkillsSummary": "{count} beceri yüklendi",
   "chat.copyMessage": "Kopyala",
   "chat.copied": "Kopyalandı",
   "chat.editResend": "Düzenle ve yeniden gönder",
