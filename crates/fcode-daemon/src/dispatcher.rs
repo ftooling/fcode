@@ -2508,6 +2508,25 @@ pub(crate) fn sandboxed_command(
     workspace: &Path,
     allow_network: bool,
 ) -> Result<std::process::Command, CoreError> {
+    let requested_cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    sandboxed_command_for_cargo_home(
+        program,
+        args,
+        workspace,
+        allow_network,
+        requested_cargo_home.as_deref(),
+    )
+}
+
+pub(crate) fn sandboxed_command_for_cargo_home(
+    program: &str,
+    args: &[String],
+    workspace: &Path,
+    allow_network: bool,
+    requested_cargo_home: Option<&Path>,
+) -> Result<std::process::Command, CoreError> {
     // Shared resolution with the worktree git sandbox: the small
     // `fcode-sandbox` helper is preferred, the daemon binary is the fallback.
     let helper = fcode_winjob::sandbox_spec::resolve_sandbox_helper().ok_or_else(|| {
@@ -2517,6 +2536,9 @@ pub(crate) fn sandboxed_command(
     command.arg("sandbox-exec");
     if !allow_network {
         command.arg("--no-network");
+    }
+    for root in extra_read_only_cargo_cache_roots(workspace, requested_cargo_home) {
+        command.arg("--ro").arg(root);
     }
     command.arg(workspace).arg("--").arg(program).args(args);
     Ok(command)
@@ -2558,13 +2580,17 @@ fn ensure_scratch_gitignore(scratch: &Path) -> bool {
     let gitignore = scratch.join(".gitignore");
     match std::fs::symlink_metadata(&gitignore) {
         Ok(meta) => {
-            return !meta.file_type().is_symlink()
-                && meta.is_file()
-                && std::fs::read(&gitignore).ok().as_deref() == Some(b"*\n");
+            // Leave any existing .gitignore untouched, including custom rules.
+            return !meta.file_type().is_symlink() && meta.is_file();
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return false,
     }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp = scratch.join(format!(".gitignore.tmp.{}.{}", std::process::id(), unique));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2572,9 +2598,28 @@ fn ensure_scratch_gitignore(scratch: &Path) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o644);
     }
-    match options.open(&gitignore) {
+    let created = match options.open(&tmp) {
         Ok(mut file) => std::io::Write::write_all(&mut file, b"*\n").is_ok(),
         Err(_) => false,
+    };
+    if !created {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    match std::fs::hard_link(&tmp, &gitignore) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::symlink_metadata(&gitignore)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            false
+        }
     }
 }
 
@@ -2584,10 +2629,81 @@ fn ensure_workspace_scratch_dir(workspace: &Path) -> Option<PathBuf> {
         return None;
     }
     let scratch = ensure_real_subdir(workspace, fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME)?;
-    if !ensure_scratch_gitignore(&scratch) {
-        return None;
-    }
+    // Scratch directory safety is independent from .gitignore content/state.
+    let _ = ensure_scratch_gitignore(&scratch);
     Some(scratch)
+}
+
+fn canonicalize_strict_or_missing(path: &Path) -> Option<PathBuf> {
+    match dunce::canonicalize(path) {
+        Ok(canonical) => Some(canonical),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let components: Vec<std::path::Component<'_>> = path.components().collect();
+            for split in (0..=components.len()).rev() {
+                let trailing = &components[split..];
+                if trailing
+                    .iter()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                let ancestor: PathBuf = components[..split].iter().collect();
+                let ancestor = if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor.as_path()
+                };
+                match dunce::canonicalize(ancestor) {
+                    Ok(canonical_ancestor) => {
+                        let mut out = canonical_ancestor;
+                        for part in trailing {
+                            if let std::path::Component::Normal(name) = part {
+                                out.push(name);
+                            }
+                        }
+                        return Some(out);
+                    }
+                    Err(next_err) if next_err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn extra_read_only_cargo_cache_roots(
+    workspace: &Path,
+    requested_cargo_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(requested) = requested_cargo_home.filter(|path| !path.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let Some(canonical_workspace) = canonicalize_strict_or_missing(workspace) else {
+        return Vec::new();
+    };
+    let Some(canonical_requested) = canonicalize_strict_or_missing(requested) else {
+        return Vec::new();
+    };
+    if canonical_requested.starts_with(&canonical_workspace) {
+        return Vec::new();
+    }
+
+    let mut roots = Vec::new();
+    for relative in ["bin", "registry", "git/db", "git/checkouts"] {
+        let path = canonical_requested.join(relative);
+        let Some(meta) = std::fs::symlink_metadata(&path).ok() else {
+            continue;
+        };
+        if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(canonical) = canonicalize_strict_or_missing(&path) {
+            roots.push(canonical);
+        }
+    }
+    roots
 }
 
 /// Prepare an isolated `CARGO_HOME` under the workspace scratch directory.
@@ -2637,26 +2753,18 @@ fn isolated_cargo_home_for_workspace_with_base(
 ) -> Option<PathBuf> {
     let requested = requested.filter(|path| !path.as_os_str().is_empty());
     let real_home = real_home.filter(|path| !path.as_os_str().is_empty());
-    let canonical_workspace = dunce::canonicalize(workspace).ok();
+    let canonical_workspace = canonicalize_strict_or_missing(workspace);
 
     if let Some(path) = requested {
         let abs = absolutize_path(path, current_dir);
-        let canonical_abs = dunce::canonicalize(&abs).ok();
+        let canonical_abs = canonicalize_strict_or_missing(&abs);
         let contained = canonical_workspace.as_ref().is_some_and(|root| {
             canonical_abs
                 .as_ref()
-                .map(|candidate| candidate.starts_with(root))
-                .unwrap_or_else(|| {
-                    // A not-yet-created path inside the workspace is safe only
-                    // if it has no parent-traversal components.
-                    abs.starts_with(root)
-                        && !abs
-                            .components()
-                            .any(|part| matches!(part, std::path::Component::ParentDir))
-                })
+                .is_some_and(|candidate| candidate.starts_with(root))
         });
         if contained {
-            return Some(canonical_abs.unwrap_or(abs));
+            return canonical_abs;
         }
     }
 
@@ -2668,8 +2776,9 @@ fn isolated_cargo_home_for_workspace_with_base(
         let source = requested
             .map(|path| {
                 let abs = absolutize_path(path, current_dir);
-                dunce::canonicalize(&abs).unwrap_or(abs)
+                canonicalize_strict_or_missing(&abs)
             })
+            .and_then(|path| path)
             .or_else(|| real_home.map(|home| home.join(".cargo")));
         if let Some(source) = source {
             // Match the sandbox allowlist: registry and bin are allowlisted as
@@ -2714,12 +2823,12 @@ fn isolated_cargo_home_for_workspace_with_base(
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         let source = requested
             .map(|path| {
                 let abs = absolutize_path(path, current_dir);
-                dunce::canonicalize(&abs).unwrap_or(abs)
+                canonicalize_strict_or_missing(&abs)
             })
+            .and_then(|path| path)
             .or_else(|| real_home.map(|home| home.join(".cargo")));
         if let Some(source) = source {
             for name in ["registry", "bin"] {
@@ -2728,31 +2837,23 @@ fn isolated_cargo_home_for_workspace_with_base(
                 if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
                     continue;
                 }
-                if std::fs::symlink_metadata(&src).is_err() {
+                let meta = match std::fs::symlink_metadata(&src) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
                     continue;
                 }
-                if !src.is_dir() {
+                let Some(abs_src) = canonicalize_strict_or_missing(&src) else {
                     continue;
-                }
-                let abs_src = std::fs::canonicalize(&src).unwrap_or(src.clone());
-                let plain_src = windows_plain_path(&abs_src.display().to_string());
-                let plain_dst = windows_plain_path(&dst.display().to_string());
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(&plain_dst)
-                    .arg(&plain_src)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .creation_flags(0x0800_0000)
-                    .status();
-                if !status.as_ref().is_ok_and(|s| s.success()) {
+                };
+                if fcode_winjob::create_directory_junction(&dst, &abs_src).is_err() {
                     return None;
                 }
             }
 
             let git_src = source.join("git");
-            if git_src.is_dir() {
+            if git_src.is_dir() || git_src.is_symlink() {
                 let git_dst = ensure_real_subdir(&cargo_home, "git")?;
                 for name in ["db", "checkouts"] {
                     let src = git_src.join(name);
@@ -2760,25 +2861,17 @@ fn isolated_cargo_home_for_workspace_with_base(
                     if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
                         continue;
                     }
-                    if std::fs::symlink_metadata(&src).is_err() {
+                    let meta = match std::fs::symlink_metadata(&src) {
+                        Ok(meta) => meta,
+                        Err(_) => continue,
+                    };
+                    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
                         continue;
                     }
-                    if !src.is_dir() {
+                    let Some(abs_src) = canonicalize_strict_or_missing(&src) else {
                         continue;
-                    }
-                    let abs_src = std::fs::canonicalize(&src).unwrap_or(src.clone());
-                    let plain_src = windows_plain_path(&abs_src.display().to_string());
-                    let plain_dst = windows_plain_path(&dst.display().to_string());
-                    let status = std::process::Command::new("cmd")
-                        .args(["/C", "mklink", "/J"])
-                        .arg(&plain_dst)
-                        .arg(&plain_src)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .creation_flags(0x0800_0000)
-                        .status();
-                    if !status.as_ref().is_ok_and(|s| s.success()) {
+                    };
+                    if fcode_winjob::create_directory_junction(&dst, &abs_src).is_err() {
                         return None;
                     }
                 }
@@ -7222,6 +7315,168 @@ message = "blocked by policy"
             stdout.trim().is_empty(),
             "scratch preparation must not dirty git status, got:\n{stdout}"
         );
+    }
+
+    #[test]
+    fn isolated_cargo_home_preserves_custom_scratch_gitignore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        let scratch = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let gitignore = scratch.join(".gitignore");
+        let custom_rules = b"# custom rules\n*\n";
+        std::fs::write(&gitignore, custom_rules).expect("write custom gitignore");
+
+        let ensured = ensure_workspace_scratch_dir(&workspace).expect("scratch dir ensured");
+        assert_eq!(ensured, scratch);
+
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(fake_home.join(".cargo").join("registry")).expect("registry");
+        let cargo_home = isolated_cargo_home_for_workspace_with(&workspace, None, Some(&fake_home))
+            .expect("isolated cargo home");
+        assert_eq!(cargo_home, scratch.join("cargo-home"));
+        assert!(cargo_home.is_dir());
+
+        assert_eq!(
+            std::fs::read(&gitignore).expect("read gitignore"),
+            custom_rules.to_vec(),
+            "custom .gitignore bytes must remain unchanged"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_cargo_home_ampersand_workspace_creates_junctions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws&probe");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let real_home = dir.path().join("home");
+        let real_cargo = real_home.join(".cargo");
+        std::fs::create_dir_all(real_cargo.join("registry")).expect("registry");
+        std::fs::create_dir_all(real_cargo.join("bin")).expect("bin");
+        std::fs::create_dir_all(real_cargo.join("git").join("db")).expect("git db");
+        std::fs::create_dir_all(real_cargo.join("git").join("checkouts")).expect("git checkouts");
+
+        let cargo_home = isolated_cargo_home_for_workspace_with(&workspace, None, Some(&real_home))
+            .expect("cargo home");
+
+        for relative in ["registry", "bin", "git/db", "git/checkouts"] {
+            let link = cargo_home.join(relative);
+            let target = real_cargo.join(relative);
+            let meta = std::fs::symlink_metadata(&link).expect("junction metadata");
+            assert!(meta.is_dir(), "{relative} must be a directory");
+            assert!(
+                meta.file_type().is_symlink(),
+                "{relative} must be a reparse point junction"
+            );
+            std::fs::write(link.join("probe.txt"), b"junction-ok").expect("write through junction");
+            assert_eq!(
+                std::fs::read(target.join("probe.txt")).expect("read target probe"),
+                b"junction-ok"
+            );
+            std::fs::remove_file(link.join("probe.txt")).expect("remove target probe");
+        }
+        assert!(!cargo_home.join("config.toml").exists());
+        assert!(!cargo_home.join("credentials.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandboxed_cargo_home_exposes_only_cache_roots_under_landlock() {
+        if !fcode_tools::landlock_supported() {
+            eprintln!("skipping: landlock unsupported");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+
+        let custom_cargo = dir.path().join("custom-cargo");
+        std::fs::create_dir_all(custom_cargo.join("registry").join("cache"))
+            .expect("registry cache");
+        std::fs::write(
+            custom_cargo
+                .join("registry")
+                .join("cache")
+                .join("probe.txt"),
+            b"cache-probe-ok\n",
+        )
+        .expect("write probe");
+        std::fs::write(custom_cargo.join("config.toml"), "[net]\noffline = true\n")
+            .expect("write config");
+        std::fs::write(
+            custom_cargo.join("credentials.toml"),
+            "token = \"secret-token\"\n",
+        )
+        .expect("write credentials");
+
+        let isolated =
+            isolated_cargo_home_for_workspace_with(&workspace, Some(&custom_cargo), None)
+                .expect("isolated cargo home");
+
+        let run_cat = |target_expr: &str| {
+            let mut command: tokio::process::Command = sandboxed_command_for_cargo_home(
+                "sh",
+                &["-c".to_string(), format!("cat {target_expr}")],
+                &workspace,
+                false,
+                Some(&custom_cargo),
+            )
+            .expect("sandboxed command")
+            .into();
+            command.current_dir(&workspace);
+            sanitize_environment(&mut command, &workspace);
+            command
+                .env("CARGO_HOME", &isolated)
+                .env("isolated", &isolated)
+                .env("custom_cargo", &custom_cargo);
+            command
+        };
+
+        let probe_output = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_cat("\"$isolated/registry/cache/probe.txt\"").output(),
+        )
+        .await
+        .expect("probe cat should not hang")
+        .expect("spawn probe cat");
+        assert!(
+            probe_output.status.success(),
+            "reading cache through isolated CARGO_HOME must succeed.\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            probe_output.status,
+            String::from_utf8_lossy(&probe_output.stdout),
+            String::from_utf8_lossy(&probe_output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&probe_output.stdout),
+            "cache-probe-ok\n"
+        );
+
+        for sensitive in [
+            "\"$custom_cargo/config.toml\"",
+            "\"$custom_cargo/credentials.toml\"",
+        ] {
+            let output = tokio::time::timeout(Duration::from_secs(10), run_cat(sensitive).output())
+                .await
+                .expect("sensitive cat should not hang")
+                .expect("spawn sensitive cat");
+            assert!(
+                !output.status.success(),
+                "reading {sensitive} from custom CARGO_HOME must be denied by Landlock.\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stderr.contains("Permission denied")
+                    || stderr.contains("os error 13")
+                    || stdout.contains("Permission denied")
+                    || stdout.contains("os error 13"),
+                "denied read of {sensitive} must report EACCES.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
     }
 
     #[cfg(unix)]
