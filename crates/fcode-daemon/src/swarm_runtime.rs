@@ -26,6 +26,7 @@ pub struct EngineSwarmRunner {
     engine: SessionEngine,
     read_only: ReadOnlyRegistry,
     permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    plugins_json: PathBuf,
 }
 
 impl EngineSwarmRunner {
@@ -36,6 +37,7 @@ impl EngineSwarmRunner {
             engine,
             read_only,
             permissions: None,
+            plugins_json: crate::extensions::plugins_json_path(),
         }
     }
 
@@ -46,6 +48,13 @@ impl EngineSwarmRunner {
         permissions: Arc<crate::permission::PermissionRegistry>,
     ) -> Self {
         self.permissions = Some(permissions);
+        self
+    }
+
+    /// Override the `plugins.json` path used for the global instruction toggle.
+    #[must_use]
+    pub fn with_plugins_json(mut self, path: impl Into<PathBuf>) -> Self {
+        self.plugins_json = path.into();
         self
     }
 }
@@ -65,7 +74,12 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                 model: request.model.clone(),
                 title: Some(title),
                 prompt: None,
-                options: fcode_core::SessionOptions::default(),
+                options: fcode_core::SessionOptions {
+                    workspace_instructions: crate::extensions::default_workspace_instructions(
+                        &self.plugins_json,
+                    ),
+                    ..fcode_core::SessionOptions::default()
+                },
             })
             .await
             .map_err(|error| SwarmError::Agent(error.to_string()))?;
@@ -294,7 +308,36 @@ pub fn engine_for(
     worktrees: bool,
     cwd: &Path,
 ) -> Result<fcode_swarm::SwarmEngine, SwarmError> {
-    let mut runner = EngineSwarmRunner::new(engine, read_only);
+    engine_for_with_plugins(
+        engine,
+        hub,
+        read_only,
+        permissions,
+        config,
+        worktrees,
+        cwd,
+        &crate::extensions::plugins_json_path(),
+    )
+}
+
+/// Build a swarm engine using an explicit `plugins.json` path for the global
+/// instruction toggle.
+///
+/// # Errors
+///
+/// Never fails today; the signature keeps runtime construction explicit.
+#[allow(clippy::too_many_arguments)]
+pub fn engine_for_with_plugins(
+    engine: SessionEngine,
+    hub: fcode_swarm::SwarmHub,
+    read_only: ReadOnlyRegistry,
+    permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    config: fcode_swarm::SwarmConfig,
+    worktrees: bool,
+    cwd: &Path,
+    plugins_json: &Path,
+) -> Result<fcode_swarm::SwarmEngine, SwarmError> {
+    let mut runner = EngineSwarmRunner::new(engine, read_only).with_plugins_json(plugins_json);
     if let Some(permissions) = permissions {
         runner = runner.with_permissions(permissions);
     }

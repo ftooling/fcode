@@ -35,6 +35,26 @@ either skills folder; `/api/v1/skills` exposes the same operations. The TUI
 The description shown in listings comes from the front matter `description:`
 field, falling back to the first `# ` heading within the first 40 lines.
 
+The agent system prompt includes a concise catalog of enabled skills (name,
+scope, and a sanitized, length-capped description); disabled skills are left
+out. The catalog stops at 64 skills or a 6 KiB byte budget, whichever comes
+first, so enabled skills after that limit are omitted from the prompt. The
+`skill` tool takes a `name` argument: for a file-based skill it loads that
+skill's bounded `SKILL.md`, while the built-in `swarm` skill returns `/swarm
+<goal>` command guidance rather than loading a `SKILL.md`. The loader rejects
+unknown or disabled names, symlinked skill roots, skill directories, or
+`SKILL.md` files, and workspace skill roots or paths that resolve outside the
+canonicalized workspace; it does not reject every symlinked path component,
+such as a `.fcode` directory that points to another directory inside the
+workspace. Malformed, oversized, or non-UTF-8 files are reported as clear
+non-fatal tool errors. Workspace policy hard-deny rules apply to discovery, the
+prompt catalog, and `skill` loads: the standard workspace and global skill roots
+are exempt only from the built-in `.fcode` and `~/.config/fcode` directory deny
+patterns, while repository-configured hard-deny rules still block them. Loaded
+skill text is fenced as untrusted guidance only and never grants permissions or
+changes policy. The TUI and Desktop surface
+`skill` calls with dedicated grouping and target names.
+
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json
@@ -72,7 +92,7 @@ raw config and global/workspace folder actions.
 
 ```toml
 name = "release-notes"
-version = "1.0.6"
+version = "1.1.0"
 description = "Draft release notes from the journal"
 capabilities = ["process", "files"]
 
@@ -254,7 +274,7 @@ engine as the daemon:
 - The stdio server never writes protocol noise to stdout.
 
 ::: warning Runtime boundary
-v1.0.6 ships the MCP server, native presets, the schema lock, the SSRF guard,
+fcode ships the MCP server, native presets, the schema lock, the SSRF guard,
 the bridge contract, the per-session external MCP client over stdio,
 Streamable HTTP, and HTTP+SSE, and vertical MCP bridges that inherit the
 canonical session workspace `cwd`. External MCP tools are namespaced
@@ -344,7 +364,7 @@ at a time, and cooperative cancellation. Details in
   extensions talk to.
 - [Troubleshooting](Troubleshooting): MCP servers that will not start.
 
-## v1.0.6 vertical packs and declarative panels
+## Vertical packs and declarative panels
 
 `fcode-plugin.toml` v2 adds optional `[vertical]`, `[[modes]]`, and
 `[[ui_panels]]` sections while keeping v1 manifests valid. Vertical metadata

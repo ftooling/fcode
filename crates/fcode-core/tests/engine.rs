@@ -93,6 +93,45 @@ impl ModelBackend for FailingBackend {
     }
 }
 
+struct RetryingBackend;
+
+#[async_trait]
+impl ModelBackend for RetryingBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Ok(ModelReply {
+            text: "recovered".to_string(),
+            reasoning: None,
+            usage: None,
+            attempts: 2,
+        })
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        if let Some(sink) = retry {
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 1 });
+            sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 250,
+                reason: "rate limited (HTTP 429)".to_string(),
+            }));
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 2 });
+        }
+        Ok(ModelStep {
+            text: "recovered".to_string(),
+            reasoning: None,
+            usage: None,
+            calls: Vec::new(),
+            attempts: 2,
+        })
+    }
+}
+
 struct BlockingBackend {
     started: Arc<Notify>,
 }
@@ -106,6 +145,7 @@ impl ModelBackend for BlockingBackend {
             text: "never".into(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 }
@@ -120,6 +160,7 @@ fn reply(text: &str) -> ModelReply {
             reasoning_tokens: Some(1),
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -344,7 +385,7 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
     assert_eq!(outcome.assistant_text.as_deref(), Some("first answer"));
     let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
     assert_eq!(snapshot.summary.status, SessionStatus::Idle);
-    assert_eq!(snapshot.summary.last_seq, 4);
+    assert_eq!(snapshot.summary.last_seq, 5);
     let kinds: Vec<&str> = snapshot
         .events
         .iter()
@@ -356,6 +397,19 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
                 assert!(!model.is_empty());
                 "step"
             }
+            SessionEventKind::VerificationCompleted {
+                attempt,
+                max_attempts,
+                status,
+                checks,
+                ..
+            } => {
+                assert_eq!(*attempt, 1);
+                assert_eq!(*max_attempts, 1);
+                assert_eq!(*status, fcode_protocol::VerificationStatus::NotChecked);
+                assert!(checks.is_empty());
+                "verification"
+            }
             SessionEventKind::AssistantMessage { text, usage, .. } => {
                 assert_eq!(text, "first answer");
                 assert_eq!(usage.expect("usage").reasoning_tokens, Some(1));
@@ -364,7 +418,10 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
             _ => "other",
         })
         .collect();
-    assert_eq!(kinds, vec!["started", "user", "step", "assistant"]);
+    assert_eq!(
+        kinds,
+        vec!["started", "user", "step", "verification", "assistant"]
+    );
 
     let second = engine
         .submit_prompt(started.summary.id, "second prompt".into())
@@ -382,6 +439,50 @@ async fn session_lifecycle_journals_prompt_and_reply_with_history() {
         requests[1].history[1].reasoning.as_deref(),
         Some("reasoning")
     );
+}
+
+#[tokio::test]
+async fn turn_outcome_tracks_retry_attempts_and_journals_retry_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path(), Arc::new(RetryingBackend));
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "retry please".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(outcome.step_count, 1);
+    assert_eq!(outcome.attempts, 2);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    let retry = snapshot
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
+            SessionEventKind::ProviderRetry {
+                turn_id,
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => Some((*turn_id, *attempt, *max_attempts, *delay_ms, reason.clone())),
+            _ => None,
+        })
+        .expect("provider retry event");
+    assert_eq!(retry.0, outcome.turn_id);
+    assert_eq!(retry.1, 2);
+    assert_eq!(retry.2, 3);
+    assert_eq!(retry.3, 250);
+    assert_eq!(retry.4, "rate limited (HTTP 429)");
+
+    let step_attempts = snapshot.events.iter().find_map(|event| match &event.kind {
+        SessionEventKind::StepCompleted { attempts, .. } => Some(*attempts),
+        _ => None,
+    });
+    assert_eq!(step_attempts, Some(2));
 }
 
 #[tokio::test]
@@ -639,6 +740,7 @@ async fn oversized_backend_output_is_replaced_by_a_bounded_error_event() {
         text: "x".repeat(5 * 1024 * 1024),
         reasoning: None,
         usage: None,
+        attempts: 1,
     }]);
     let engine = engine(dir.path(), backend);
     let started = engine
@@ -703,6 +805,92 @@ async fn ending_a_session_while_a_turn_runs_keeps_session_ended_last() {
             SessionEventKind::TurnCancelled { .. }
         ),
         "a running turn must journal TurnCancelled before SessionEnded"
+    );
+}
+
+struct RetryWaitBackend {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl ModelBackend for RetryWaitBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "retry wait backend is driven by the engine".into(),
+        ))
+    }
+
+    async fn step_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelStep, CoreError> {
+        if let Some(sink) = retry {
+            sink(fcode_core::RetryEvent::AttemptStarted { attempt: 1 });
+            sink(fcode_core::RetryEvent::Wait(fcode_core::RetryNotice {
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 60_000,
+                reason: "rate limited (HTTP 429)".to_string(),
+            }));
+        }
+        self.started.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!("pending backend future never completes")
+    }
+}
+
+#[tokio::test]
+async fn ending_a_session_during_retry_wait_journals_cancellation_and_attempts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_gate = Arc::new(Notify::new());
+    let backend = Arc::new(RetryWaitBackend {
+        started: Arc::clone(&started_gate),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let running = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .submit_prompt(started.summary.id, "retrying".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_gate.notified())
+        .await
+        .expect("backend starts retry wait");
+    engine
+        .end_session(started.summary.id, EndReason::DaemonShutdown)
+        .expect("end");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("turn ends")
+        .expect("task")
+        .expect("outcome");
+    assert_eq!(outcome.stop, TurnStop::Cancelled);
+    assert_eq!(
+        outcome.attempts, 1,
+        "the started attempt counts even when cancelled during the retry wait"
+    );
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert!(matches!(
+        snapshot.events.last().expect("last").kind,
+        SessionEventKind::SessionEnded { .. }
+    ));
+    let before_end = snapshot
+        .events
+        .iter()
+        .rev()
+        .nth(1)
+        .expect("event before session end");
+    assert!(
+        matches!(before_end.kind, SessionEventKind::TurnCancelled { .. }),
+        "a retry-waiting turn must journal TurnCancelled before SessionEnded"
     );
 }
 
@@ -1252,12 +1440,14 @@ async fn default_tool_timeout_returns_failed_result_without_aborting_turn() {
                         arguments: serde_json::json!({}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after timeout".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1459,12 +1649,14 @@ async fn blocking_sync_tool_timeout_fires_on_schedule_and_turn_continues() {
                         arguments: serde_json::json!({}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "recovered after blocking timeout".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1592,6 +1784,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         arguments: serde_json::json!({"path": "README.md"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 ModelStep {
                     text: "final answer".to_string(),
@@ -1603,6 +1796,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                         cached_input_tokens: None,
                     }),
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -1652,6 +1846,10 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
                 assert_eq!(output, "tool output");
                 "completed"
             }
+            SessionEventKind::VerificationCompleted { status, .. } => {
+                assert_eq!(*status, fcode_protocol::VerificationStatus::NotChecked);
+                "verification"
+            }
             SessionEventKind::AssistantMessage { text, .. } => {
                 assert_eq!(text, "final answer");
                 "assistant"
@@ -1668,6 +1866,7 @@ async fn engine_owns_the_tool_loop_claim_dispatch_and_history() {
             "requested",
             "completed",
             "step",
+            "verification",
             "assistant"
         ]
     );
@@ -1706,6 +1905,7 @@ impl ModelBackend for LimitLoopBackend {
             text: "wrapped up at the step limit".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -1722,6 +1922,7 @@ impl ModelBackend for LimitLoopBackend {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })
     }
 }
@@ -1809,6 +2010,83 @@ async fn step_budget_pauses_cleanly_with_wrap_up_and_resumes() {
         .expect("resumed turn");
     assert_eq!(resumed.stop, TurnStop::Paused);
     assert_eq!(*backend.step_calls.lock().expect("step calls"), 8);
+}
+
+struct GovernorRejectedWrapUpBackend {
+    step_calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl ModelBackend for GovernorRejectedWrapUpBackend {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+        Err(CoreError::Backend(
+            "governor-rejected wrap-up must be driven by the engine".into(),
+        ))
+    }
+
+    async fn step(&self, _request: ModelRequest) -> Result<fcode_core::ModelStep, CoreError> {
+        let mut calls = self.step_calls.lock().expect("step calls");
+        *calls += 1;
+        Ok(fcode_core::ModelStep {
+            text: format!("working step {calls}"),
+            reasoning: None,
+            usage: None,
+            calls: vec![fcode_core::ModelToolCall {
+                provider_call_id: format!("call_{calls}"),
+                tool: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+                thought_signature: None,
+            }],
+            attempts: 1,
+        })
+    }
+
+    async fn complete_streaming_with_retry(
+        &self,
+        _request: ModelRequest,
+        _delta: Option<DeltaSink>,
+        _retry: Option<fcode_core::RetrySink>,
+    ) -> Result<ModelReply, CoreError> {
+        // A governor rejection happens before admission, so no attempt starts
+        // and no AttemptStarted event is reported.
+        Err(CoreError::Backend(
+            "provider `mock-provider` is rate limited".to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn wrap_up_governor_rejection_on_first_attempt_does_not_overcount() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(GovernorRejectedWrapUpBackend {
+        step_calls: Mutex::new(0),
+    });
+    let dispatcher = Arc::new(EchoDispatcher {
+        calls: Mutex::new(Vec::new()),
+    });
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("wrap-governor.sqlite3"),
+        backend.clone(),
+        Some(dispatcher),
+    )
+    .expect("engine");
+    engine.set_max_agent_steps(4);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+
+    let outcome = engine
+        .submit_prompt(started.summary.id, "keep reading".into())
+        .await
+        .expect("paused outcome");
+    assert_eq!(outcome.stop, TurnStop::Paused);
+    assert_eq!(outcome.step_count, 4);
+    assert_eq!(*backend.step_calls.lock().expect("step calls"), 4);
+    assert_eq!(
+        outcome.attempts, 4,
+        "a wrap-up attempt rejected before admission must not be counted"
+    );
 }
 
 #[tokio::test]
@@ -1939,6 +2217,7 @@ async fn cancelled_turn_closes_its_claimed_tool_during_stalled_bind() {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })),
     });
     let engine = SessionEngine::open_with_dispatcher(
@@ -2023,6 +2302,7 @@ async fn cancelled_turn_closes_its_claimed_tool_exactly_once() {
                 arguments: serde_json::json!({"path": "README.md"}),
                 thought_signature: None,
             }],
+            attempts: 1,
         })),
     });
     let engine = SessionEngine::open_with_dispatcher(
@@ -2164,12 +2444,14 @@ fn gate_engine(
                         arguments: serde_json::json!({"path": "src/lib.rs"}),
                         thought_signature: None,
                     }],
+                    attempts: 1,
                 },
                 fcode_core::ModelStep {
                     text: "final".to_string(),
                     reasoning: None,
                     usage: None,
                     calls: Vec::new(),
+                    attempts: 1,
                 },
             ]
             .into(),
@@ -2395,6 +2677,7 @@ fn usage_reply(text: &str, input_tokens: u64, output_tokens: u64) -> ModelReply 
             reasoning_tokens: None,
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -2424,6 +2707,7 @@ fn usage_step(
         } else {
             Vec::new()
         },
+        attempts: 1,
     }
 }
 
@@ -2707,6 +2991,7 @@ impl ModelBackend for StreamingBackend {
             text: "Hello".to_string(),
             reasoning: Some("think ".to_string()),
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -2731,6 +3016,7 @@ impl ModelBackend for StreamingBackend {
             reasoning: Some("think ".to_string()),
             usage: None,
             calls: Vec::new(),
+            attempts: 1,
         })
     }
 }
@@ -2904,6 +3190,7 @@ impl ModelBackend for AbortedStreamBackend {
             text: "never".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -3014,6 +3301,7 @@ impl ModelBackend for PartialStreamBackend {
             text: "never".to_string(),
             reasoning: None,
             usage: None,
+            attempts: 1,
         })
     }
 
@@ -3363,4 +3651,369 @@ fn open_still_refuses_a_journal_a_live_engine_holds() {
         "error should say what holds the journal and how to stop it: {error}"
     );
     drop(holder);
+}
+
+struct VerificationDispatcher {
+    results: Mutex<VecDeque<Result<fcode_protocol::VerificationCheckResult, CoreError>>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl VerificationDispatcher {
+    fn new(results: Vec<Result<fcode_protocol::VerificationCheckResult, CoreError>>) -> Arc<Self> {
+        Arc::new(Self {
+            results: Mutex::new(results.into()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("verification calls").clone()
+    }
+}
+
+#[async_trait]
+impl fcode_core::ToolDispatcher for VerificationDispatcher {
+    async fn dispatch(&self, _invocation: fcode_core::ToolInvocation) -> Result<String, CoreError> {
+        Ok("tool output".to_string())
+    }
+
+    async fn verify_check(
+        &self,
+        _session_id: SessionId,
+        _cwd: &std::path::Path,
+        _session_workspace_root: &std::path::Path,
+        spec: &fcode_protocol::VerificationCheckSpec,
+    ) -> Result<fcode_protocol::VerificationCheckResult, CoreError> {
+        self.calls.lock().expect("calls").push(spec.name.clone());
+        self.results
+            .lock()
+            .expect("results")
+            .pop_front()
+            .unwrap_or_else(|| Err(CoreError::Backend("no scripted verification".into())))
+    }
+}
+
+fn verification_result(
+    passed: bool,
+    exit_code: Option<i32>,
+    output: &str,
+) -> fcode_protocol::VerificationCheckResult {
+    fcode_protocol::VerificationCheckResult {
+        name: "placeholder".to_string(),
+        program: "placeholder".to_string(),
+        args: Vec::new(),
+        passed,
+        exit_code,
+        duration_ms: 7,
+        timed_out: false,
+        output: output.to_string(),
+    }
+}
+
+fn final_step(text: &str) -> fcode_core::ModelStep {
+    fcode_core::ModelStep {
+        text: text.to_string(),
+        reasoning: None,
+        usage: None,
+        calls: Vec::new(),
+        attempts: 1,
+    }
+}
+
+#[tokio::test]
+async fn turn_without_checks_is_not_checked_never_passed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("finished")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let engine = engine(dir.path(), backend);
+    let started = engine
+        .start_session(request(dir.path()))
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "do the task".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::NotChecked
+    );
+    assert_ne!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Passed
+    );
+    assert!(outcome.verification_checks.is_empty());
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(
+        snapshot.summary.verification_status,
+        fcode_protocol::VerificationStatus::NotChecked
+    );
+    assert!(snapshot.summary.verification_checks.is_empty());
+    let verification_events = snapshot
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::VerificationCompleted {
+                attempt,
+                max_attempts,
+                status,
+                checks,
+                ..
+            } => Some((*attempt, *max_attempts, *status, checks.len())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        verification_events,
+        vec![(1, 1, fcode_protocol::VerificationStatus::NotChecked, 0)]
+    );
+}
+
+#[tokio::test]
+async fn passing_check_completes_turn_and_records_bounded_result() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("done")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = VerificationDispatcher::new(vec![Ok(verification_result(
+        true,
+        Some(0),
+        "all tests passed",
+    ))]);
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("verification-pass.sqlite3"),
+        backend,
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(StartSessionRequest {
+            cwd: dir.path().display().to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("verification".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions {
+                verification_checks: vec![fcode_protocol::VerificationCheckSpec {
+                    name: "tests".to_string(),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    timeout_ms: None,
+                    output_cap: None,
+                }],
+                verification_max_retries: Some(0),
+                ..fcode_core::SessionOptions::default()
+            },
+        })
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run checks".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Completed);
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Passed
+    );
+    assert_eq!(outcome.verification_checks.len(), 1);
+    let check = &outcome.verification_checks[0];
+    assert_eq!(check.name, "tests");
+    assert_eq!(check.program, "cargo");
+    assert_eq!(check.args, vec!["test".to_string()]);
+    assert!(check.passed);
+    assert_eq!(check.exit_code, Some(0));
+    assert_eq!(check.output, "all tests passed");
+    assert_eq!(dispatcher.calls(), vec!["tests".to_string()]);
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(
+        snapshot.summary.verification_status,
+        fcode_protocol::VerificationStatus::Passed
+    );
+    assert_eq!(
+        snapshot.summary.verification_checks,
+        outcome.verification_checks
+    );
+    assert!(snapshot.events.iter().any(|event| matches!(
+        &event.kind,
+        SessionEventKind::VerificationCompleted {
+            attempt: 1,
+            max_attempts: 1,
+            status: fcode_protocol::VerificationStatus::Passed,
+            checks,
+            ..
+        } if checks.len() == 1 && checks[0].passed
+    )));
+}
+
+#[tokio::test]
+async fn failed_check_feeds_back_retries_then_fails_after_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("first attempt"), final_step("second attempt")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = VerificationDispatcher::new(vec![
+        Ok(verification_result(false, Some(101), "first failure")),
+        Ok(verification_result(false, Some(101), "second failure")),
+    ]);
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("verification-fail.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(StartSessionRequest {
+            cwd: dir.path().display().to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("verification".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions {
+                verification_checks: vec![fcode_protocol::VerificationCheckSpec {
+                    name: "tests".to_string(),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    timeout_ms: None,
+                    output_cap: None,
+                }],
+                verification_max_retries: Some(1),
+                ..fcode_core::SessionOptions::default()
+            },
+        })
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run checks".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Failed);
+    assert_eq!(outcome.assistant_text.as_deref(), Some("second attempt"));
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Failed
+    );
+    assert_eq!(outcome.verification_checks.len(), 1);
+    assert!(!outcome.verification_checks[0].passed);
+    assert_eq!(outcome.verification_checks[0].output, "second failure");
+    assert_eq!(
+        dispatcher.calls(),
+        vec!["tests".to_string(), "tests".to_string()]
+    );
+
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "one retry after the failed first attempt"
+    );
+    let feedback = requests[1]
+        .tool_context
+        .iter()
+        .find(|turn| turn.role == ModelRole::User)
+        .expect("failed check feedback");
+    assert!(
+        feedback
+            .text
+            .contains("Verification checks failed on attempt 1 of 2"),
+        "unexpected feedback: {}",
+        feedback.text
+    );
+    assert!(feedback.text.contains("first failure"));
+
+    let snapshot = engine.snapshot(started.summary.id).expect("snapshot");
+    assert_eq!(snapshot.summary.status, SessionStatus::Idle);
+    assert_eq!(
+        snapshot.summary.verification_status,
+        fcode_protocol::VerificationStatus::Failed
+    );
+    assert_eq!(
+        snapshot.summary.verification_checks,
+        outcome.verification_checks
+    );
+    let attempts = snapshot
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::VerificationCompleted {
+                attempt,
+                max_attempts,
+                status,
+                ..
+            } => Some((*attempt, *max_attempts, *status)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attempts,
+        vec![
+            (1, 2, fcode_protocol::VerificationStatus::Failed),
+            (2, 2, fcode_protocol::VerificationStatus::Failed),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn denied_verification_check_does_not_trigger_model_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(ToolStepBackend {
+        steps: Mutex::new(vec![final_step("first attempt"), final_step("second attempt")].into()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let dispatcher = VerificationDispatcher::new(vec![Err(CoreError::ToolPolicyDenied(
+        fcode_core::ToolPolicyDenied::new(
+            "verify_check",
+            "verification checks require swarm-auto permission",
+        ),
+    ))]);
+    let engine = SessionEngine::open_with_dispatcher(
+        dir.path().join("verification-denied.sqlite3"),
+        backend.clone(),
+        Some(dispatcher.clone()),
+    )
+    .expect("engine");
+    let started = engine
+        .start_session(StartSessionRequest {
+            cwd: dir.path().display().to_string(),
+            model: "mock-alpha/model-fast".to_string(),
+            title: Some("verification".to_string()),
+            prompt: None,
+            options: fcode_core::SessionOptions {
+                verification_checks: vec![fcode_protocol::VerificationCheckSpec {
+                    name: "tests".to_string(),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    timeout_ms: None,
+                    output_cap: None,
+                }],
+                verification_max_retries: Some(2),
+                ..fcode_core::SessionOptions::default()
+            },
+        })
+        .await
+        .expect("start");
+    let outcome = engine
+        .submit_prompt(started.summary.id, "run checks".into())
+        .await
+        .expect("prompt");
+    assert_eq!(outcome.stop, TurnStop::Failed);
+    assert_eq!(
+        outcome.verification_status,
+        fcode_protocol::VerificationStatus::Failed
+    );
+    assert_eq!(dispatcher.calls(), vec!["tests".to_string()]);
+    let requests = backend.requests.lock().expect("requests").clone();
+    assert_eq!(requests.len(), 1, "policy denial must not trigger a retry");
+    assert!(
+        outcome.verification_checks[0]
+            .output
+            .contains("tool policy denied"),
+        "unexpected output: {}",
+        outcome.verification_checks[0].output
+    );
 }

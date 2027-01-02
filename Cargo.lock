@@ -892,6 +892,7 @@ dependencies = [
  "fcode-winjob",
  "fs2",
  "futures",
+ "getrandom 0.4.4",
  "gix",
  "glob",
  "http-body-util",
@@ -927,6 +928,7 @@ dependencies = [
  "futures",
  "gix",
  "jiff 1.1.1",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -941,6 +943,7 @@ name = "fcode-eval"
 version = "1.1.0"
 dependencies = [
  "axum",
+ "fcode-cli",
  "jiff 1.1.1",
  "reqwest",
  "serde_json",

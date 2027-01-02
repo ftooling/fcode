@@ -17,6 +17,16 @@ export interface ToolView {
   ok?: boolean;
   output: string;
 }
+export interface VerificationCheckView {
+  name: string;
+  program: string;
+  args: string[];
+  passed: boolean;
+  exitCode?: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  output: string;
+}
 export interface MessageImageView {
   name?: string;
   mimeType?: string;
@@ -315,6 +325,10 @@ export interface UiState {
   /** Cumulative journal-reconstructed spend of the active session, when known. */
   sessionSpend: SessionSpendView | null;
   sessionStatus: string;
+  /** Verification state of the latest turn: not_checked, passed, or failed. */
+  verificationStatus: string;
+  /** Bounded verification check outcomes from the latest attempt. */
+  verificationChecks: VerificationCheckView[];
   title: string;
   model: string;
   models: Json[];
@@ -383,7 +397,7 @@ export interface UiState {
   diagnosticsEnabled: boolean;
   maxAgentSteps: number;
   updateCheckEnabled: boolean;
-  updateChannel: "stable" | "rc";
+  updateChannel: "stable" | "preview" | "rc";
   updateAutoDownload: boolean;
   onboardingCompleted: boolean;
   updateStatus: UpdateStatus | null;
@@ -435,6 +449,14 @@ export interface UiState {
   activeVerticalMode: Json | null;
   /** Cached declarative panel payloads keyed by panel id. */
   verticalPanelData: Record<string, { data?: Json; error?: string; loading?: boolean }>;
+  /** Evaluated status pills for the active vertical pack. */
+  verticalStatusPills: Json[];
+  /** Fail-closed status pill payload error for the active vertical pack. */
+  verticalStatusPillsError: string;
+  /** Pack-scoped settings entries for the active vertical pack. */
+  verticalSettings: Json[];
+  /** Fail-closed settings payload error for the active vertical pack. */
+  verticalSettingsError: string;
   /** Per-session notes for the active session. */
   sessionNotes: Json[];
   /** Last per-session notes load error, when present. */

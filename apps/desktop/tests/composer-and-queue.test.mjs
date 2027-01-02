@@ -283,6 +283,7 @@ test("loadWorkspaces prunes legacy temp entries from storage", () => {
 // --- Queue actions -----------------------------------------------------------
 
 let promptElement = null;
+let nextSessionSnapshot = {};
 const apiCalls = [];
 const toasts = [];
 const systemNotes = [];
@@ -305,8 +306,11 @@ const hooks = {
 
 const sessionActions = loadTsModule("src/state/actions-session.ts", {
   "../api/client": {
-    apiGet: async (path) =>
-      path.includes("/events") ? { events: [] } : {},
+    apiGet: async (path) => {
+      if (path.includes("/events")) return { events: [] };
+      if (path.endsWith("/spend")) return {};
+      return nextSessionSnapshot;
+    },
     apiPost: async (path, body) => {
       apiCalls.push({ path, body });
       return {};
@@ -322,6 +326,29 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     formatId: (value) => String(value),
     humanStatus: (value) => String(value),
     modelWithEffort: (model) => model,
+    normalizeVerificationStatus: (value) => {
+      const status = String(value ?? "").trim().toLowerCase();
+      if (status === "passed" || status === "pass") return "passed";
+      if (status === "failed" || status === "fail" || status === "failure") return "failed";
+      return "not_checked";
+    },
+    parseVerificationChecks: (raw) =>
+      Array.isArray(raw)
+        ? raw.map((item) => {
+            const check = item ?? {};
+            const exitCode = check.exit_code ?? check.exitCode;
+            return {
+              name: String(check.name ?? "check"),
+              program: String(check.program ?? ""),
+              args: Array.isArray(check.args) ? check.args.map(String) : [],
+              passed: Boolean(check.passed),
+              exitCode: exitCode == null ? null : Number(exitCode),
+              durationMs: Number(check.duration_ms ?? check.durationMs ?? 0),
+              timedOut: Boolean(check.timed_out ?? check.timedOut),
+              output: String(check.output ?? ""),
+            };
+          })
+        : [],
     statusClass: () => "",
     workspaceName: (path) => String(path).split(/[\\/]/).filter(Boolean).pop() ?? "",
   },
@@ -357,6 +384,10 @@ const sessionActions = loadTsModule("src/state/actions-session.ts", {
     loadSessionNotes: async () => {},
     loadSessionVertical: async () => {},
     loadVerticalPanels: async () => {},
+    loadVerticalSettings: async () => {},
+    loadVerticalStatusPills: async () => {},
+    runVerticalGuidedAction: async () => false,
+    saveVerticalSettings: async () => false,
   },
 });
 
@@ -365,6 +396,7 @@ function resetState() {
   toasts.length = 0;
   systemNotes.length = 0;
   promptElement = null;
+  nextSessionSnapshot = {};
   Object.assign(store.state, {
     session: "session-1",
     sessionStatus: "idle",
@@ -376,6 +408,8 @@ function resetState() {
     lastSeq: 0,
     title: "test",
     cwd: "/home/user/work/project",
+    verificationStatus: "not_checked",
+    verificationChecks: [],
     queuedPrompts: [],
     queuedPrompt: null,
   });
@@ -409,6 +443,27 @@ test("sendQueuedNow steers and cancels an active turn", async () => {
   const cancelsBefore = apiCalls.filter((call) => call.path.endsWith("/cancel")).length;
   await sessionActions.sendQueuedNow("q2");
   assert.equal(apiCalls.filter((call) => call.path.endsWith("/cancel")).length, cancelsBefore);
+});
+
+test("notice events render as system notes", () => {
+  resetState();
+  sessionActions.applyEvents([
+    {
+      seq: 1,
+      kind: {
+        type: "notice",
+        data: { text: "workspace instruction file `AGENTS.md` was truncated" },
+      },
+    },
+  ]);
+  assert.deepEqual(systemNotes, [
+    "workspace instruction file `AGENTS.md` was truncated",
+  ]);
+  resetState();
+  sessionActions.applyEvents([
+    { seq: 1, kind: { type: "notice", data: { text: "   " } } },
+  ]);
+  assert.deepEqual(systemNotes, [], "blank notices must not render");
 });
 
 test("same-model events never add a fake model switched system note", () => {
@@ -450,6 +505,117 @@ test("spend cap failures render localized messages with both amounts", () => {
   const last = store.state.messages.at(-1);
   assert.equal(last.role, "error");
   assert.equal(last.text, localized, "journal error events render localized");
+});
+
+test("verification_completed updates reducer state and keeps the streamed answer last", () => {
+  resetState();
+  store.state.messages.push(
+    { role: "user", text: "run checks", tools: [] },
+    { role: "assistant", text: "partial", tools: [], streaming: true },
+  );
+  sessionActions.applyEvents([
+    {
+      seq: 1,
+      kind: {
+        type: "verification_completed",
+        data: {
+          turn_id: "t1",
+          attempt: 1,
+          max_attempts: 2,
+          status: "failed",
+          checks: [
+            {
+              name: "tests",
+              program: "cargo",
+              args: ["test"],
+              passed: false,
+              exit_code: 101,
+              duration_ms: 1250,
+              output: "test failed",
+            },
+          ],
+        },
+      },
+    },
+    {
+      seq: 2,
+      kind: {
+        type: "assistant_message",
+        data: { turn_id: "t1", text: "final answer", model: "mock/model" },
+      },
+    },
+  ]);
+  assert.equal(store.state.verificationStatus, "failed");
+  assert.equal(store.state.verificationChecks.length, 1);
+  assert.equal(store.state.verificationChecks[0].durationMs, 1250);
+  assert.equal(store.state.verificationChecks[0].exitCode, 101);
+  assert.equal(store.state.verificationChecks[0].timedOut, false);
+  assert.deepEqual(
+    store.state.messages.map((message) => message.role),
+    ["user", "system", "assistant"],
+  );
+  const note = store.state.messages[1].text;
+  assert.match(note, /Verification · verification failed \(1\/2\)/);
+  assert.match(note, /✗ tests · cargo test \(1250 ms\)/);
+  assert.match(note, /test failed/);
+  const answers = store.state.messages.filter((message) => message.role === "assistant");
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].text, "final answer");
+  assert.equal(answers[0].streaming, undefined);
+});
+
+test("loadSessionSummary ignores verification fields from an older summary", async () => {
+  resetState();
+  store.state.lastSeq = 11;
+  nextSessionSnapshot = {
+    summary: {
+      id: "session-1",
+      last_seq: 10,
+      status: "idle",
+      verification_status: "passed",
+      verification_checks: [
+        { name: "tests", program: "cargo", passed: true, duration_ms: 8 },
+      ],
+    },
+  };
+  await sessionActions.loadSessionSummary();
+  assert.equal(store.state.verificationStatus, "not_checked");
+  assert.deepEqual(store.state.verificationChecks, []);
+  nextSessionSnapshot = {
+    summary: {
+      id: "session-1",
+      last_seq: 12,
+      status: "idle",
+      verification_status: "passed",
+      verification_checks: [
+        { name: "tests", program: "cargo", passed: true, duration_ms: 8 },
+      ],
+    },
+  };
+  await sessionActions.loadSessionSummary();
+  assert.equal(store.state.verificationStatus, "passed");
+  assert.equal(store.state.verificationChecks.length, 1);
+  assert.equal(store.state.verificationChecks[0].durationMs, 8);
+});
+
+test("loadSessionSummary clears stale verification checks when summary omits the list", async () => {
+  resetState();
+  store.state.lastSeq = 11;
+  store.state.verificationStatus = "failed";
+  store.state.verificationChecks = [
+    { name: "stale", program: "cargo", args: [], passed: false, durationMs: 9, exitCode: 1, timedOut: false, output: "old" },
+  ];
+  nextSessionSnapshot = {
+    summary: {
+      id: "session-1",
+      last_seq: 12,
+      status: "idle",
+      verification_status: "not_checked",
+    },
+  };
+  await sessionActions.loadSessionSummary();
+  assert.equal(store.state.verificationStatus, "not_checked");
+  assert.deepEqual(store.state.verificationChecks, []);
 });
 
 test("addImageAttachment enforces caps, dimensions, mime and duplicates", () => {

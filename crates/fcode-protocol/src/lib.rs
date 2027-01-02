@@ -18,6 +18,7 @@ pub mod paths;
 pub mod profile;
 mod schema;
 pub mod session;
+pub mod verification;
 
 pub use error::{ErrorCode, ProtocolError};
 pub use event::{
@@ -32,6 +33,13 @@ pub use ipc::{
 };
 pub use paths::{config_dir, data_dir, normalize_display_path};
 pub use session::{SessionSnapshot, SessionStatus, SessionSummary};
+pub use verification::{
+    DEFAULT_VERIFICATION_MAX_RETRIES, DEFAULT_VERIFICATION_OUTPUT_CAP,
+    DEFAULT_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_CHECKS, MAX_VERIFICATION_MAX_RETRIES,
+    MAX_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_TIMEOUT_MS, MIN_VERIFICATION_OUTPUT_CAP,
+    MIN_VERIFICATION_TIMEOUT_MS, VerificationCheckResult, VerificationCheckSpec,
+    VerificationStatus,
+};
 
 /// The protocol version advertised by this workspace.
 pub const PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");

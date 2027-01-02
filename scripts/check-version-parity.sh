@@ -29,6 +29,14 @@ if [ -z "$version" ]; then
 fi
 echo "canonical version: $version"
 
+is_prerelease_version() {
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'
+}
+
+is_stable_version() {
+  printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
 check_eq() {
   local label="$1" actual="$2" expected="$3"
   if [ "$actual" != "$expected" ]; then
@@ -79,6 +87,51 @@ const RUNTIME_REQUIREMENT_BEFORE_RE = new RegExp(
   'i',
 );
 const TOKEN_DELIMITERS = /[\s"'\x60<>()\[\]{}]/;
+const THIRD_PARTY_TOOL_PATTERN =
+  'opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue|jcode|goose|crush|pi|t3code|t3|dsh|deepseek\\s+harness';
+// Competitor names may be namespaced, as in `vendor/opencode`.
+const THIRD_PARTY_TOOL_NAME_PATTERN = `(?:${THIRD_PARTY_TOOL_PATTERN}|[A-Za-z0-9_.-]+/(?:${THIRD_PARTY_TOOL_PATTERN}))`;
+const THIRD_PARTY_TOOL_NAME_ONLY_RE = new RegExp(
+  `^(?:${THIRD_PARTY_TOOL_NAME_PATTERN})$`,
+  'i',
+);
+const THIRD_PARTY_NAME_TAIL_RE = new RegExp(
+  '(?:^|[^0-9A-Za-z_.-])`?' + THIRD_PARTY_TOOL_NAME_PATTERN + '`?$',
+  'i',
+);
+const THIRD_PARTY_ALIAS_TAIL_RE = /`([^`]+)`\)$/;
+
+function isThirdPartyToolName(name) {
+  return THIRD_PARTY_TOOL_NAME_ONLY_RE.test(name);
+}
+
+// True when a backtick-wrapped alias at the end of text is a competitor name.
+function endsWithThirdPartyAliasReference(text) {
+  const aliasMatch = THIRD_PARTY_ALIAS_TAIL_RE.exec(text);
+  if (!aliasMatch || !isThirdPartyToolName(aliasMatch[1])) return false;
+  const before = text.slice(0, aliasMatch.index);
+  return /(?:^|[^0-9A-Za-z_.-])$/.test(before);
+}
+
+// True when text ends with a third-party competitor reference. A closing
+// parenthesis is only accepted for an explicitly backtick-wrapped alias.
+function endsWithThirdPartyReference(text) {
+  if (endsWithThirdPartyAliasReference(text)) return true;
+  return THIRD_PARTY_NAME_TAIL_RE.test(text);
+}
+
+function isThirdPartyPrefix(prefix) {
+  let text = prefix.replace(/\s+$/, '');
+  // A trailing "(" is allowed, as in "`sqlite-vec` (v0.1.9)".
+  if (text.endsWith('(')) {
+    text = text.slice(0, -1).replace(/\s+$/, '');
+  }
+  return endsWithThirdPartyReference(text);
+}
+
+function isThirdPartyPreviousLine(previousLine) {
+  return endsWithThirdPartyReference(previousLine.replace(/\s+$/, ''));
+}
 
 function fail(message) {
   console.error(`VERSION_PARITY_FAIL: ${message}`);
@@ -387,11 +440,7 @@ function scanClaims(file, text, options = {}) {
       if (before.endsWith('harness-bench-')) continue;
 
       const immediatePrefix = before;
-      if (
-        /(?:opencode|sqlite-vec|claude(?:-code)?|codex(?:-cli)?|gemini(?:-cli)?|aider|continue)`?\s*\(?\s*$/i.test(
-          immediatePrefix,
-        )
-      ) {
+      if (isThirdPartyPrefix(immediatePrefix)) {
         continue;
       }
 
@@ -399,7 +448,7 @@ function scanClaims(file, text, options = {}) {
         isBenchmarkPage &&
         before.trim() === '' &&
         /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[.,)]|\s)/.test(line.trim()) &&
-        /(?:opencode|sqlite-vec)/i.test(previousLine)
+        isThirdPartyPreviousLine(previousLine)
       ) {
         continue;
       }
@@ -586,8 +635,20 @@ check_eq "website/package.json .version" "$pkg_version" "$version"
 echo "Checking website/public/releases.json top release..."
 release_version="$(json_string_field website/public/releases.json 'd => d.releases && d.releases[0] && d.releases[0].version' 'website/public/releases.json releases[0].version')"
 release_tag="$(json_string_field website/public/releases.json 'd => d.releases && d.releases[0] && d.releases[0].tag' 'website/public/releases.json releases[0].tag')"
-check_eq "website/public/releases.json releases[0].version" "$release_version" "$version"
-check_eq "website/public/releases.json releases[0].tag" "$release_tag" "v$version"
+# Prerelease workspace versions are not published as the public current
+# release, so the public site stays on the latest stable release.
+public_version="$version"
+if is_prerelease_version "$version"; then
+  public_version="$release_version"
+  if [ "$release_version" != "$version" ] && ! is_stable_version "$release_version"; then
+    echo "VERSION_PARITY_FAIL: prerelease workspace must keep website/public/releases.json on a stable release or the workspace version (found '$release_version')" >&2
+    fail=1
+  fi
+  check_eq "website/public/releases.json releases[0].tag" "$release_tag" "v$release_version"
+else
+  check_eq "website/public/releases.json releases[0].version" "$release_version" "$version"
+  check_eq "website/public/releases.json releases[0].tag" "$release_tag" "v$version"
+fi
 
 check_dist=0
 while [ "$#" -gt 0 ]; do
@@ -608,12 +669,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 echo "Checking website components and pages for current-release references..."
-if ! node_parity components "$version" \
+if ! node_parity components "$public_version" \
   website/.vitepress/theme/HomePage.vue \
   website/.vitepress/theme/SiteHeader.vue; then
   fail=1
 fi
-if ! node_parity pages "$version" website/.vitepress/pages.ts; then
+if ! node_parity pages "$public_version" website/.vitepress/pages.ts; then
   fail=1
 fi
 
@@ -638,7 +699,7 @@ check_changelog_heading() {
     return
   fi
   heading="${heading#\#\# v}"
-  check_eq "$file top release heading" "$heading" "$version"
+  check_eq "$file top release heading" "$heading" "$public_version"
 }
 
 check_changelog_heading website/changelog.md
@@ -648,7 +709,7 @@ check_dist_llms_file() {
   local file="$1"
   local kind="$2"
   echo "Checking generated $file current-release references..."
-  if ! node_parity llms "$version" "$kind" "$file"; then
+  if ! node_parity llms "$public_version" "$kind" "$file"; then
     fail=1
   fi
 }
@@ -659,7 +720,7 @@ if [ "$check_dist" -eq 1 ]; then
 fi
 
 echo "Checking docs and site copy for stale or mismatched current-version claims..."
-if ! node_parity claims "$version" \
+if ! node_parity claims "$public_version" \
   docs/USE_CASES.md \
   README.md \
   README.tr.md \
@@ -675,11 +736,11 @@ fi
 
 # Guard against a common drift: a docs status line that names another release
 # as the current one without marking it as historical evidence.
-if ! node_parity status "$version" docs/USE_CASES.md; then
+if ! node_parity status "$public_version" docs/USE_CASES.md; then
   fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "VERSION_PARITY_OK: current release references match v$version"
+echo "VERSION_PARITY_OK: current release references match v$public_version"

@@ -20,9 +20,12 @@ use std::time::{Duration, Instant};
 
 use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
-    ApprovalDecision, ApprovalId, EndReason, MAX_PROMPT_BYTES, ProtocolError, SessionEvent,
-    SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TitleOrigin,
-    TokenUsage, ToolCallId, TurnId, TurnPauseReason, event_fits_in_frame,
+    ApprovalDecision, ApprovalId, DEFAULT_VERIFICATION_MAX_RETRIES, EndReason, MAX_PROMPT_BYTES,
+    MAX_VERIFICATION_CHECKS, MAX_VERIFICATION_MAX_RETRIES, MAX_VERIFICATION_OUTPUT_CAP,
+    MAX_VERIFICATION_TIMEOUT_MS, MIN_VERIFICATION_OUTPUT_CAP, MIN_VERIFICATION_TIMEOUT_MS,
+    ProtocolError, SessionEvent, SessionEventKind, SessionId, SessionSnapshot, SessionStatus,
+    SessionSummary, TitleOrigin, TokenUsage, ToolCallId, TurnId, TurnPauseReason,
+    VerificationCheckResult, VerificationCheckSpec, VerificationStatus, event_fits_in_frame,
 };
 use fs2::FileExt;
 use futures::FutureExt;
@@ -33,7 +36,8 @@ use tokio::sync::{Notify, broadcast};
 use tracing::Instrument;
 
 use crate::backend::{
-    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, SharedBackend, validate_images,
+    DeltaSink, ModelDelta, ModelRequest, ModelTurn, PromptImage, RetryEvent, RetryNotice,
+    RetrySink, SharedBackend, validate_images,
 };
 use crate::error::CoreError;
 use crate::telemetry;
@@ -117,6 +121,7 @@ struct TurnRequest {
     model_override: Option<String>,
     max_turn_cost_usd: Option<f64>,
     max_session_cost_usd: Option<f64>,
+    instruction_working_dir: Option<PathBuf>,
 }
 
 /// Per-session runtime options applied to every prompt in the session.
@@ -132,6 +137,45 @@ pub struct SessionOptions {
     pub max_turn_cost_usd: Option<f64>,
     /// Optional per-session cumulative estimated USD spend cap.
     pub max_session_cost_usd: Option<f64>,
+    /// Bounded verification checks run when the model finishes a turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_checks: Vec<VerificationCheckSpec>,
+    /// Optional retry budget after a failed verification run (0..=5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_max_retries: Option<u32>,
+    /// Optional override for loading repository `AGENTS.md`/`CLAUDE.md`
+    /// instructions. `None` and `Some(true)` load them; `Some(false)` disables
+    /// them for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_instructions: Option<bool>,
+}
+
+/// Normalize verification options into their bounded protocol ranges.
+#[must_use]
+pub fn normalize_verification_options(mut options: SessionOptions) -> SessionOptions {
+    for spec in &mut options.verification_checks {
+        spec.name = spec.name.trim().to_string();
+        spec.program = spec.program.trim().to_string();
+        if spec.name.is_empty() {
+            spec.name = spec.program.clone();
+        }
+        spec.timeout_ms = spec
+            .timeout_ms
+            .map(|value| value.clamp(MIN_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_TIMEOUT_MS));
+        spec.output_cap = spec
+            .output_cap
+            .map(|value| value.clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP));
+    }
+    options
+        .verification_checks
+        .retain(|spec| !spec.program.is_empty());
+    options
+        .verification_checks
+        .truncate(MAX_VERIFICATION_CHECKS);
+    options.verification_max_retries = options
+        .verification_max_retries
+        .map(|value| value.min(MAX_VERIFICATION_MAX_RETRIES));
+    options
 }
 
 /// Durable session metadata alongside runtime options in the SQLite store.
@@ -268,6 +312,8 @@ pub enum TurnStop {
     Cancelled,
     /// The turn paused cleanly at a configured budget and can be resumed.
     Paused,
+    /// The turn finished but configured verification checks still failed.
+    Failed,
 }
 
 /// Result of one prompt turn.
@@ -285,8 +331,14 @@ pub struct TurnOutcome {
     pub step_limit: Option<u32>,
     /// Number of model inference steps executed in this turn.
     pub step_count: u32,
+    /// Total provider attempts across every step, including retries.
+    pub attempts: u32,
     /// Aggregated token usage across every reported step.
     pub usage: Option<TokenUsage>,
+    /// Verification state after the turn's checks ran.
+    pub verification_status: VerificationStatus,
+    /// Bounded check outcomes from the latest verification attempt.
+    pub verification_checks: Vec<VerificationCheckResult>,
 }
 
 /// Reserved foreground turn returned by [`SessionEngine::begin_prompt`].
@@ -301,6 +353,7 @@ pub struct PromptTicket {
     model: Option<String>,
     max_turn_cost_usd: Option<f64>,
     max_session_cost_usd: Option<f64>,
+    instruction_working_dir: Option<PathBuf>,
 }
 
 impl PromptTicket {
@@ -333,6 +386,12 @@ impl PromptTicket {
     /// Override the per-session estimated USD spend cap for this turn.
     pub fn set_max_session_cost_usd(&mut self, value: f64) {
         self.max_session_cost_usd = Some(value);
+    }
+    /// Override the working directory used to discover repository instructions
+    /// for this turn. The session workspace remains the discovery root, so
+    /// instructions are loaded from the workspace root down to this directory.
+    pub fn set_instruction_working_dir(&mut self, working_dir: impl Into<PathBuf>) {
+        self.instruction_working_dir = Some(working_dir.into());
     }
 }
 
@@ -595,31 +654,29 @@ impl SessionEngine {
             .store(clamp_agent_steps(value), Ordering::SeqCst);
     }
 
-    /// Configure per-session runtime options (step budget, token cap, system
-    /// prompt append). Missing sessions are rejected.
+    /// Atomically read, mutate, and persist per-session runtime options.
+    ///
+    /// The whole read-modify-write runs under the engine transition lock so
+    /// concurrent handlers that update different fields cannot clobber each
+    /// other. Missing sessions are rejected.
     ///
     /// # Errors
     ///
     /// Returns a store error when the session does not exist.
-    pub fn configure_session(
+    pub fn update_session_options<F>(
         &self,
         session_id: SessionId,
-        mut options: SessionOptions,
-    ) -> Result<(), CoreError> {
-        if options.max_steps.is_some() {
-            options.max_steps = options.max_steps.map(clamp_agent_steps);
-        }
-        options.system_prompt_append = options
-            .system_prompt_append
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        options.max_tokens = options.max_tokens.filter(|value| *value > 0);
+        update: F,
+    ) -> Result<SessionOptions, CoreError>
+    where
+        F: FnOnce(&mut SessionOptions),
+    {
         let _transition = self
             .inner
             .transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        {
+        let updated = {
             let store = self
                 .inner
                 .store
@@ -632,16 +689,43 @@ impl SessionEngine {
                 }
                 None => SessionOptionsRecord::default(),
             };
-            record.options = options.clone();
+            update(&mut record.options);
+            if record.options.max_steps.is_some() {
+                record.options.max_steps = record.options.max_steps.map(clamp_agent_steps);
+            }
+            record.options.system_prompt_append = record
+                .options
+                .system_prompt_append
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            record.options.max_tokens = record.options.max_tokens.filter(|value| *value > 0);
+            record.options = normalize_verification_options(record.options);
             let encoded =
                 serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
             store.set_session_options(session_id, &encoded)?;
-        }
+            record.options
+        };
         self.inner
             .session_options
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id, options);
+            .insert(session_id, updated.clone());
+        Ok(updated)
+    }
+
+    /// Configure per-session runtime options (step budget, token cap, system
+    /// prompt append). Missing sessions are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the session does not exist.
+    pub fn configure_session(
+        &self,
+        session_id: SessionId,
+        options: SessionOptions,
+    ) -> Result<(), CoreError> {
+        self.update_session_options(session_id, move |current| *current = options)?;
         Ok(())
     }
 
@@ -1391,6 +1475,7 @@ impl SessionEngine {
             model: None,
             max_turn_cost_usd: None,
             max_session_cost_usd: None,
+            instruction_working_dir: None,
         })
     }
 
@@ -1431,6 +1516,7 @@ impl SessionEngine {
         let model_override = ticket.model;
         let max_turn_cost_usd = ticket.max_turn_cost_usd;
         let max_session_cost_usd = ticket.max_session_cost_usd;
+        let instruction_working_dir = ticket.instruction_working_dir;
         let task = tokio::spawn(async move {
             let _guard = guard;
             engine
@@ -1446,6 +1532,7 @@ impl SessionEngine {
                     model_override,
                     max_turn_cost_usd,
                     max_session_cost_usd,
+                    instruction_working_dir,
                 })
                 .await
         });
@@ -1573,6 +1660,7 @@ impl SessionEngine {
                         latest.as_ref().map(|event| &event.kind),
                         Some(
                             SessionEventKind::UserMessage { .. }
+                                | SessionEventKind::ProviderRetry { .. }
                                 | SessionEventKind::ToolCallRequested { .. }
                                 | SessionEventKind::ToolCallCompleted { .. }
                         )
@@ -2165,6 +2253,48 @@ impl SessionEngine {
         Ok(store.search(query, limit)?)
     }
 
+    /// Full-text search across the durable journal with selectable mode.
+    ///
+    /// `SearchMode::Exact` preserves existing behavior. `SearchMode::Hybrid`
+    /// applies deterministic local reranking over FTS5 candidates with no
+    /// remote network calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn search_journal_with_mode(
+        &self,
+        query: &str,
+        limit: u32,
+        mode: fcode_memory::SearchMode,
+    ) -> Result<Vec<fcode_memory::JournalSearchHit>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.search_journal(query, limit, mode, None)?)
+    }
+
+    /// Full-text search across stored CoALA memory items.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error.
+    pub fn search_memory_items(
+        &self,
+        query: &str,
+        limit: u32,
+        mode: fcode_memory::SearchMode,
+    ) -> Result<Vec<fcode_memory::MemoryItemHit>, CoreError> {
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(store.search_memory_items(query, limit, mode, None)?)
+    }
+
     /// Read the CoALA oplog.
     ///
     /// # Errors
@@ -2222,6 +2352,40 @@ mod tools;
 mod turn;
 
 use helpers::*;
+
+#[cfg(test)]
+mod verification_options_tests {
+    use super::{SessionOptions, normalize_verification_options};
+    use fcode_protocol::VerificationCheckSpec;
+
+    #[test]
+    fn normalize_verification_options_filters_blank_programs_before_cap() {
+        let mut checks = Vec::new();
+        for _ in 0..8 {
+            checks.push(VerificationCheckSpec {
+                name: "blank".to_string(),
+                program: "   ".to_string(),
+                args: Vec::new(),
+                timeout_ms: None,
+                output_cap: None,
+            });
+        }
+        checks.push(VerificationCheckSpec {
+            name: String::new(),
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            timeout_ms: None,
+            output_cap: None,
+        });
+        let options = normalize_verification_options(SessionOptions {
+            verification_checks: checks,
+            ..SessionOptions::default()
+        });
+        assert_eq!(options.verification_checks.len(), 1);
+        assert_eq!(options.verification_checks[0].program, "cargo");
+        assert_eq!(options.verification_checks[0].name, "cargo");
+    }
+}
 
 #[cfg(test)]
 mod spend_cap_tests {
@@ -2293,6 +2457,7 @@ mod session_spend_tests {
                 },
                 tool_calls: 0,
                 duration_ms: 1,
+                attempts: 1,
             },
         )
     }

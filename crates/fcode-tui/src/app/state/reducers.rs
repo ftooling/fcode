@@ -5,6 +5,70 @@
 
 use super::*;
 
+fn normalize_verification_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "passed" | "pass" => "passed".to_string(),
+        "failed" | "fail" | "failure" => "failed".to_string(),
+        _ => "not_checked".to_string(),
+    }
+}
+
+fn parse_verification_checks(checks: &[Value]) -> Vec<VerificationCheckView> {
+    checks
+        .iter()
+        .map(|check| VerificationCheckView {
+            name: check["name"].as_str().unwrap_or("check").to_string(),
+            program: check["program"].as_str().unwrap_or("").to_string(),
+            args: check["args"]
+                .as_array()
+                .map(|args| {
+                    args.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            passed: check["passed"].as_bool().unwrap_or(false),
+            duration_ms: check["duration_ms"].as_u64().unwrap_or(0),
+            output: check["output"].as_str().unwrap_or("").to_string(),
+        })
+        .collect()
+}
+
+fn verification_note(
+    strings: &Strings,
+    status: &str,
+    checks: &[VerificationCheckView],
+    attempt: u64,
+    max_attempts: u64,
+) -> String {
+    let mut note = match status {
+        "passed" => format!("{} ({attempt}/{max_attempts})", strings.verification_passed),
+        "failed" => format!("{} ({attempt}/{max_attempts})", strings.verification_failed),
+        _ => strings.verification_not_checked.to_string(),
+    };
+    for check in checks {
+        let command = if check.args.is_empty() {
+            check.program.clone()
+        } else {
+            format!("{} {}", check.program, check.args.join(" "))
+        };
+        note.push_str(&format!(
+            "\n  {} {} · {} ({} ms)",
+            if check.passed { "✓" } else { "✗" },
+            check.name,
+            command,
+            check.duration_ms
+        ));
+        if !check.passed {
+            for line in check.output.lines().take(3) {
+                note.push_str(&format!("\n    {}", line.trim()));
+            }
+        }
+    }
+    note
+}
+
 impl AppState {
     /// Apply a session summary object.
     pub fn apply_summary(&mut self, summary: &Value) {
@@ -25,14 +89,46 @@ impl AppState {
             self.session_status = status.to_string();
             if status == "active" {
                 self.pending = true;
-            } else if status == "idle"
-                && (!self.local_pending || self.animation.elapsed().as_secs() > 5)
-            {
-                // If a terminal PromptDone frame was dropped under
-                // backpressure, the daemon's idle projection eventually wins.
-                self.pending = false;
-                self.local_pending = false;
+                if let Some(text) = self.deferred_retry_status.take() {
+                    self.status = text.clone();
+                    self.live_retry_status = Some(text);
+                }
+            } else {
+                // A summary that says idle while this client's own turn just
+                // started can be older than the local turn; retain both
+                // pending flags and the live retry footer until it settles.
+                let stale_idle = status == "idle"
+                    && self.local_pending
+                    && self.animation.elapsed().as_secs() <= 5;
+                if !stale_idle {
+                    self.clear_live_retry_status();
+                    if status == "idle" {
+                        // If a terminal PromptDone frame was dropped under
+                        // backpressure, the daemon's idle projection eventually wins.
+                        self.pending = false;
+                        self.local_pending = false;
+                    }
+                }
             }
+        }
+        // A summary fetched before newer journal events may describe an older
+        // verification state; never let it overwrite events already applied.
+        let summary_is_current = summary["last_seq"]
+            .as_u64()
+            .is_none_or(|seq| seq >= self.last_seq);
+        if summary_is_current
+            && let Some(status) = summary["verification_status"]
+                .as_str()
+                .or_else(|| summary["verificationStatus"].as_str())
+        {
+            self.verification_status = normalize_verification_status(status);
+            let checks = summary
+                .get("verification_checks")
+                .or_else(|| summary.get("verificationChecks"))
+                .and_then(Value::as_array);
+            self.verification_checks = checks.map_or_else(Vec::new, |checks| {
+                parse_verification_checks(checks.as_slice())
+            });
         }
     }
 
@@ -123,6 +219,8 @@ impl AppState {
         // Error suppression is scoped to one transcript: a pending note from
         // the previous session must never silence a matching error elsewhere.
         self.last_prompt_error = None;
+        self.live_retry_status = None;
+        self.deferred_retry_status = None;
     }
 
     /// Append one live assistant delta to the provisional assistant message.
@@ -145,6 +243,7 @@ impl AppState {
         {
             return;
         }
+        self.clear_live_retry_status();
         let last_is_assistant = self
             .messages
             .last()
@@ -211,6 +310,7 @@ impl AppState {
                     }
                 }
                 Some("user_message") => {
+                    self.clear_live_retry_status();
                     // A new user message closes the provisional stream of the
                     // previous turn. A stream that belongs to this same turn
                     // (deltas raced ahead of the durable event) must keep
@@ -253,9 +353,12 @@ impl AppState {
                     } else {
                         self.messages.push(user_message);
                     }
+                    self.verification_status = "not_checked".to_string();
+                    self.verification_checks.clear();
                     self.follow = true;
                 }
                 Some("assistant_message") => {
+                    self.clear_live_retry_status();
                     let usage = data.get("usage").filter(|value| !value.is_null());
                     let usage = usage.map(|usage| {
                         format!(
@@ -342,6 +445,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("tool_call_requested") => {
+                    self.clear_live_retry_status();
                     let call_id = data["call_id"].as_str().unwrap_or("").to_string();
                     let tool = data["tool"].as_str().unwrap_or("tool").to_string();
                     let target = tool_target(&data["arguments"]);
@@ -366,6 +470,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("tool_call_completed") => {
+                    self.clear_live_retry_status();
                     let call_id = data["call_id"].as_str().unwrap_or("");
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let output = data["output"].as_str().unwrap_or("").to_string();
@@ -386,6 +491,9 @@ impl AppState {
                         }
                     }
                     self.follow = true;
+                }
+                Some("step_completed") => {
+                    self.clear_live_retry_status();
                 }
                 Some("model_changed") => {
                     if let Some(to) = data["to"].as_str() {
@@ -417,7 +525,44 @@ impl AppState {
                         usage: None,
                     });
                 }
+                Some("notice") => {
+                    if let Some(text) = data["text"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                    {
+                        let notice = Message {
+                            role: Role::System,
+                            text: text.to_string(),
+                            reasoning: None,
+                            reasoning_open: false,
+                            tools: Vec::new(),
+                            model: None,
+                            usage: None,
+                        };
+                        if self.streaming_provisional
+                            && self
+                                .messages
+                                .last()
+                                .is_some_and(|last| last.role == Role::Assistant)
+                        {
+                            // Deltas can race ahead of the polled journal
+                            // notice. Keep the open provisional bubble last so
+                            // the next delta and the turn's durable message
+                            // still bind to it instead of stranding a partial
+                            // answer below the notice.
+                            let bubble = self.messages.pop();
+                            self.messages.push(notice);
+                            if let Some(bubble) = bubble {
+                                self.messages.push(bubble);
+                            }
+                        } else {
+                            self.messages.push(notice);
+                        }
+                        self.follow = true;
+                    }
+                }
                 Some("turn_cancelled") => {
+                    self.clear_live_retry_status();
                     if let Some(turn_id) = data["turn_id"].as_str() {
                         self.finalize_turn(turn_id);
                     }
@@ -441,7 +586,35 @@ impl AppState {
                     });
                     self.follow = true;
                 }
+                Some("provider_retry") => {
+                    let attempt = data["attempt"].as_u64().unwrap_or(1);
+                    let max_attempts = data["max_attempts"].as_u64().unwrap_or(attempt);
+                    let delay_ms = data["delay_ms"].as_u64().unwrap_or(0);
+                    let reason = data["reason"].as_str().unwrap_or("provider error");
+                    let turn_id = data["turn_id"].as_str();
+                    let text = format!(
+                        "retrying in {:.1}s (attempt {attempt}/{max_attempts}): {reason}",
+                        delay_ms as f64 / 1000.0
+                    );
+                    // The retry note is historical transcript data, but the
+                    // footer wait status belongs only to the turn still in
+                    // flight; replaying an old notice must not resurrect it.
+                    if self.retry_event_is_live(turn_id) {
+                        self.deferred_retry_status = None;
+                        self.status = text.clone();
+                        self.live_retry_status = Some(text.clone());
+                    } else if !self.streaming_provisional {
+                        // The selected session's summary may still be on its
+                        // way; keep the newest replayed notice so an active
+                        // summary can promote it, while an idle summary drops it.
+                        // A retry from another turn must not be deferred while a
+                        // live stream is already open.
+                        self.deferred_retry_status = Some(text.clone());
+                    }
+                    self.push_retry_note(text);
+                }
                 Some("turn_paused") => {
+                    self.clear_live_retry_status();
                     if let Some(turn_id) = data["turn_id"].as_str() {
                         self.finalize_turn(turn_id);
                     }
@@ -471,7 +644,26 @@ impl AppState {
                     self.local_pending = false;
                     self.follow = true;
                 }
+                Some("verification_completed") => {
+                    let status = normalize_verification_status(
+                        data["status"].as_str().unwrap_or("not_checked"),
+                    );
+                    let checks = data["checks"]
+                        .as_array()
+                        .map(|checks| parse_verification_checks(checks))
+                        .unwrap_or_default();
+                    self.verification_status = status.clone();
+                    self.verification_checks = checks.clone();
+                    let attempt = data["attempt"].as_u64().unwrap_or(1).max(1);
+                    let max_attempts = data["max_attempts"]
+                        .as_u64()
+                        .unwrap_or(attempt)
+                        .max(attempt);
+                    let note = verification_note(self.t(), &status, &checks, attempt, max_attempts);
+                    self.push_system(note);
+                }
                 Some("error") => {
+                    self.clear_live_retry_status();
                     // An error has no turn id, so the turn that was streaming
                     // is the one this error terminated: closing it stops a
                     // straggler delta from reopening a bubble for a finished
@@ -533,6 +725,7 @@ impl AppState {
                     self.follow = true;
                 }
                 Some("approval_requested") => {
+                    self.clear_live_retry_status();
                     self.approval = Some(ApprovalCard {
                         approval_id: data["approval_id"].as_str().unwrap_or("").to_string(),
                         kind: data["kind"].as_str().unwrap_or("other").to_string(),
@@ -546,6 +739,7 @@ impl AppState {
                             .to_string();
                 }
                 Some("approval_resolved") => {
+                    self.clear_live_retry_status();
                     let id = data["approval_id"].as_str().unwrap_or("");
                     if self
                         .approval
@@ -577,6 +771,7 @@ impl AppState {
                     }
                 }
                 Some("session_ended") => {
+                    self.clear_live_retry_status();
                     self.close_streaming_turn();
                     self.session_status = "ended".to_string();
                 }
@@ -595,6 +790,7 @@ impl AppState {
         self.messages.clear();
         self.diff.clear();
         self.session_mcp = None;
+        self.clear_active_vertical();
         self.last_seq = 0;
         self.pending = false;
         self.local_pending = false;
@@ -602,6 +798,8 @@ impl AppState {
         self.reset_stream_state();
         self.tokens_in = 0;
         self.tokens_out = 0;
+        self.verification_status = "not_checked".to_string();
+        self.verification_checks.clear();
         self.session_status = "loading".to_string();
         self.status = "session switched".to_string();
     }
@@ -613,6 +811,7 @@ impl AppState {
         self.messages.clear();
         self.diff.clear();
         self.session_mcp = None;
+        self.clear_active_vertical();
         self.diff_open = true;
         self.approval = None;
         self.approval_inspect = false;
@@ -623,6 +822,8 @@ impl AppState {
         self.reset_stream_state();
         self.tokens_in = 0;
         self.tokens_out = 0;
+        self.verification_status = "not_checked".to_string();
+        self.verification_checks.clear();
         self.title = "new session".to_string();
         self.session_status = "draft".to_string();
         self.status = "draft workspace · a session is created on the first message".to_string();
@@ -737,9 +938,62 @@ impl AppState {
         self.swarm = Some(swarm);
     }
 
+    /// Clear the footer wait line once progress, completion or idle supersedes
+    /// it. A newer status written by another UI path is left untouched.
+    fn clear_live_retry_status(&mut self) {
+        self.deferred_retry_status = None;
+        if let Some(text) = self.live_retry_status.take()
+            && self.status == text
+        {
+            self.status.clear();
+        }
+    }
+
+    /// Whether a retry event belongs to a turn this client is actively
+    /// following rather than to historical journal replay.
+    fn retry_event_is_live(&self, turn_id: Option<&str>) -> bool {
+        if self.streaming_provisional {
+            return match (self.streaming_turn.as_deref(), turn_id) {
+                (Some(current), Some(incoming)) => current == incoming,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+        }
+        self.pending || self.local_pending || self.session_status == "active"
+    }
+
+    /// Push a provider retry note before an open provisional bubble so the
+    /// live answer stays the transcript tail and late deltas bind to it.
+    fn push_retry_note(&mut self, text: String) {
+        let message = Message {
+            role: Role::System,
+            text,
+            reasoning: None,
+            reasoning_open: false,
+            tools: Vec::new(),
+            model: None,
+            usage: None,
+        };
+        if self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|last| last.role == Role::Assistant)
+        {
+            let bubble = self.messages.pop();
+            self.messages.push(message);
+            if let Some(bubble) = bubble {
+                self.messages.push(bubble);
+            }
+        } else {
+            self.messages.push(message);
+        }
+        self.follow = true;
+    }
+
     /// Push a local system note.
     pub fn push_system(&mut self, text: impl Into<String>) {
-        self.messages.push(Message {
+        let message = Message {
             role: Role::System,
             text: text.into(),
             reasoning: None,
@@ -747,7 +1001,23 @@ impl AppState {
             tools: Vec::new(),
             model: None,
             usage: None,
-        });
+        };
+        if self.streaming_provisional
+            && self
+                .messages
+                .last()
+                .is_some_and(|last| last.role == Role::Assistant)
+        {
+            // Keep the live bubble last so its durable answer still replaces
+            // the provisional message instead of being appended after a note.
+            let bubble = self.messages.pop();
+            self.messages.push(message);
+            if let Some(bubble) = bubble {
+                self.messages.push(bubble);
+            }
+        } else {
+            self.messages.push(message);
+        }
         self.follow = true;
     }
 
@@ -922,6 +1192,7 @@ pub(crate) fn tool_target(arguments: &Value) -> String {
         .as_str()
         .or_else(|| arguments["query"].as_str())
         .or_else(|| arguments["program"].as_str())
+        .or_else(|| arguments["name"].as_str())
         .unwrap_or("")
         .to_string()
 }
@@ -1024,6 +1295,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_target_reads_skill_name_arguments() {
+        assert_eq!(
+            tool_target(&serde_json::json!({"name": "review-guide"})),
+            "review-guide"
+        );
+    }
+
+    #[test]
     fn wrap_hard_breaks_an_unbroken_token() {
         let long = "x".repeat(30);
         let lines = wrap(&format!("prefix {long} suffix"), 10);
@@ -1059,6 +1338,73 @@ mod tests {
         })]);
         assert_eq!(state.title, "Renamed elsewhere");
         assert_eq!(state.sessions[0].title, "Renamed elsewhere");
+    }
+
+    #[test]
+    fn notice_events_render_as_system_messages() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "notice",
+                "data": { "text": "workspace instruction file `AGENTS.md` was truncated" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.contains("truncated"));
+        assert!(state.follow);
+    }
+
+    #[test]
+    fn notice_inserted_before_open_provisional_bubble_keeps_it_streaming() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "Hel", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "notice",
+                "data": { "text": "workspace instruction file `AGENTS.md` was truncated" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.contains("truncated"));
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "Hel");
+        assert!(state.streaming_provisional, "the stream stays open");
+        assert!(state.follow);
+
+        state.apply_assistant_delta(Some("t1"), "lo", None);
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "the next delta appends to the same provisional bubble"
+        );
+        assert_eq!(state.messages[1].text, "Hello");
+
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "assistant_message",
+                "data": { "turn_id": "t1", "text": "Hello" }
+            }
+        })]);
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "the durable answer replaces the provisional bubble in place"
+        );
+        assert_eq!(state.messages[0].role, Role::System);
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "Hello");
+        assert!(!state.streaming_provisional);
     }
 
     #[test]
@@ -1397,6 +1743,507 @@ mod tests {
                 .count(),
             1,
             "the durable error is still deduped against the shown note"
+        );
+    }
+
+    #[test]
+    fn verification_completed_not_checked_is_never_shown_as_verified() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            locale: crate::i18n::Locale::En,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "verification_completed",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 1,
+                    "max_attempts": 1,
+                    "status": "not_checked",
+                    "checks": []
+                }
+            }
+        })]);
+        assert_eq!(state.verification_status, "not_checked");
+        assert!(state.verification_checks.is_empty());
+        assert_eq!(state.verification_badge().0, "Not checked");
+        state.set_status("turn completed");
+        let (label, _, _) = state.companion_state();
+        assert_eq!(label, "not checked");
+        assert!(
+            state
+                .messages
+                .last()
+                .expect("note")
+                .text
+                .contains("verification · not checked")
+        );
+    }
+
+    #[test]
+    fn current_summary_clears_stale_checks_when_list_is_omitted() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            verification_status: "failed".to_string(),
+            verification_checks: vec![VerificationCheckView {
+                name: "tests".to_string(),
+                program: "cargo".to_string(),
+                args: vec!["test".to_string()],
+                passed: false,
+                duration_ms: 10,
+                output: "old failure".to_string(),
+            }],
+            last_seq: 5,
+            ..AppState::default()
+        };
+
+        state.apply_summary(&serde_json::json!({
+            "last_seq": 6,
+            "verification_status": "not_checked"
+        }));
+
+        assert_eq!(state.verification_status, "not_checked");
+        assert!(state.verification_checks.is_empty());
+    }
+
+    #[test]
+    fn session_changes_clear_active_vertical_ownership_and_extensions() {
+        let mut state = AppState {
+            session: Some("a".to_string()),
+            active_vertical: Some("Pack A".to_string()),
+            active_vertical_id: Some("pack-a".to_string()),
+            active_vertical_accent: Some("#E5484D".to_string()),
+            active_mode: Some("focus".to_string()),
+            status_pills: vec![StatusPill {
+                id: "health".to_string(),
+                label: "Health".to_string(),
+                text: "ok".to_string(),
+                tone: "ok".to_string(),
+                ok: true,
+            }],
+            status_pills_error: Some("stale error".to_string()),
+            pack_settings: vec![PackSetting {
+                key: "endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                kind: "string".to_string(),
+                value: "https://a.test".to_string(),
+                persisted: true,
+            }],
+            pack_settings_error: Some("stale settings error".to_string()),
+            ..AppState::default()
+        };
+        state.switch_session("b".to_string());
+        assert_eq!(state.active_vertical, None);
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_vertical_accent, None);
+        assert_eq!(state.active_mode, None);
+        assert!(state.status_pills.is_empty());
+        assert_eq!(state.status_pills_error, None);
+        assert!(state.pack_settings.is_empty());
+        assert_eq!(state.pack_settings_error, None);
+
+        state.active_vertical = Some("Pack B".to_string());
+        state.active_vertical_id = Some("pack-b".to_string());
+        state.active_vertical_accent = Some("#30A46C".to_string());
+        state.active_mode = Some("review".to_string());
+        state.status_pills = vec![StatusPill {
+            id: "health".to_string(),
+            label: "Health".to_string(),
+            text: "ok".to_string(),
+            tone: "ok".to_string(),
+            ok: true,
+        }];
+        state.pack_settings = vec![PackSetting {
+            key: "retries".to_string(),
+            label: "Retries".to_string(),
+            kind: "number".to_string(),
+            value: "3".to_string(),
+            persisted: true,
+        }];
+        state.start_draft();
+        assert_eq!(state.active_vertical, None);
+        assert_eq!(state.active_vertical_id, None);
+        assert_eq!(state.active_vertical_accent, None);
+        assert_eq!(state.active_mode, None);
+        assert!(state.status_pills.is_empty());
+        assert!(state.pack_settings.is_empty());
+    }
+
+    #[test]
+    fn provider_retry_event_formats_wait_attempt_and_reason() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        let note = state.messages.last().expect("retry note");
+        assert_eq!(note.role, Role::System);
+        assert_eq!(
+            note.text,
+            "retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)"
+        );
+        assert_eq!(state.status, note.text);
+        assert!(
+            state.pending,
+            "retry status must not settle the active turn"
+        );
+    }
+
+    #[test]
+    fn verification_completed_shows_passed_and_failed_checks() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            locale: crate::i18n::Locale::En,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "verification_completed",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 1,
+                    "max_attempts": 2,
+                    "status": "failed",
+                    "checks": [{
+                        "name": "tests",
+                        "program": "cargo",
+                        "args": ["test"],
+                        "passed": false,
+                        "exit_code": 101,
+                        "duration_ms": 12,
+                        "output": "test failed"
+                    }]
+                }
+            }
+        })]);
+        assert_eq!(state.verification_status, "failed");
+        assert_eq!(state.verification_checks.len(), 1);
+        assert_eq!(state.verification_badge().0, "Verification failed");
+        let note = &state.messages.last().expect("note").text;
+        assert!(note.contains("verification · failed (1/2)"), "{note}");
+        assert!(note.contains("✗ tests · cargo test (12 ms)"), "{note}");
+        assert!(note.contains("test failed"), "{note}");
+        assert_eq!(state.companion_state().0, "verification failed");
+
+        state.apply_summary(&serde_json::json!({
+            "id": "s1",
+            "status": "idle",
+            "verification_status": "passed",
+            "verification_checks": [{
+                "name": "tests",
+                "program": "cargo",
+                "args": ["test"],
+                "passed": true,
+                "duration_ms": 8,
+                "output": "ok"
+            }]
+        }));
+        assert_eq!(state.verification_status, "passed");
+        assert_eq!(state.verification_badge().0, "Verified");
+        assert_eq!(state.companion_state().0, "verified");
+    }
+
+    #[test]
+    fn historical_provider_retry_replay_does_not_restore_footer_wait_status() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "idle".to_string(),
+            ..AppState::default()
+        };
+        let initial_status = state.status.clone();
+        state.apply_session_events(&[
+            serde_json::json!({
+                "seq": 1,
+                "kind": {
+                    "type": "provider_retry",
+                    "data": {
+                        "turn_id": "t1",
+                        "attempt": 2,
+                        "max_attempts": 3,
+                        "delay_ms": 1300,
+                        "reason": "rate limited (HTTP 429)"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "seq": 2,
+                "kind": {
+                    "type": "assistant_message",
+                    "data": { "turn_id": "t1", "text": "done", "model": "mock/model" }
+                }
+            }),
+        ]);
+        state.apply_summary(&serde_json::json!({ "status": "idle" }));
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.role == Role::System
+                    && message.text.starts_with("retrying in 1.3s")),
+            "historical retry notes remain in the transcript"
+        );
+        assert_eq!(
+            state.status, initial_status,
+            "replaying history must not show a live retrying footer"
+        );
+    }
+
+    #[test]
+    fn stale_idle_summary_preserves_live_retry_status() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "active".to_string(),
+            pending: true,
+            local_pending: true,
+            ..AppState::default()
+        };
+        state.animation.turn_started = Some(std::time::Instant::now());
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert_eq!(
+            state.live_retry_status.as_deref(),
+            Some("retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)")
+        );
+        state.apply_summary(&serde_json::json!({ "status": "idle" }));
+        assert!(state.pending, "stale idle summary must keep the local turn");
+        assert!(state.local_pending);
+        assert_eq!(
+            state.live_retry_status.as_deref(),
+            Some("retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)"),
+            "stale idle summary must keep the live retry footer"
+        );
+        assert!(state.status.starts_with("retrying in 1.3s"));
+    }
+
+    #[test]
+    fn stale_retry_for_an_old_turn_is_not_deferred_while_another_turn_streams() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t2"), "t2 live", None);
+        assert!(state.streaming_provisional);
+        let initial_status = state.status.clone();
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert_eq!(state.deferred_retry_status, None);
+        assert_eq!(state.live_retry_status, None);
+        assert_eq!(state.status, initial_status);
+        state.apply_summary(&serde_json::json!({ "status": "active" }));
+        assert_eq!(state.deferred_retry_status, None);
+        assert_eq!(state.live_retry_status, None);
+        assert_eq!(
+            state.status, initial_status,
+            "a stale retry from t1 must not surface while t2 is streaming"
+        );
+    }
+
+    #[test]
+    fn replayed_active_summary_surfaces_live_retry_but_idle_does_not() {
+        let mut active = AppState::default();
+        active.switch_session("s1".to_string());
+        active.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert!(
+            !active.status.contains("retrying"),
+            "loading session defers the replayed wait status"
+        );
+        active.apply_summary(&serde_json::json!({ "status": "active" }));
+        assert!(active.pending);
+        assert_eq!(
+            active.live_retry_status.as_deref(),
+            Some("retrying in 1.3s (attempt 2/3): rate limited (HTTP 429)")
+        );
+        assert!(active.status.starts_with("retrying in 1.3s"));
+
+        let mut completed = AppState::default();
+        completed.switch_session("s2".to_string());
+        completed.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 1300,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        let initial_status = completed.status.clone();
+        completed.apply_summary(&serde_json::json!({ "status": "idle" }));
+        assert_eq!(completed.live_retry_status, None);
+        assert_eq!(completed.status, initial_status);
+        assert!(
+            completed
+                .messages
+                .iter()
+                .any(|message| message.role == Role::System
+                    && message.text.starts_with("retrying in 1.3s")),
+            "historical retry note remains in the transcript"
+        );
+    }
+
+    #[test]
+    fn live_retry_status_clears_on_progress_and_completion() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "active".to_string(),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 500,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert!(state.status.starts_with("retrying in 0.5s"));
+        state.apply_assistant_delta(Some("t1"), "partial", None);
+        assert!(
+            !state.status.contains("retrying"),
+            "a live delta supersedes the wait status: {:?}",
+            state.status
+        );
+
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 3,
+                    "max_attempts": 3,
+                    "delay_ms": 500,
+                    "reason": "rate limited (HTTP 429)"
+                }
+            }
+        })]);
+        assert!(state.status.starts_with("retrying in 0.5s"));
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 3,
+            "kind": {
+                "type": "assistant_message",
+                "data": { "turn_id": "t1", "text": "final", "model": "mock/model" }
+            }
+        })]);
+        assert!(
+            !state.status.contains("retrying"),
+            "completion must clear the wait status: {:?}",
+            state.status
+        );
+    }
+
+    #[test]
+    fn retry_note_is_inserted_before_an_open_provisional_bubble() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            session_status: "active".to_string(),
+            pending: true,
+            ..AppState::default()
+        };
+        state.apply_assistant_delta(Some("t1"), "first partial", None);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": {
+                "type": "provider_retry",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "delay_ms": 500,
+                    "reason": "transport"
+                }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].role, Role::System);
+        assert!(state.messages[0].text.starts_with("retrying in 0.5s"));
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "first partial");
+
+        state.apply_assistant_delta(Some("t1"), " continued", None);
+        assert_eq!(state.messages.len(), 2, "no second partial bubble");
+        assert_eq!(state.messages[1].text, "first partial continued");
+        assert!(state.streaming_provisional);
+
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "assistant_message",
+                "data": { "turn_id": "t1", "text": "first partial continued", "model": "mock/model" }
+            }
+        })]);
+        assert_eq!(state.messages.len(), 2, "retry note plus one final bubble");
+        assert_eq!(state.messages[0].role, Role::System);
+        assert_eq!(state.messages[1].role, Role::Assistant);
+        assert_eq!(state.messages[1].text, "first partial continued");
+        assert!(!state.streaming_provisional);
+        assert!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .count()
+                == 1,
+            "the provisional bubble must not be stranded"
         );
     }
 }

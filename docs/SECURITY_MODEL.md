@@ -7,7 +7,7 @@ Status: v1.1.0. Only boundaries implemented in the code are listed here.
 ## 1. Trust boundaries
 
 ```text
-untrusted: model output, provider responses, repository content, MCP tool schemas, plugin manifests, natural-language automation plans
+untrusted: model output, provider responses, repository content, workspace skill files, MCP tool schemas, plugin manifests, natural-language automation plans
 semi-trusted: local user, editor/ACP client, desktop webview
 trusted: daemon process, journal, built-in allowlist, policy root
 ```
@@ -42,6 +42,22 @@ side effect passes through a daemon-side gate.
   serialized into workspace metadata.
 
 ---
+
+### Repository instruction files
+
+`AGENTS.md` and its per-directory fallback `CLAUDE.md` are repository content
+and therefore untrusted. The engine reads them from the repository or workspace
+root down to the active working directory, capped at 16 KiB per file and 32 KiB
+combined with UTF-8 safe truncation. Symlinks must resolve inside the root,
+working directories outside an explicit root are rejected, and truncated or
+skipped entries emit warnings.
+
+Instruction text is injected only inside an explicit untrusted guidance fence
+that prohibits it from changing permissions, approval policy, sandbox rules,
+tool allowlists, or trust boundaries. It is guidance for style and workflow, not
+a policy source. A session can disable repository instructions with
+`workspace_instructions: false`, and the built-in `plugins.workspace_instructions`
+toggle in `plugins.json` supplies the default for new sessions.
 
 ## 3. Model allowlist
 
@@ -431,6 +447,20 @@ requests, so a restart cannot silently execute a privileged call.
 - Plugin/skill installs reject symlinks in staged repositories, verify pins before
   atomic rename, ignore hidden staging directories during discovery, and execute
   plugin commands with a 30s timeout, process-group kill, and 1 MiB output cap.
+- Skill discovery, the prompt catalog, and the `skill` tool only load real
+  directories and regular files confined to the canonical skills root. On Unix,
+  `SKILL.md` is opened with `O_NOFOLLOW` and the opened handle is rechecked by
+  device and inode before reading; on non-Unix platforms the file is opened as
+  a regular path and verified as a regular file after open (no symlink-follow
+  or device/inode handle recheck). Symlinked roots, skill dirs, or `SKILL.md`
+  files are rejected. Loads are capped at 32 KiB and require UTF-8 with closed
+  front matter. Workspace policy hard-deny rules apply to skill discovery, the
+  catalog, and loads; the standard workspace and global skill roots are exempt
+  only from the built-in `.fcode` and `~/.config/fcode` directory deny
+  patterns, while repository-configured hard-deny rules still block them. Skill
+  prompt entries carry only sanitized, length-capped metadata for enabled
+  skills. Loaded content is fenced as untrusted guidance and cannot alter
+  policy, permissions, sandboxing, or tool allowlists.
 - MCP OAuth resource metadata is HTTPS, same-origin, and private/IMDS addresses
   are blocked by `fcode-mcp/src/ssrf.rs`.
 - In loopback mode the daemon HTTP API parses `Host` exactly (`127.0.0.1`,
@@ -439,24 +469,30 @@ requests, so a restart cannot silently execute a privileged call.
   rejected. Browsers still cannot read responses without a permissive CORS
   header, which the daemon does not send.
 
-Every API request passes through one guard on every bind: when `FCODE_API_TOKEN`
-is set and non-empty, the client must send `Authorization: Bearer <token>` or
-receives 401; `Sec-Fetch-Site` rejects cross-site browser requests; and `Origin`
-must be loopback or Tauri. In loopback mode (no `FCODE_ALLOW_REMOTE_API=1`, or
-no non-empty `FCODE_API_TOKEN`), `Host` must be loopback when present; the token
-is optional on loopback binds. Explicit remote mode requires both
-`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`. In that mode the
-guard still requires the matching bearer token, and it accepts well-formed
+Every API request passes through one guard on every bind. Requests carrying any
+device authentication header are authenticated as signed paired-device requests
+instead of the static bearer token: this requires explicit remote mode
+(`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`) and initialized
+remote device state, otherwise the guard returns 403 `remote_disabled`, even on
+loopback with a `Host: 127.0.0.1` header. Other requests use the static bearer
+path: when `FCODE_API_TOKEN` is set and non-empty, the client must send
+`Authorization: Bearer <token>` or receives 401. `Sec-Fetch-Site` rejects
+cross-site browser requests; `Origin` must be loopback or Tauri. In loopback
+mode (no `FCODE_ALLOW_REMOTE_API=1`, or no non-empty `FCODE_API_TOKEN`), `Host`
+must be loopback when present; the token is optional on loopback binds. Explicit
+remote mode requires both `FCODE_ALLOW_REMOTE_API=1` and a non-empty
+`FCODE_API_TOKEN`. In that mode, device-signed requests are an authenticated
+alternative to the static bearer token, and the guard accepts well-formed
 non-loopback `Host` values such as Tailscale names, LAN IPv4/IPv6 addresses,
 and custom hostnames with an optional numeric port while rejecting malformed
 Host headers, cross-site requests, and disallowed origins. No permissive CORS
 headers are added. Non-loopback binds are refused at startup unless both
-variables are configured. The static bearer token remains a temporary
-compatibility path; ADR 0024 defines the accepted follow-up for #125/#126:
-serverless, end-to-end encrypted remote pairing with per-device Ed25519 keys,
-scoped access, and instant revocation, without an fcode-hosted relay or stored
-session content. Run one daemon per user on a single-user machine and do not
-expose the loopback port to a network.
+variables are configured. The static bearer token remains a compatibility path
+for local-owner and non-device clients; ADR 0024 defines serverless, end-to-end
+encrypted remote pairing with per-device Ed25519 keys, scoped access, and
+instant revocation, without an fcode-hosted relay or stored session content. Run
+one daemon per user on a single-user machine and do not expose the loopback port
+to a network.
 
 ---
 
@@ -595,8 +631,10 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
   approval gate.
 - Non-loopback `--http` binds are refused unless `FCODE_ALLOW_REMOTE_API=1` and a
   non-empty `FCODE_API_TOKEN` are configured; when `FCODE_API_TOKEN` is set,
-  every API request on every bind must send `Authorization: Bearer <token>`.
-  Loopback mode keeps the loopback Host and Origin guards. With
+  non-device API requests on every bind must send `Authorization: Bearer
+  <token>`, while requests carrying device authentication headers use
+  paired-device signature authentication when remote mode is enabled. Loopback
+  mode keeps the loopback Host and Origin guards. With
   `FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`, authenticated
   remote mode also accepts well-formed non-loopback `Host` values while still
   rejecting malformed Host headers, cross-site requests, and disallowed
@@ -627,3 +665,60 @@ vulnerability. Use GitHub Private Vulnerability Reporting.
 - Detached turns keep the same engine cancellation gate, journal write-ahead
   tool claims, and approval policy; dropping an HTTP connection only drops a
   waiter, not authorization or journaling.
+
+---
+
+## 15. Remote pairing and device-key authentication (#125)
+
+- **Off by default, startup restore, and lazy initialization:** remote device
+  state is disabled until initialized; while uninitialized, signed device
+  requests fail closed with `remote_disabled`. When remote mode is enabled at
+  daemon startup (`FCODE_ALLOW_REMOTE_API=1` and a non-empty `FCODE_API_TOKEN`),
+  the daemon loads persisted `remote_devices` and the audit log from
+  `remote-devices.json` and `remote-audit.jsonl` without initializing the
+  in-memory SPAKE2 pairing store, so previously paired devices remain valid
+  after a restart without creating a new pairing. Local-owner
+  `POST /api/v1/remote/pairings` validates offer inputs (TTL, endpoint, label)
+  before initializing lazy remote state and creating a pairing. Remote device
+  authentication also requires explicit remote mode plus the host and browser
+  guards, including valid non-loopback Host values only in remote mode.
+- **Ephemeral SPAKE2 pairing:** pairing keys live only in memory and are never
+  persisted. A device public key is enrolled only through a MAC-authenticated
+  `DeviceEnrollment` signed with the live pairing key and an explicit host
+  confirmation gate (`accept: true`) after SAS verification. Pairing offers are
+  bounded by TTL, throttling, and lockout; the pairing code is not embedded in
+  the pairing link.
+- **Signed device requests:** each paired device signs a canonical,
+  length-prefixed, domain-separated v2 transcript
+  (`fcode-remote-http-request-v2`) over the uppercased method, path and query,
+  lowercase hex SHA-256 digest of the request body, timestamp, and nonce with
+  its Ed25519 key. Requests carry `x-fcode-device-id`,
+  `x-fcode-device-timestamp`, `x-fcode-device-nonce`, and
+  `x-fcode-device-signature`; signed request bodies are bounded to 2 MiB,
+  timestamps outside the 60 second window are rejected, and malformed,
+  tampered-body, or unauthenticated device requests fail closed. When remote
+  mode is enabled, a valid signed device request is an authenticated alternative
+  to the static `Authorization: Bearer <token>` header; device headers are
+  rejected with `remote_disabled` when remote mode is off even on loopback with
+  a `Host: 127.0.0.1` header. Nonces are reserved in per-device replay cache
+  maps keyed by `device_id` and `nonce` (never by the raw signature hex, so an
+  uppercase spelling of a used signature is still rejected as replay) only
+  after valid device, scope, and signature authentication, so unknown devices,
+  invalid signatures, and scope-denied requests do not pollute the cache. Each
+  device has an independent 4,096-entry capacity so one device cannot exhaust
+  replay capacity for other paired devices.
+- **Scope ceilings, host-only isolation, and revocation:** paired devices are
+  limited to the strict `RemoteScope` ceiling `read` < `prompt` < `approval`
+  for the explicit session route allowlist. Prompt-scope devices may cancel only
+  active turns they initiated; they cannot cancel the owner's or another
+  device's turn. Unknown routes and all `/api/v1/remote/*` pairing and
+  device-admin routes are host-only and denied to device authentication.
+  Revocation is persisted and enforced on the device's next request, with
+  revocation and scope re-checked during authorization; revoking a device also
+  immediately terminates its open device-authenticated SSE streams. Pairing,
+  authentication, scope-denial, and revocation events are audited. Audit
+  appends for authentication, scope denial, and failed pairing attempts are
+  best-effort and errors are ignored so they do not alter the auth outcome;
+  successful pairing and revocation append their audit event and return HTTP 500
+  `remote_audit_failed` if the append fails after the device state change is
+  already persisted.

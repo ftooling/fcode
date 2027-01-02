@@ -10,10 +10,12 @@
 //! providers declared in `providers.toml` carry their own explicit lists.
 
 pub mod auth;
+pub mod backoff;
 pub mod capabilities;
 pub mod catalog;
 pub mod config;
 pub mod config_store;
+pub mod connect;
 pub mod dialects;
 pub mod driver;
 pub mod error;
@@ -30,6 +32,9 @@ pub mod vertex;
 pub mod wire;
 
 pub use auth::ApiKey;
+pub use backoff::{
+    BackoffPolicy, MAX_RETRY_AFTER_MS, MAX_RETRY_AFTER_SECS, RetryNotice, RetryObserver,
+};
 pub use capabilities::{ModelCapabilityProfile, SwarmRole, all_profiles, profile_for};
 pub use catalog::{CatalogEntry, HealthProbe, ModelHealth, ModelStatus, ProviderCatalog};
 pub use config::ProviderConfig;
@@ -68,6 +73,11 @@ pub use sse::{
 };
 pub use transport::{HttpRequest, HttpResponse, HttpTransport};
 pub use vertex::{AdcCredential, VertexAuth, vertex_url};
+
+pub use connect::{
+    ConnectMethod, DeviceAuthorization, DevicePoll, OAuthConfig, OAuthToken,
+    exchange_authorization_code, poll_device_token, start_device_authorization, supported_methods,
+};
 pub use wire::{
     ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, FunctionCall, FunctionDefinition,
     MAX_REQUEST_BYTES, ToolCall, ToolDefinition, Usage,

@@ -57,7 +57,7 @@ function loadTsModule(rel, stubs = {}) {
       }
       return "";
     })
-    .replace(/export\s+(?=(function|const|class)\s)/g, "")
+    .replace(/export\s+(?=(?:async\s+)?(?:function|const|class)\s)/g, "")
     // `export { a, b };` re-export lists (format.ts) reference the locally
     // imported bindings, which are already in scope for the return below.
     .replace(/export\s*\{[^}]*\};?/g, "");
@@ -74,7 +74,7 @@ function loadTsModule(rel, stubs = {}) {
 
 function extractExportNames(source) {
   const names = new Set();
-  for (const match of source.matchAll(/export\s+(?:function|const|class)\s+([A-Za-z_$][\w$]*)/g)) {
+  for (const match of source.matchAll(/export\s+(?:async\s+)?(?:function|const|class)\s+([A-Za-z_$][\w$]*)/g)) {
     names.add(match[1]);
   }
   for (const match of source.matchAll(/export\s*\{([^}]+)\}/g)) {
@@ -275,6 +275,51 @@ test("renderMarkdown adds Preview buttons only for html/svg/mermaid fences", () 
   }
 });
 
+test("renderMarkdown keeps shorter fence-like lines literal inside a longer fence", () => {
+  const payload = [
+    "````text",
+    "```", 
+    "![probe](https://example.invalid/pixel)",
+    "```",
+    "````",
+  ].join("\n");
+  const html = renderMarkdown(payload);
+  assert.doesNotMatch(html, /<img\b/, "fence content must not become a live image");
+  assert.match(html, /class="code-block"/);
+  assert.match(html, /!\[probe\]\(https:\/\/example\.invalid\/pixel\)/);
+});
+
+test("fencedLiteralBlock measures fences through CR line endings like renderMarkdown", () => {
+  const actions = loadTsModule("src/state/actions-session.ts", { i18n: { t }, format: {} });
+  for (const sep of ["\r", "\r\n"]) {
+    const payload = [
+      "failing: allocator leak",
+      "```",
+      "![probe](https://example.invalid/pixel)",
+      "```",
+      "exit code 101",
+    ].join(sep);
+    const block = actions.fencedLiteralBlock(payload);
+    const fence = /^(~~~+|`{3,})/.exec(block)?.[1] ?? "";
+    const marker = fence[0] ?? "";
+    const lines = payload.replace(/\r\n?/g, "\n").split("\n");
+    const longestRun = Math.max(
+      0,
+      ...lines.map(
+        (line) => new RegExp(`^\\s{0,3}(\\${marker}{3,})`).exec(line)?.[1].length ?? 0,
+      ),
+    );
+    assert.ok(
+      fence.length > longestRun,
+      `wrapper fence must outgrow every embedded ${marker} run for ${JSON.stringify(sep)}`,
+    );
+    assert.ok(!block.includes("\r"), "the literal block normalizes CR line endings");
+    const html = renderMarkdown(block);
+    assert.doesNotMatch(html, /<img\b/, "the hidden fence must not close the wrapper early");
+    assert.match(html, /!\[probe\]\(https:\/\/example\.invalid\/pixel\)/);
+  }
+});
+
 // --- Approval banner ---------------------------------------------------------
 test("approvalMarkup hides the banner completely once resolved", () => {
   for (const state of ["approved_for_session", "approved", "denied", "completed"]) {
@@ -380,6 +425,8 @@ test("toolCategory maps every semantic bucket and isolates unknown tools", () =>
   assert.equal(toolCategory("edit_file"), "edit");
   assert.equal(toolCategory("write_file"), "edit");
   assert.equal(toolCategory("delete_file"), "edit");
+  assert.equal(toolCategory("skill"), "skill");
+  assert.equal(toolGroupKey("skill"), "skill");
   assert.equal(toolCategory("run_shell"), "other");
   assert.equal(toolGroupKey("run_shell"), "other:run_shell");
   assert.notEqual(toolGroupKey("run_shell"), toolGroupKey("mystery_tool"));
@@ -391,6 +438,10 @@ test("web, command and edit runs collapse into category groups", () => {
   assert.equal((web.match(/class="tool-group"/g) ?? []).length, 1);
   assert.match(web, /Fetched 2 pages/);
   assert.equal((web.match(/class="tool-card"/g) ?? []).length, 2);
+
+  const skills = renderToolsMarkup([tool("skill", 0), tool("skill", 1)]);
+  assert.equal((skills.match(/class="tool-group"/g) ?? []).length, 1);
+  assert.match(skills, /Loaded 2 skills/);
 
   const command = renderToolsMarkup([tool("run_command", 0), tool("project_diagnostics", 1)]);
   assert.equal((command.match(/class="tool-group"/g) ?? []).length, 1);
@@ -463,7 +514,19 @@ test("toolGroupSummary covers every category", () => {
   assert.equal(toolGroupSummary([tool("web_fetch", 0), tool("web_fetch", 1)]), "Fetched 2 pages");
   assert.equal(toolGroupSummary([tool("run_command", 0)]), "Ran 1 commands");
   assert.equal(toolGroupSummary([tool("edit_file", 0)]), "Edited 1 files");
+  assert.equal(toolGroupSummary([tool("skill", 0), tool("skill", 1)]), "Loaded 2 skills");
   assert.equal(toolGroupSummary([tool("run_shell", 0)]), "Called run_shell 1 times");
+});
+
+test("skill group summary counts only successful loads", () => {
+  const tools = [
+    toolWithOk("skill", 0, true),
+    toolWithOk("skill", 1, false),
+    toolWithOk("skill", 2, undefined),
+  ];
+  assert.equal(toolGroupSummary(tools), "Loaded 1 skills");
+  const html = renderToolsMarkup(tools);
+  assert.match(html, /Loaded 1 skills/);
 });
 
 // --- Message hover actions ---------------------------------------------------

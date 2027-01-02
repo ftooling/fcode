@@ -26,9 +26,11 @@ pub mod permission;
 pub mod plugins_api;
 pub mod posthog;
 pub mod provider_backend;
+pub mod provider_connect;
 pub mod provider_pool;
 pub mod providers_api;
 pub mod read_only;
+pub mod remote_api;
 pub mod schedule;
 pub mod session_policy;
 pub mod state;
@@ -44,7 +46,9 @@ pub use acp_executor::EngineAcpExecutor;
 pub use dispatcher::WorkspaceDispatcher;
 pub use lsp::{LspLanguage, LspManager};
 pub use mcp_session::McpSessionRegistry;
-pub use provider_backend::{ProviderBackend, ReqwestTransport};
+pub use provider_backend::{
+    AGENT_SYSTEM_PROMPT, ProviderBackend, ReqwestTransport, tool_definitions,
+};
 pub use state::DaemonState;
 
 /// The crate name, retained for smoke checks.
