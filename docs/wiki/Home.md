@@ -7,7 +7,7 @@ a headless CLI are clients of that daemon.
 Version: **v1.1.0** · License: **AGPL-3.0-or-later** · Documentation:
 **https://ftooling.dev/fcode/** · Repository: **public**
 
-## What is in v1.0.6
+## What is in v1.1.0
 
 - `/connect` searches an embedded catalog of 330 providers and uses a two-step
   setup (pick provider, paste key or one-click local/Vertex ADC, Connect and
@@ -35,7 +35,19 @@ Version: **v1.1.0** · License: **AGPL-3.0-or-later** · Documentation:
   the telemetry SQLite roundtrip, brand-spec determinism, and dispatch
   throughput.
 
-### New in v1.0.6
+### New in v1.1.0
+
+- Token-level assistant streaming across daemon SSE, IPC, ACP, TUI, and Desktop,
+  with the journal remaining the source of truth across retries and
+  cancellations.
+- Desktop tray popover with live session rows, quick `ask` approvals, and
+  notifications for finished turns and pending approvals.
+- Single-session `--worktree` isolation with reviewed-diff apply and optional
+  post-edit LSP diagnostics when `FCODE_LSP=1` is set in the daemon environment.
+- ACP terminal sign-in (`fcode acp --setup`), `--help` for every command group,
+  and npm, Homebrew, and Scoop packaging.
+
+### Added in v1.0.6
 
 - Native Google Vertex AI dialect with pure-Rust ADC/OAuth2 Bearer auth,
   global/regional endpoints, Gemini `functionResponse`, `thoughtSignature`
@@ -146,11 +158,11 @@ fcode bench                      # local micro-benchmarks
 fcode models                     # the strict allowlist and readiness
 ```
 
-::: note Private repository
-fcode is developed in a private repository and has no published release yet.
-The PowerShell, curl, and NSIS installers are real scripts
-that download from GitHub Releases, so they fail until a `v*` tag exists. Build
-from source: see [Getting Started](Getting-Started).
+::: note Releases
+fcode is developed in this public repository and publishes releases on
+[GitHub Releases](https://github.com/ftooling/fcode/releases). Install with
+`install.sh`, `install.ps1`, npm, Homebrew, Scoop, or build from source: see
+[Getting Started](Getting-Started).
 :::
 
 ## Contributing and security
@@ -161,7 +173,7 @@ vulnerabilities through GitHub Private Vulnerability Reporting or
 security@ftooling.dev, never in a public issue: see
 [SECURITY.md](https://github.com/ftooling/fcode/blob/main/SECURITY.md).
 
-### New in v1.0.6
+### Added in v1.0.6
 
 - Declarative vertical pack v2 manifests (`[vertical]`, `[[modes]]`, `[[ui_panels]]`) with safe host rendering in Desktop and TUI.
 - Native per-session notes (`fcode notes`, `/note`, `/notes`, Desktop Notes inspector) stored in SQLite with transcript export.

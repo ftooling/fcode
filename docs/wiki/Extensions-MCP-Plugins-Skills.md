@@ -92,7 +92,7 @@ raw config and global/workspace folder actions.
 
 ```toml
 name = "release-notes"
-version = "1.0.6"
+version = "1.1.0"
 description = "Draft release notes from the journal"
 capabilities = ["process", "files"]
 
@@ -274,7 +274,7 @@ engine as the daemon:
 - The stdio server never writes protocol noise to stdout.
 
 ::: warning Runtime boundary
-v1.0.6 ships the MCP server, native presets, the schema lock, the SSRF guard,
+fcode ships the MCP server, native presets, the schema lock, the SSRF guard,
 the bridge contract, the per-session external MCP client over stdio,
 Streamable HTTP, and HTTP+SSE, and vertical MCP bridges that inherit the
 canonical session workspace `cwd`. External MCP tools are namespaced
@@ -364,7 +364,7 @@ at a time, and cooperative cancellation. Details in
   extensions talk to.
 - [Troubleshooting](Troubleshooting): MCP servers that will not start.
 
-## v1.0.6 vertical packs and declarative panels
+## Vertical packs and declarative panels
 
 `fcode-plugin.toml` v2 adds optional `[vertical]`, `[[modes]]`, and
 `[[ui_panels]]` sections while keeping v1 manifests valid. Vertical metadata

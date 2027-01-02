@@ -40,14 +40,16 @@ USAGE:
                                  Start the ACP server or provider setup
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload, sync
     fcode sessions               List sessions
+    fcode remote <COMMAND>       pair, devices, revoke paired remote devices
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
     fcode schedule <COMMAND>     Alias for automations
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode packs <COMMAND>        Search, inspect, install, update, remove signed vertical packs
     fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
