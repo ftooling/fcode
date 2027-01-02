@@ -2530,6 +2530,66 @@ fn windows_plain_path(raw: &str) -> String {
     }
 }
 
+fn ensure_real_subdir(parent: &Path, name: &str) -> Option<PathBuf> {
+    let path = parent.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            return Some(path);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(path)
+}
+
+fn ensure_scratch_gitignore(scratch: &Path) -> bool {
+    let gitignore = scratch.join(".gitignore");
+    match std::fs::symlink_metadata(&gitignore) {
+        Ok(meta) => {
+            return !meta.file_type().is_symlink()
+                && meta.is_file()
+                && std::fs::read(&gitignore).ok().as_deref() == Some(b"*\n");
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    match options.open(&gitignore) {
+        Ok(mut file) => std::io::Write::write_all(&mut file, b"*\n").is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn ensure_workspace_scratch_dir(workspace: &Path) -> Option<PathBuf> {
+    let workspace_meta = std::fs::symlink_metadata(workspace).ok()?;
+    if workspace_meta.file_type().is_symlink() || !workspace_meta.is_dir() {
+        return None;
+    }
+    let scratch = ensure_real_subdir(workspace, fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME)?;
+    if !ensure_scratch_gitignore(&scratch) {
+        return None;
+    }
+    Some(scratch)
+}
+
 /// Prepare an isolated `CARGO_HOME` under the workspace scratch directory.
 ///
 /// Sandboxed commands must not read `$HOME/.cargo/config.toml` or credentials.
@@ -2549,6 +2609,16 @@ pub(crate) fn isolated_cargo_home_for_workspace(workspace: &Path) -> Option<Path
     isolated_cargo_home_for_workspace_with(workspace, requested.as_deref(), real_home.as_deref())
 }
 
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
 fn isolated_cargo_home_for_workspace_with(
     workspace: &Path,
     requested: Option<&Path>,
@@ -2556,35 +2626,39 @@ fn isolated_cargo_home_for_workspace_with(
 ) -> Option<PathBuf> {
     let requested = requested.filter(|path| !path.as_os_str().is_empty());
     let real_home = real_home.filter(|path| !path.as_os_str().is_empty());
+    let canonical_workspace = std::fs::canonicalize(workspace).ok();
 
     if let Some(path) = requested {
-        let canonical_workspace = std::fs::canonicalize(workspace).ok();
+        let abs = absolutize_path(path);
+        let canonical_abs = std::fs::canonicalize(&abs).ok();
         let contained = canonical_workspace.as_ref().is_some_and(|root| {
-            std::fs::canonicalize(path)
+            canonical_abs
+                .as_ref()
                 .map(|candidate| candidate.starts_with(root))
-                .unwrap_or_else(|_| {
+                .unwrap_or_else(|| {
                     // A not-yet-created path inside the workspace is safe only
                     // if it has no parent-traversal components.
-                    path.starts_with(root)
-                        && !path
+                    abs.starts_with(root)
+                        && !abs
                             .components()
                             .any(|part| matches!(part, std::path::Component::ParentDir))
                 })
         });
         if contained {
-            return Some(path.to_path_buf());
+            return Some(canonical_abs.unwrap_or(abs));
         }
     }
 
-    let cargo_home = workspace
-        .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME)
-        .join("cargo-home");
-    std::fs::create_dir_all(&cargo_home).ok()?;
+    let scratch = ensure_workspace_scratch_dir(workspace)?;
+    let cargo_home = ensure_real_subdir(&scratch, "cargo-home")?;
 
     #[cfg(unix)]
     {
         let source = requested
-            .map(PathBuf::from)
+            .map(|path| {
+                std::fs::canonicalize(absolutize_path(path))
+                    .unwrap_or_else(|_| absolutize_path(path))
+            })
             .or_else(|| real_home.map(|home| home.join(".cargo")));
         if let Some(source) = source {
             // Match the sandbox allowlist: registry and bin are allowlisted as
@@ -2608,8 +2682,7 @@ fn isolated_cargo_home_for_workspace_with(
 
             let git_src = source.join("git");
             if git_src.is_dir() || git_src.is_symlink() {
-                let git_dst = cargo_home.join("git");
-                let _ = std::fs::create_dir_all(&git_dst);
+                let git_dst = ensure_real_subdir(&cargo_home, "git")?;
                 for name in ["db", "checkouts"] {
                     let src = git_src.join(name);
                     let dst = git_dst.join(name);
@@ -2628,7 +2701,80 @@ fn isolated_cargo_home_for_workspace_with(
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let source = requested
+            .map(|path| {
+                std::fs::canonicalize(absolutize_path(path))
+                    .unwrap_or_else(|_| absolutize_path(path))
+            })
+            .or_else(|| real_home.map(|home| home.join(".cargo")));
+        if let Some(source) = source {
+            for name in ["registry", "bin"] {
+                let src = source.join(name);
+                let dst = cargo_home.join(name);
+                if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
+                    continue;
+                }
+                if std::fs::symlink_metadata(&src).is_err() {
+                    continue;
+                }
+                if !src.is_dir() {
+                    continue;
+                }
+                let abs_src = std::fs::canonicalize(&src).unwrap_or(src.clone());
+                let plain_src = windows_plain_path(&abs_src.display().to_string());
+                let plain_dst = windows_plain_path(&dst.display().to_string());
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&plain_dst)
+                    .arg(&plain_src)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .status();
+                if !status.as_ref().is_ok_and(|s| s.success()) {
+                    return None;
+                }
+            }
+
+            let git_src = source.join("git");
+            if git_src.is_dir() {
+                let git_dst = ensure_real_subdir(&cargo_home, "git")?;
+                for name in ["db", "checkouts"] {
+                    let src = git_src.join(name);
+                    let dst = git_dst.join(name);
+                    if std::fs::symlink_metadata(&dst).is_ok() || src == dst {
+                        continue;
+                    }
+                    if std::fs::symlink_metadata(&src).is_err() {
+                        continue;
+                    }
+                    if !src.is_dir() {
+                        continue;
+                    }
+                    let abs_src = std::fs::canonicalize(&src).unwrap_or(src.clone());
+                    let plain_src = windows_plain_path(&abs_src.display().to_string());
+                    let plain_dst = windows_plain_path(&dst.display().to_string());
+                    let status = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(&plain_dst)
+                        .arg(&plain_src)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(0x0800_0000)
+                        .status();
+                    if !status.as_ref().is_ok_and(|s| s.success()) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (requested, real_home);
     }
@@ -2637,8 +2783,8 @@ fn isolated_cargo_home_for_workspace_with(
 }
 
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
-    let tmp = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
-    let _ = std::fs::create_dir_all(&tmp);
+    let scratch = ensure_workspace_scratch_dir(workspace);
+    let tmp = scratch.unwrap_or_else(std::env::temp_dir);
     // Drop every inherited variable before re-adding the filtered set so
     // sensitive variables never survive in the child environment.
     command.env_clear();
@@ -6941,6 +7087,130 @@ message = "blocked by policy"
         )
         .expect("cargo home");
         assert_eq!(cargo_home, requested);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_cargo_home_rejects_symlinked_scratch_components() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let scratch = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+        symlink(&outside, &scratch).expect("symlink scratch");
+        assert!(
+            isolated_cargo_home_for_workspace_with(&workspace, None, None).is_none(),
+            "symlinked scratch dir must be rejected"
+        );
+        assert!(
+            !outside.join("cargo-home").exists(),
+            "rejected scratch symlink must not be written through"
+        );
+
+        std::fs::remove_file(&scratch).expect("remove scratch symlink");
+        std::fs::create_dir_all(&scratch).expect("real scratch");
+        symlink(&outside, scratch.join("cargo-home")).expect("symlink cargo-home");
+        assert!(
+            isolated_cargo_home_for_workspace_with(&workspace, None, None).is_none(),
+            "symlinked cargo-home must be rejected"
+        );
+        assert!(
+            !outside.join("registry").exists(),
+            "rejected cargo-home symlink must not be written through"
+        );
+
+        std::fs::remove_file(scratch.join("cargo-home")).expect("remove cargo-home symlink");
+        std::fs::create_dir_all(scratch.join("cargo-home")).expect("real cargo-home");
+        std::fs::create_dir_all(scratch.join("cargo-home").join("git")).expect("real git");
+        // A symlinked nested component must also be rejected.
+        std::fs::remove_dir(scratch.join("cargo-home").join("git")).expect("remove git dir");
+        symlink(&outside, scratch.join("cargo-home").join("git")).expect("symlink git");
+        let real_home = dir.path().join("home");
+        std::fs::create_dir_all(real_home.join(".cargo").join("git").join("db")).expect("db");
+        assert!(
+            isolated_cargo_home_for_workspace_with(&workspace, None, Some(&real_home)).is_none(),
+            "symlinked cargo-home/git must be rejected"
+        );
+        assert!(
+            !outside.join("db").exists(),
+            "rejected nested symlink must not be written through"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_cargo_home_relative_requested_path_uses_absolute_symlink_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let host_cargo = dir.path().join("host-cargo");
+        std::fs::create_dir_all(host_cargo.join("registry")).expect("registry");
+        std::fs::create_dir_all(host_cargo.join("bin")).expect("bin");
+        std::fs::create_dir_all(host_cargo.join("git").join("db")).expect("git db");
+        std::fs::create_dir_all(host_cargo.join("git").join("checkouts")).expect("git checkouts");
+
+        let old_cwd = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&workspace).expect("chdir workspace");
+        let cargo_home = isolated_cargo_home_for_workspace_with(
+            &workspace,
+            Some(Path::new("../host-cargo")),
+            None,
+        );
+        std::env::set_current_dir(old_cwd).expect("restore cwd");
+        let cargo_home = cargo_home.expect("cargo home");
+
+        for name in ["registry", "bin"] {
+            let link = std::fs::read_link(cargo_home.join(name)).expect("read link");
+            assert!(
+                link.is_absolute(),
+                "{name} link must be absolute: {}",
+                link.display()
+            );
+            assert_eq!(link, host_cargo.join(name));
+        }
+        let git_db = std::fs::read_link(cargo_home.join("git").join("db")).expect("db link");
+        assert!(
+            git_db.is_absolute(),
+            "git/db link must be absolute: {}",
+            git_db.display()
+        );
+        assert_eq!(git_db, host_cargo.join("git").join("db"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_cargo_home_preparation_keeps_git_status_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&workspace)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init must succeed");
+
+        let fake_home = dir.path().join("home");
+        std::fs::create_dir_all(fake_home.join(".cargo").join("registry")).expect("registry");
+        let cargo_home = isolated_cargo_home_for_workspace_with(&workspace, None, Some(&fake_home))
+            .expect("cargo home");
+        assert!(cargo_home.join("registry").exists());
+
+        let output = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&workspace)
+            .output()
+            .expect("git status");
+        assert!(output.status.success(), "git status must succeed");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.trim().is_empty(),
+            "scratch preparation must not dirty git status, got:\n{stdout}"
+        );
     }
 
     #[cfg(unix)]

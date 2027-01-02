@@ -1099,6 +1099,14 @@ impl WorktreeManager {
             .lines()
             .filter_map(|line| line.strip_prefix("!! "))
             .map(|path| path.trim_matches('"').to_string())
+            .filter(|path| {
+                let trimmed = path.trim_end_matches('/');
+                trimmed != fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME
+                    && !trimmed.starts_with(&format!(
+                        "{}/",
+                        fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME
+                    ))
+            })
             .collect())
     }
 
@@ -2471,6 +2479,29 @@ mod tests {
                 .any(|entry| entry.name == "dirty")
         );
         manager.remove("dirty", true).expect("forced remove");
+        assert!(!worktree.path.exists());
+    }
+
+    #[test]
+    fn remove_allows_daemon_owned_scratch_without_force() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        let worktree = manager.create("scratch-lane", "HEAD").expect("create");
+        let scratch = worktree
+            .path
+            .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+        std::fs::create_dir_all(scratch.join("cargo-home").join("registry")).expect("scratch");
+        std::fs::write(scratch.join(".gitignore"), "*\n").expect("gitignore");
+        assert!(
+            manager
+                .ignored_paths("scratch-lane")
+                .expect("ignored paths")
+                .is_empty(),
+            "daemon-owned scratch must be exempt from the ignored-path guard"
+        );
+        manager
+            .remove("scratch-lane", false)
+            .expect("remove without force");
         assert!(!worktree.path.exists());
     }
 
