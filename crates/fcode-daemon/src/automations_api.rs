@@ -15,12 +15,14 @@ use fcode_core::StartSessionRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config_raw::ConfigRoots;
 use crate::schedule::{self, AutomationDraft, ScheduleError};
 use crate::state::DaemonState;
 
 #[derive(Clone)]
 struct SchedulePath(PathBuf);
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -161,6 +163,7 @@ async fn build_plan_response(
     path: &Path,
     request: PlanRequest,
     state: Option<&DaemonState>,
+    plugins_json: &Path,
 ) -> Result<Json<Value>, ApiError> {
     let PlanRequest {
         description,
@@ -210,7 +213,12 @@ async fn build_plan_response(
                 prompt: Some(format!(
                     "Refine this automation draft with the user.\nDescription: {description}\nDraft:\n{draft_json}"
                 )),
-                options: fcode_core::SessionOptions::default(),
+                options: fcode_core::SessionOptions {
+                    workspace_instructions: crate::extensions::default_workspace_instructions(
+                        plugins_json,
+                    ),
+                    ..fcode_core::SessionOptions::default()
+                },
             };
             match state.engine.start_session(request).await {
                 Ok(started) => planner_session_id = Some(started.summary.id.to_string()),
@@ -274,9 +282,11 @@ async fn list_automations(
 async fn plan_automation(
     State(state): State<Arc<DaemonState>>,
     Extension(SchedulePath(path)): Extension<SchedulePath>,
+    roots: Option<Extension<ConfigRoots>>,
     Json(request): Json<PlanRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    build_plan_response(&path, request, Some(state.as_ref())).await
+    let roots = roots.map_or_else(|| state.config_roots().clone(), |Extension(roots)| roots);
+    build_plan_response(&path, request, Some(state.as_ref()), &roots.plugins_file).await
 }
 
 async fn apply_automation(
@@ -311,13 +321,16 @@ async fn delete_automation(
 async fn run_automation(
     State(state): State<Arc<DaemonState>>,
     Extension(SchedulePath(path)): Extension<SchedulePath>,
+    roots: Option<Extension<ConfigRoots>>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session_id = schedule::run_now(
+    let roots = roots.map_or_else(|| state.config_roots().clone(), |Extension(roots)| roots);
+    let session_id = schedule::run_now_with_plugins(
         state.engine.as_ref(),
         &path,
         &id,
         Some(Arc::clone(&state.permissions)),
+        &roots.plugins_file,
     )
     .await
     .map_err(schedule_error)?;
@@ -344,7 +357,13 @@ mod tests {
         Extension(SchedulePath(path)): Extension<SchedulePath>,
         Json(request): Json<PlanRequest>,
     ) -> Result<Json<Value>, ApiError> {
-        build_plan_response(&path, request, None).await
+        build_plan_response(
+            &path,
+            request,
+            None,
+            &crate::extensions::plugins_json_path(),
+        )
+        .await
     }
 
     fn test_router(path: PathBuf) -> Router {
@@ -467,5 +486,68 @@ mod tests {
         let listed = json_body(response).await;
         assert_eq!(listed["suggestions"].as_array().unwrap().len(), 4);
         assert!(listed["jobs"].as_array().unwrap().is_empty());
+    }
+
+    struct PlannerBackend;
+
+    #[async_trait::async_trait]
+    impl fcode_core::ModelBackend for PlannerBackend {
+        async fn complete(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelReply, fcode_core::CoreError> {
+            Ok(fcode_core::ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                attempts: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn automation_planner_session_instructions_honor_global_disable() {
+        let temp = tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let plugins = temp.path().join("plugins.json");
+        std::fs::write(
+            &plugins,
+            json!({"plugins": {"workspace_instructions": false}}).to_string(),
+        )
+        .expect("plugins");
+        let engine = fcode_core::SessionEngine::open(
+            temp.path().join("planner.sqlite3"),
+            Arc::new(PlannerBackend),
+        )
+        .expect("engine");
+        let state = DaemonState::new(engine);
+        let schedule_path = temp.path().join("schedules.json");
+        let planned = build_plan_response(
+            &schedule_path,
+            PlanRequest {
+                description: "Every weekday at 9am review open pull requests".to_string(),
+                cwd: Some(workspace.display().to_string()),
+                model: Some("mock-provider/mock-model-fast".to_string()),
+                existing_id: None,
+                spawn_planner_session: true,
+            },
+            Some(&state),
+            &plugins,
+        )
+        .await
+        .expect("plan");
+        let planner_session_id = planned.0["planner_session_id"]
+            .as_str()
+            .expect("planner session")
+            .parse::<fcode_protocol::SessionId>()
+            .expect("session id");
+        assert_eq!(
+            state
+                .engine
+                .session_options(planner_session_id)
+                .workspace_instructions,
+            Some(false)
+        );
     }
 }

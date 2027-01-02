@@ -219,12 +219,36 @@ def read_pss_bytes(pid: int) -> int | None:
     return None
 
 
-def sum_tree_pss(root_pid: int, pgid: int) -> int:
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    close = stat.rfind(")")
+    if close < 0:
+        return True
+    fields = stat[close + 2 :].split()
+    return not (len(fields) >= 1 and fields[0] == "Z")
+
+
+def sum_tree_pss(root_pid: int, pgid: int) -> int | None:
     total = 0
     for pid in sorted(tree_pids(root_pid, pgid)):
         value = read_pss_bytes(pid)
-        if value is not None:
-            total += value
+        if value is None:
+            # A process that exited between the tree scan and the read is
+            # skipped; a live process without readable smaps_rollup makes
+            # the whole run unavailable instead of reporting a fake zero.
+            if pid_alive(pid):
+                return None
+            continue
+        total += value
     return total
 
 
@@ -378,6 +402,11 @@ def run_once(
                 "exit_code": proc.returncode,
             }, temp
         idle_pss = sum_tree_pss(proc.pid, pgid)
+        if idle_pss is None:
+            return {
+                "status": "not_measured",
+                "reason": "PSS unavailable for a live process in the tree",
+            }, temp
         return {
             "status": "measured",
             "time_to_first_input_ms": echo_ms,

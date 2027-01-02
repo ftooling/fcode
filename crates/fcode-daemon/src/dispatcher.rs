@@ -41,7 +41,8 @@ use crate::workspace_lock::WorkspaceLockRegistry;
 
 /// Maximum bytes returned from one tool invocation.
 pub const MAX_TOOL_OUTPUT: usize = 32 * 1024;
-/// Maximum shell runtime.
+/// Maximum shell runtime. Stays below the engine default tool timeout so a
+/// shell command reports its own timeout before the engine deadline fires.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[cfg(test)]
@@ -533,22 +534,27 @@ impl WorkspaceDispatcher {
             return Ok((bounded(out.join("\n")), None));
         }
         let path = Self::authorize(policy, &args.path, Access::Read, "read_file")?;
-        let (file, bytes) = read_anchored_with_bytes(&path).map_err(tools_error)?;
-        if args.start_line.is_none() && args.end_line.is_none() {
-            let (output, truncated) = bounded_with_status(file.render());
-            let pending = (!truncated).then_some(PendingReadHash::Local { path, bytes });
-            return Ok((output, pending));
-        }
-        let total = u32::try_from(file.len()).unwrap_or(u32::MAX);
-        let start = args.start_line.unwrap_or(1).max(1).min(total.max(1));
-        let end = args.end_line.unwrap_or(total).max(start).min(total.max(1));
-        let mut out = Vec::new();
-        for line in start..=end {
-            if let (Some(text), Some(anchor)) = (file.line(line), file.anchor(line)) {
-                out.push(format!("{anchor}|{text}"));
+        let start_line = args.start_line;
+        let end_line = args.end_line;
+        run_blocking_tool(move || {
+            let (file, bytes) = read_anchored_with_bytes(&path).map_err(tools_error)?;
+            if start_line.is_none() && end_line.is_none() {
+                let (output, truncated) = bounded_with_status(file.render());
+                let pending = (!truncated).then_some(PendingReadHash::Local { path, bytes });
+                return Ok((output, pending));
             }
-        }
-        Ok((bounded(out.join("\n")), None))
+            let total = u32::try_from(file.len()).unwrap_or(u32::MAX);
+            let start = start_line.unwrap_or(1).max(1).min(total.max(1));
+            let end = end_line.unwrap_or(total).max(start).min(total.max(1));
+            let mut out = Vec::new();
+            for line in start..=end {
+                if let (Some(text), Some(anchor)) = (file.line(line), file.anchor(line)) {
+                    out.push(format!("{anchor}|{text}"));
+                }
+            }
+            Ok((bounded(out.join("\n")), None))
+        })
+        .await
     }
 
     /// Publish a deferred whole-file read hash after `post_tool` allows it.
@@ -649,21 +655,28 @@ impl WorkspaceDispatcher {
                 .collect::<Vec<_>>();
             return Ok(bounded(hits.join("\n")));
         }
-        let mut engine = SearchEngine::new(policy.root()).with_policy(Arc::new(policy.clone()));
-        if let Some(limit) = args.limit {
-            engine = engine.with_limit(limit);
-        }
-        let hits = engine.search(&args.query).map_err(tools_error)?;
-        let mut out = Vec::new();
-        for hit in hits {
-            match (hit.line, hit.text) {
-                (Some(line), Some(text)) => {
-                    out.push(format!("{}:{line}: {text}", hit.path.display()))
-                }
-                _ => out.push(hit.path.display().to_string()),
+        let root = policy.root().to_path_buf();
+        let policy = policy.clone();
+        let query = args.query;
+        let limit = args.limit;
+        run_blocking_tool(move || {
+            let mut engine = SearchEngine::new(&root).with_policy(Arc::new(policy));
+            if let Some(limit) = limit {
+                engine = engine.with_limit(limit);
             }
-        }
-        Ok(bounded(out.join("\n")))
+            let hits = engine.search(&query).map_err(tools_error)?;
+            let mut out = Vec::new();
+            for hit in hits {
+                match (hit.line, hit.text) {
+                    (Some(line), Some(text)) => {
+                        out.push(format!("{}:{line}: {text}", hit.path.display()))
+                    }
+                    _ => out.push(hit.path.display().to_string()),
+                }
+            }
+            Ok(bounded(out.join("\n")))
+        })
+        .await
     }
 
     fn edit_file(
@@ -784,6 +797,22 @@ impl WorkspaceDispatcher {
         let args: Args = parse(arguments)?;
         let path = Self::authorize(policy, &args.path, Access::Write, "write_file")?;
         let recorded = self.file_hashes.get(invocation.session_id, &path);
+        match std::fs::metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(CoreError::Workspace(format!(
+                    "write_file refuses to overwrite non-regular file {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CoreError::Workspace(format!(
+                    "write_file could not stat {} before overwriting: {error}",
+                    path.display()
+                )));
+            }
+        }
         let (existed, previous) = match std::fs::read(&path) {
             Ok(current) => {
                 let current_hash = sha256(&current);
@@ -937,21 +966,24 @@ impl WorkspaceDispatcher {
             Some(path) => Self::authorize(policy, &path, Access::Read, "list_dir")?,
             None => policy.root().to_path_buf(),
         };
-        let mut entries = std::fs::read_dir(&root)
-            .map_err(|error| CoreError::Workspace(format!("list_dir: {error}")))?
-            .flatten()
-            .map(|entry| {
-                let kind = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    "dir "
-                } else {
-                    "file"
-                };
-                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                format!("{kind} {size:>10} {}", entry.file_name().to_string_lossy())
-            })
-            .collect::<Vec<_>>();
-        entries.sort();
-        Ok(bounded(entries.join("\n")))
+        run_blocking_tool(move || {
+            let mut entries = std::fs::read_dir(&root)
+                .map_err(|error| CoreError::Workspace(format!("list_dir: {error}")))?
+                .flatten()
+                .map(|entry| {
+                    let kind = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        "dir "
+                    } else {
+                        "file"
+                    };
+                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    format!("{kind} {size:>10} {}", entry.file_name().to_string_lossy())
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            Ok(bounded(entries.join("\n")))
+        })
+        .await
     }
 
     async fn glob_files(
@@ -991,23 +1023,27 @@ impl WorkspaceDispatcher {
             files.sort();
             return Ok(bounded(files.join("\n")));
         }
-        let pattern = policy.root().join(&args.pattern).display().to_string();
-        let mut files = Vec::new();
-        for entry in glob::glob(&pattern)
-            .map_err(|error| CoreError::InvalidRequest(error.to_string()))?
-            .flatten()
-        {
-            if files.len() >= limit {
-                break;
-            }
-            if entry.is_file()
-                && let Ok(relative) = entry.strip_prefix(policy.root())
+        let root = policy.root().to_path_buf();
+        let pattern = root.join(&args.pattern).display().to_string();
+        run_blocking_tool(move || {
+            let mut files = Vec::new();
+            for entry in glob::glob(&pattern)
+                .map_err(|error| CoreError::InvalidRequest(error.to_string()))?
+                .flatten()
             {
-                files.push(relative.display().to_string());
+                if files.len() >= limit {
+                    break;
+                }
+                if entry.is_file()
+                    && let Ok(relative) = entry.strip_prefix(&root)
+                {
+                    files.push(relative.display().to_string());
+                }
             }
-        }
-        files.sort();
-        Ok(bounded(files.join("\n")))
+            files.sort();
+            Ok(bounded(files.join("\n")))
+        })
+        .await
     }
 
     fn delete_file(
@@ -1493,6 +1529,51 @@ impl WorkspaceDispatcher {
     }
 }
 
+/// Run synchronous local filesystem or search work on the blocking pool so the
+/// engine deadline can fire while the operation is still in progress.
+async fn run_blocking_tool<T, F>(work: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| CoreError::Backend(format!("tool blocking task failed: {error}")))?
+}
+
+/// Run one synchronous workspace mutation on the blocking pool while moving
+/// the workspace lock guard into the blocking closure. If the engine deadline
+/// drops the dispatch future, the closure still owns the guard until the
+/// filesystem write finishes, so a subsequent session cannot interleave.
+/// The guard is returned to the caller so post-edit diagnostics can run while
+/// the workspace lock is still held.
+async fn run_blocking_mutation<T, F>(
+    workspace_lock: Option<crate::workspace_lock::WorkspaceLockGuard>,
+    work: F,
+) -> (
+    Result<T, CoreError>,
+    Option<crate::workspace_lock::WorkspaceLockGuard>,
+)
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        let outcome = work();
+        (outcome, workspace_lock)
+    })
+    .await
+    {
+        Ok((outcome, guard)) => (outcome, guard),
+        Err(error) => (
+            Err(CoreError::Backend(format!(
+                "tool blocking task failed: {error}"
+            ))),
+            None,
+        ),
+    }
+}
+
 #[async_trait]
 impl ToolDispatcher for WorkspaceDispatcher {
     async fn bind_invocation_cwd(
@@ -1652,7 +1733,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
                     .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
             })
         };
-        let _workspace_lock = if env_id == DEFAULT_ENVIRONMENT_ID
+        let workspace_lock = if env_id == DEFAULT_ENVIRONMENT_ID
             && let Some(locks) = &self.workspace_locks
             && crate::workspace_lock::is_mutating_tool(&invocation.tool, &invocation.arguments)
         {
@@ -1668,6 +1749,7 @@ impl ToolDispatcher for WorkspaceDispatcher {
         let approved = invocation.approved_by_user && mode == Some(PermissionMode::Ask);
         let mode_label = mode.map(|mode| mode.as_str());
         let mut pending_read_hash: Option<PendingReadHash> = None;
+        let mut mutation_guard: Option<crate::workspace_lock::WorkspaceLockGuard> = None;
         let result = match invocation.tool.as_str() {
             "read_file" => {
                 match self
@@ -1685,8 +1767,30 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 self.search(&policy, &invocation.arguments, &env_id, &effective_cwd)
                     .await
             }
-            "edit_file" => self.edit_file(&policy, &invocation.arguments, &invocation),
-            "write_file" => self.write_file(&policy, &invocation.arguments, &invocation),
+            "edit_file" => {
+                let dispatcher = self.clone();
+                let policy = policy.clone();
+                let arguments = invocation.arguments.clone();
+                let invocation = invocation.clone();
+                let (outcome, guard) = run_blocking_mutation(workspace_lock, move || {
+                    dispatcher.edit_file(&policy, &arguments, &invocation)
+                })
+                .await;
+                mutation_guard = guard;
+                outcome
+            }
+            "write_file" => {
+                let dispatcher = self.clone();
+                let policy = policy.clone();
+                let arguments = invocation.arguments.clone();
+                let invocation = invocation.clone();
+                let (outcome, guard) = run_blocking_mutation(workspace_lock, move || {
+                    dispatcher.write_file(&policy, &arguments, &invocation)
+                })
+                .await;
+                mutation_guard = guard;
+                outcome
+            }
             "run_command" => {
                 self.run_command(
                     &policy,
@@ -1719,7 +1823,18 @@ impl ToolDispatcher for WorkspaceDispatcher {
                 self.glob_files(&policy, &invocation.arguments, &env_id, &effective_cwd)
                     .await
             }
-            "delete_file" => self.delete_file(&policy, &invocation.arguments, &invocation),
+            "delete_file" => {
+                let dispatcher = self.clone();
+                let policy = policy.clone();
+                let arguments = invocation.arguments.clone();
+                let invocation = invocation.clone();
+                let (outcome, guard) = run_blocking_mutation(workspace_lock, move || {
+                    dispatcher.delete_file(&policy, &arguments, &invocation)
+                })
+                .await;
+                mutation_guard = guard;
+                outcome
+            }
             "git_status" => {
                 self.git_read(
                     &policy,
@@ -1787,6 +1902,10 @@ impl ToolDispatcher for WorkspaceDispatcher {
         {
             append_bounded(output, &diagnostics);
         }
+        // Keep the workspace mutation lock through post-edit diagnostics so an
+        // undo or concurrent session cannot rewrite the file while diagnostics
+        // are collected.
+        drop(mutation_guard);
         let mut post_note: Option<String> = None;
         if let Some(plugins) = &self.plugins {
             let output_for_middleware = match &result {
@@ -3178,6 +3297,336 @@ message = "post reviewed"
         );
         hashes.invalidate_paths(session, [canonical_new]);
         assert!(!hashes.contains(session, &alias_new));
+    }
+
+    #[tokio::test]
+    async fn timed_out_blocking_mutation_holds_workspace_lock_until_write_finishes() {
+        use crate::workspace_lock::{WorkspaceLockError, WorkspaceLockRegistry};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = dunce::canonicalize(dir.path()).expect("canonical");
+        let locks = Arc::new(WorkspaceLockRegistry::with_config(
+            dir.path().join("locks"),
+            Duration::from_millis(120),
+        ));
+        let dispatcher = WorkspaceDispatcher::new();
+        let policy = Policy::new(&canonical).expect("policy");
+        let session_one = SessionId::new();
+        let session_two = SessionId::new();
+        let invocation = ToolInvocation {
+            session_id: session_one,
+            cwd: canonical.clone(),
+            bound_cwd: None,
+            turn_id: TurnId::new(),
+            call_id: fcode_protocol::ToolCallId::new(),
+            tool: "write_file".to_string(),
+            arguments: serde_json::json!({"path": "blocked.txt", "content": "committed\n"}),
+            approved_by_user: false,
+        };
+        let guard = locks.acquire(session_one, &canonical).await.expect("lock");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let dispatcher_for_task = dispatcher.clone();
+        let policy_for_task = policy.clone();
+        let invocation_for_task = invocation.clone();
+        let task = tokio::spawn(async move {
+            let (result, _guard) = run_blocking_mutation(Some(guard), move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                let result = dispatcher_for_task.write_file(
+                    &policy_for_task,
+                    &invocation_for_task.arguments,
+                    &invocation_for_task,
+                );
+                let _ = finished_tx.send(());
+                result
+            })
+            .await;
+            result
+        });
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            while started_rx.try_recv().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "blocking mutation did not start");
+        // Abort the dispatch future like the engine deadline does. The
+        // blocking closure must still own the workspace lock until its write
+        // finishes.
+        task.abort();
+        let _ = task.await;
+
+        let busy = locks
+            .acquire(session_two, &canonical)
+            .await
+            .expect_err("lock must stay held by the blocking mutation");
+        assert!(
+            matches!(busy, WorkspaceLockError::Busy { .. }),
+            "unexpected lock error: {busy:?}"
+        );
+        assert!(
+            !canonical.join("blocked.txt").exists(),
+            "write must not run before the blocking closure is released"
+        );
+
+        release_tx.send(()).expect("release blocking write");
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking write finished");
+        assert_eq!(
+            std::fs::read_to_string(canonical.join("blocked.txt")).expect("read"),
+            "committed\n"
+        );
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match locks.acquire(session_two, &canonical).await {
+                    Ok(guard) => break guard,
+                    Err(WorkspaceLockError::Busy { .. }) => tokio::task::yield_now().await,
+                    Err(error) => panic!("unexpected lock error: {error}"),
+                }
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "workspace lock must be released after the blocking mutation ends"
+        );
+    }
+
+    struct ReleaseSenderOnDrop(std::sync::mpsc::Sender<()>);
+
+    impl Drop for ReleaseSenderOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_waits_for_workspace_lock_and_keeps_restored_bytes() {
+        use crate::checkpoints::CheckpointStore;
+        use crate::permission::{PermissionMode, PermissionRegistry};
+        use crate::state::DaemonState;
+        use crate::workspace_lock::WorkspaceLockRegistry;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use fcode_core::{
+            CoreError, ModelBackend, ModelReply, ModelRequest, SessionEngine, StartSessionRequest,
+        };
+        use fcode_protocol::{ToolCallId, TurnId};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        struct NoopBackend;
+
+        #[async_trait::async_trait]
+        impl ModelBackend for NoopBackend {
+            async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+                Ok(ModelReply {
+                    text: "ok".to_string(),
+                    reasoning: None,
+                    usage: None,
+                    attempts: 1,
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let canonical_workspace = dunce::canonicalize(&workspace).expect("canonical workspace");
+        let target = canonical_workspace.join("target.txt");
+        std::fs::write(&target, "original\n").expect("seed");
+        let checkpoints = Arc::new(CheckpointStore::new(temp.path().join("checkpoints")));
+        let permissions = Arc::new(PermissionRegistry::new());
+        let locks = Arc::new(WorkspaceLockRegistry::with_config(
+            temp.path().join("locks"),
+            Duration::from_secs(5),
+        ));
+        let engine = SessionEngine::open_with_parts(
+            temp.path().join("undo-race.sqlite3"),
+            Arc::new(NoopBackend),
+            None,
+            None,
+        )
+        .expect("engine");
+        let state = Arc::new(
+            DaemonState::new(engine)
+                .with_checkpoints(Arc::clone(&checkpoints))
+                .with_permissions(Arc::clone(&permissions))
+                .with_workspace_locks(Arc::clone(&locks)),
+        );
+        let started = state
+            .engine
+            .start_session(StartSessionRequest {
+                cwd: workspace.display().to_string(),
+                model: "mock/model".to_string(),
+                title: Some("undo lock race".to_string()),
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("start session");
+        let session = started.summary.id;
+        permissions.set(session, PermissionMode::AutoEdit);
+        let turn = TurnId::new();
+        let call = ToolCallId::new();
+        checkpoints
+            .save(
+                session,
+                turn,
+                call,
+                &canonical_workspace,
+                &target,
+                true,
+                b"original\n",
+            )
+            .expect("save checkpoint");
+        std::fs::write(&target, "edited\n").expect("edit target");
+        let app = crate::http::router(Arc::clone(&state));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let _release_guard = ReleaseSenderOnDrop(release_tx.clone());
+        let guard = locks
+            .acquire(session, &canonical_workspace)
+            .await
+            .expect("workspace lock");
+        let mutation_target = target.clone();
+        let mutation = tokio::spawn(async move {
+            let (result, _guard) = run_blocking_mutation(Some(guard), move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                std::fs::write(&mutation_target, "late\n")
+                    .map_err(|error| CoreError::Workspace(error.to_string()))?;
+                let _ = finished_tx.send(());
+                Ok::<(), CoreError>(())
+            })
+            .await;
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("blocking mutation started")
+            .expect("mutation start signal");
+        // Abort the dispatch future while the write is paused, matching an
+        // engine tool timeout whose blocking closure keeps the lock.
+        mutation.abort();
+        let _ = mutation.await;
+
+        let undo_app = app.clone();
+        let undo_request = tokio::spawn(async move {
+            undo_app
+                .oneshot(
+                    Request::post(format!("/api/v1/sessions/{session}/undo"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"turn_id": turn.to_string()}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+        });
+        let session_text = session.to_string();
+        let queued = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let overview = locks.overview();
+                let waiting = overview["locks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["waiters"].as_array().is_some_and(|waiters| {
+                            waiters
+                                .iter()
+                                .any(|waiter| waiter.as_str() == Some(session_text.as_str()))
+                        })
+                    });
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "undo must wait for the workspace lock");
+        assert!(
+            !undo_request.is_finished(),
+            "undo must not complete while the timed-out mutation holds the lock"
+        );
+
+        release_tx.send(()).expect("release delayed write");
+        tokio::time::timeout(Duration::from_secs(5), finished_rx)
+            .await
+            .expect("delayed write finished")
+            .expect("mutation finish signal");
+        let response = tokio::time::timeout(Duration::from_secs(5), undo_request)
+            .await
+            .expect("undo finished")
+            .expect("undo join")
+            .expect("undo response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "original\n",
+            "undo must restore after the in-flight write and keep the restored bytes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_file_tools_reject_named_pipe_without_blocking() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = dunce::canonicalize(dir.path()).expect("canonical");
+        let fifo = canonical.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+
+        for (tool, arguments, expected) in [
+            (
+                "read_file",
+                serde_json::json!({"path": "pipe"}),
+                "not a regular file",
+            ),
+            (
+                "write_file",
+                serde_json::json!({"path": "pipe", "content": "blocked\n"}),
+                "non-regular file",
+            ),
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                dispatcher.dispatch(ToolInvocation {
+                    session_id: session,
+                    cwd: canonical.clone(),
+                    bound_cwd: None,
+                    turn_id: TurnId::new(),
+                    call_id: fcode_protocol::ToolCallId::new(),
+                    tool: tool.to_string(),
+                    arguments,
+                    approved_by_user: false,
+                }),
+            )
+            .await
+            .expect("non-regular file rejection must not block");
+            let error = result.expect_err("FIFO must be rejected");
+            assert!(
+                error.to_string().contains(expected),
+                "{tool}: unexpected error: {error}"
+            );
+        }
     }
 }
 

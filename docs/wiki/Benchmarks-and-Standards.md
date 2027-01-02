@@ -19,19 +19,20 @@ Reproduce with `scripts/bench-compare.sh` and
 `scripts/bench-compare-windows.ps1`.
 
 These tables are historical v1.0.6 evidence and remain the latest committed
-baseline until a maintainer manually runs the benchmarks workflow and commits
-its artifacts to refresh `benchmarks/results.json`. The workflow now pins
-`jcode` v1.12.0, DeepSeek Harness (`dsh`) 0.4.0-rc.1, Goose v1.64.0, Crush
-v1.2.1, and `pi` v1.12.0 alongside the existing tools, verifies official
-checksums, and does not run curl-to-shell installers. The next CI run emits
-schema 2 with interactive time to first input, idle PSS, and PSS per additional
-session. See
+baseline until a maintainer manually runs the benchmarks workflow via workflow
+dispatch and commits its artifacts to refresh `benchmarks/results.json`.
+The workflow now pins `jcode` v1.12.0, DeepSeek Harness (`dsh`) 0.4.0-rc.1,
+Goose v1.64.0, Crush v1.2.1, and `pi` v1.12.0 alongside the existing tools,
+verifies official checksums, and does not run curl-to-shell installers. The
+next CI run emits schema 2 with interactive time to first input, idle PSS,
+and PSS per additional session. See
 [docs/BENCHMARKS.md](https://github.com/ftooling/fcode/blob/main/docs/BENCHMARKS.md)
 for the eligibility table, license terms, and method limits.
 
 `pingdotgg/t3code` (version 0.1.18, MIT) is pinned as a separate
-`category: "control_plane"` reference for future benchmark runs and is absent
-from the committed schema 1 `results.json`; when recorded, it is excluded from
+`category: "control_plane"` record produced by the updated benchmark scripts
+in a future run; it is not yet present in the committed schema 1
+`results.json`; when recorded, it is excluded from
 the single-binary agent CLI composite. It is an Electron and
 Node.js/TypeScript orchestration UI and `t3` CLI over external agent CLIs and
 ACP providers, not a standalone native agent loop. Attribution is factual only:

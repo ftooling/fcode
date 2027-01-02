@@ -75,6 +75,7 @@ fn request() -> ModelRequest {
         system_prompt_append: None,
         max_tokens: None,
         workspace_baseline: None,
+        workspace_instructions: None,
     }
 }
 
@@ -88,6 +89,7 @@ fn reply() -> ModelReply {
             reasoning_tokens: None,
             cached_input_tokens: None,
         }),
+        attempts: 1,
     }
 }
 
@@ -164,6 +166,7 @@ fn engine_emits_one_gen_ai_span_per_turn() {
                     reasoning_tokens: None,
                     cached_input_tokens: None,
                 }),
+                attempts: 1,
             })
         }
     }

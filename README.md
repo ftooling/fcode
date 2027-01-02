@@ -7,7 +7,9 @@
 
 <h1 align="center">fcode</h1>
 
-[English](README.md) | [Türkçe](README.tr.md)
+<p align="center">
+  <strong>English</strong> · <a href="README.tr.md">Türkçe</a> · <a href="docs/localized/README.fa.md">Persian (fa)</a>
+</p>
 
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
@@ -108,7 +110,7 @@ fcode run "..."      # single-shot headless run
 
 ## Benchmarks
 
-Historical v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) remains the latest committed baseline. A maintainer must manually run the benchmarks workflow and commit its artifacts to refresh `benchmarks/results.json` and the harness JSON: 1.27 ms warm `fcode --version` startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS for the same command, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Historical v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) remains the latest committed baseline. A maintainer must manually run the benchmarks workflow via workflow dispatch and commit its artifacts to refresh `benchmarks/results.json` and the harness JSON: 1.27 ms warm `fcode --version` startup on Ubuntu (30.92 ms on Windows), 4.1 MiB peak RSS for the same command, 46,269 `LINE#HASH` edits/s, and 7/7 (100.0%) on Hermes Harness-Bench. Full tables and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
 <summary>How fcode compares (upstream docs checked 2026-12-23; measured CLI versions from run 51396888809 and results.json)</summary>
@@ -127,7 +129,7 @@ Historical v1.0.6 evidence ([run 51396888809](https://github.com/ftooling/fcode/
 | **Aider** | Python CLI | Terminal CLI | LiteLLM | Search/replace + auto-commits; architect/editor + repo map | Repo map only (no MCP/ACP) |
 | **pingdotgg/t3code** (control plane) | Electron + Node.js/TypeScript | Web and mobile orchestration UI, `t3` CLI | Drives external agent CLIs and ACP providers; no standalone model loop | Delegates edits and tools to driven agents; multi-CLI orchestration | ACP and external agent CLI orchestration |
 
-Measured CLI versions come from [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) and [results.json](benchmarks/results.json). `pingdotgg/t3code` (version 0.1.18) is planned as a separate `category: "control_plane"` record in future benchmark runs and is absent from the committed schema 1 `results.json`; when recorded, it is excluded from the single-binary agent CLI benchmark composite. It is MIT-licensed; attribution is factual only, not affiliated with T3 Tools, Inc., with no T3 branding. Its remote web/mobile UX maturity and behavioral prompt evals are areas where `fcode` currently trails.
+Measured CLI versions come from [run 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) and [results.json](benchmarks/results.json). `pingdotgg/t3code` (version 0.1.18) is produced as a separate `category: "control_plane"` record by the updated benchmark scripts in a future run; it is not yet present in the committed schema 1 `results.json`; when recorded, it is excluded from the single-binary agent CLI benchmark composite. It is MIT-licensed; attribution is factual only, not affiliated with T3 Tools, Inc., with no T3 branding. Its remote web/mobile UX maturity and behavioral prompt evals are areas where `fcode` currently trails.
 
 </details>
 

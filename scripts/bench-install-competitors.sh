@@ -67,7 +67,7 @@ process.stdout.write(hash.digest("base64"));
 
 download_verified() {
   local url="$1" expected="$2" out="$3"
-  curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$out"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$url" -o "$out"
   local actual
   actual="$(sha256_file "$out")"
   if [ "$actual" != "$expected" ]; then
@@ -141,7 +141,7 @@ install_npm_tool() {
   local prefix="$root/tools/$tool"
   local archive="$root/dl/${tool}.tgz"
   mkdir -p "$prefix"
-  curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$archive"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$url" -o "$archive"
   local expected="${integrity#sha512-}"
   local actual
   actual="$(sha512_b64_file "$archive")"
@@ -179,8 +179,13 @@ install_release_tool() {
     return 1
   fi
   if [ "$kind" = "exe" ]; then
-    mv "$archive" "$prefix/$executable"
-    chmod +x "$prefix/$executable" 2>/dev/null || true
+    if ! mv "$archive" "$prefix/$executable"; then
+      return 1
+    fi
+    if ! chmod +x "$prefix/$executable"; then
+      return 1
+    fi
+    [ -x "$prefix/$executable" ] || return 1
     append_path "$prefix"
     record_tree "$tool" "$prefix"
     return 0
@@ -195,44 +200,77 @@ install_release_tool() {
       if [ "$platform" = "windows" ]; then
         binary="$(find_file "$prefix" "jcode.exe")"
         [ -n "$binary" ] || return 1
-        [ "$binary" = "$prefix/jcode.exe" ] || mv "$binary" "$prefix/jcode.exe"
-        chmod +x "$prefix/jcode.exe" 2>/dev/null || true
+        if [ "$binary" != "$prefix/jcode.exe" ]; then
+          if ! mv "$binary" "$prefix/jcode.exe"; then
+            return 1
+          fi
+        fi
+        if ! chmod +x "$prefix/jcode.exe"; then
+          return 1
+        fi
         append_path "$prefix"
       else
         local launcher
         launcher="$(find "$prefix" -maxdepth 1 -type f -name 'jcode-linux-x86_64' -print -quit 2>/dev/null || true)"
         [ -n "$launcher" ] || return 1
-        mv "$launcher" "$prefix/jcode"
+        if ! mv "$launcher" "$prefix/jcode"; then
+          return 1
+        fi
         find "$prefix" -maxdepth 1 -type f \( -name '*.bin' -o -name 'libssl.so*' -o -name 'libcrypto.so*' \) -exec chmod +x {} +
-        chmod +x "$prefix/jcode"
+        if ! chmod +x "$prefix/jcode"; then
+          return 1
+        fi
         append_path "$prefix"
       fi
       ;;
-    opencode|t3code)
+    opencode)
       binary="$(find_file "$prefix" "$executable")"
       [ -n "$binary" ] || return 1
       if [ "$binary" != "$prefix/$executable" ]; then
-        mv "$binary" "$prefix/$executable"
+        if ! mv "$binary" "$prefix/$executable"; then
+          return 1
+        fi
       fi
-      chmod +x "$prefix/$executable"
+      if ! chmod +x "$prefix/$executable"; then
+        return 1
+      fi
       append_path "$prefix"
+      ;;
+    t3code)
+      # Keep the t3 bundle intact: the executable stays next to its bundled
+      # lib/, node_modules/ and client/ so its $ORIGIN/lib RUNPATH keeps
+      # resolving libatomic.so.1.
+      binary="$(find_file "$prefix" "$executable")"
+      [ -n "$binary" ] || return 1
+      if ! chmod +x "$binary"; then
+        return 1
+      fi
+      append_path "$(dirname "$binary")"
       ;;
     crush)
       binary="$(find_file "$prefix" "$executable")"
       [ -n "$binary" ] || return 1
       if [ "$binary" != "$prefix/$executable" ]; then
-        mv "$binary" "$prefix/$executable"
+        if ! mv "$binary" "$prefix/$executable"; then
+          return 1
+        fi
       fi
-      chmod +x "$prefix/$executable"
+      if ! chmod +x "$prefix/$executable"; then
+        return 1
+      fi
       append_path "$prefix"
       ;;
     goose)
       binary="$(find_file "$prefix" "$executable")"
       [ -n "$binary" ] || return 1
       if [ "$binary" != "$prefix/$executable" ]; then
-        mv "$binary" "$prefix/$executable"
+        if ! mv "$binary" "$prefix/$executable"; then
+          return 1
+        fi
       fi
-      chmod +x "$prefix/$executable"
+      if ! chmod +x "$prefix/$executable"; then
+        return 1
+      fi
       append_path "$prefix"
       ;;
     pi)
@@ -243,10 +281,14 @@ install_release_tool() {
       fi
       [ -n "$binary" ] || return 1
       if [ "$platform" = "windows" ] && [ "$binary" != "$prefix/$executable" ]; then
-        mv "$binary" "$prefix/$executable"
+        if ! mv "$binary" "$prefix/$executable"; then
+          return 1
+        fi
         binary="$prefix/$executable"
       fi
-      chmod +x "$binary"
+      if ! chmod +x "$binary"; then
+        return 1
+      fi
       append_path "$(dirname "$binary")"
       ;;
     *)

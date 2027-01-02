@@ -7,8 +7,8 @@ were built/installed and measured together; unavailable tools are marked
 `N/A (not installed)` or `N/A (install failed)` and never guessed.
 
 The latest committed baseline is the historical v1.0.6 run. It remains the
-published evidence until a maintainer manually runs the benchmarks workflow and
-commits its artifacts to refresh `benchmarks/results.json` and
+published evidence until a maintainer manually runs the benchmarks workflow via
+workflow dispatch and commits its artifacts to refresh `benchmarks/results.json` and
 `benchmarks/harness-bench-v<version>.json`. Raw evidence for that v1.0.6
 baseline: `benchmarks/results.json` (schema 1, release 1.0.6) and
 `benchmarks/harness-bench-v1.0.6.json`, from
@@ -71,9 +71,9 @@ measured fairly are recorded as `N/A (install failed)`, `N/A (not installed)`, o
 
 ### Separate control-plane reference: `pingdotgg/t3code` v0.1.18
 
-`pingdotgg/t3code` is planned as a separate `category: "control_plane"` record
-for future benchmark runs and is absent from the committed schema 1
-`results.json`; when recorded, it is excluded from the single-binary agent CLI
+`pingdotgg/t3code` is produced as a separate `category: "control_plane"` record
+by the updated benchmark scripts in a future run; it is not yet present in the
+committed schema 1 `results.json`; when recorded, it is excluded from the single-binary agent CLI
 composite and its tables. It is an Electron and Node.js/TypeScript orchestration
 UI with a `t3` CLI that drives external agent CLIs and ACP providers; it is not a
 standalone native agent loop. It is MIT-licensed. Attribution is factual only:
@@ -200,8 +200,9 @@ current limits, not roadmap promises.
 
 ## Fairness improvements in schema 2
 
-The v1.0.6 evidence is schema 1. New CI runs emit schema 2 and keep every old
-field while adding three measurements.
+The v1.0.6 evidence is schema 1. New CI runs emit schema 2, which removes
+`.internal.rss_kib.five_sessions_kib` from the schema 1 evidence while adding
+three measurements.
 
 ### Memory per additional session
 

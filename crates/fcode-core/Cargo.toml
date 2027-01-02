@@ -27,10 +27,13 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 tracing-subscriber = { version = "0.3", features = ["registry"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

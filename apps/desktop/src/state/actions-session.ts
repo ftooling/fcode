@@ -25,6 +25,8 @@ import {
   loadSessionNotes,
   loadSessionVertical,
   loadVerticalPanels,
+  loadVerticalSettings,
+  loadVerticalStatusPills,
   loadVerticals,
 } from "./actions-vertical";
 import {
@@ -240,12 +242,30 @@ export function applyEvents(incoming: Json[]): void {
           usage,
         };
         const last = state.messages.at(-1);
-        if (
+        let target =
           last?.role === "assistant" &&
           (last.text === "" || (last.streaming && sameTurn))
-        ) {
-          Object.assign(last, message, { tools: last.tools });
-          delete last.streaming;
+            ? last
+            : undefined;
+        if (!target && sameTurn) {
+          // An intervening system note must never strand the turn's earlier
+          // provisional bubble with its streaming marker still set.
+          for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+            const candidate = state.messages[index];
+            if (candidate.role === "assistant" && candidate.streaming) {
+              target = candidate;
+              break;
+            }
+          }
+        }
+        if (target) {
+          Object.assign(target, message, { tools: target.tools });
+          delete target.streaming;
+          for (const candidate of state.messages) {
+            if (candidate.role === "assistant" && candidate.streaming) {
+              delete candidate.streaming;
+            }
+          }
         } else {
           state.messages.push(message);
         }
@@ -298,6 +318,11 @@ export function applyEvents(incoming: Json[]): void {
       case "session_branched":
         pushSystemNote(`branched from ${formatId(data.parent)}`);
         break;
+      case "notice": {
+        const text = String(data.text ?? "");
+        if (text.trim()) pushSystemNote(text);
+        break;
+      }
       case "turn_cancelled": {
         // Only the bubble of the turn this event names may be cleared: a steer
         // can already be streaming a newer turn whose bubble must survive.
@@ -314,6 +339,26 @@ export function applyEvents(incoming: Json[]): void {
           text: t("chat.turnCancelled"),
           tools: [],
         });
+        break;
+      }
+      case "provider_retry": {
+        const attempt = Number(data.attempt ?? 1);
+        const maxAttempts = Number(data.max_attempts ?? attempt);
+        const delaySeconds = Number(data.delay_ms ?? 0) / 1000;
+        const reason = String(data.reason ?? "provider error");
+        const note = {
+          role: "system" as const,
+          text: `retrying in ${delaySeconds.toFixed(1)}s (attempt ${attempt}/${maxAttempts}): ${reason}`,
+          tools: [] as ToolView[],
+        };
+        // Keep the retry note outside the assistant bubble sequence so the
+        // open provisional bubble stays last and its final message settles it.
+        const last = state.messages.at(-1);
+        if (last?.role === "assistant" && last.streaming) {
+          state.messages.splice(state.messages.length - 1, 0, note);
+        } else {
+          state.messages.push(note);
+        }
         break;
       }
       case "turn_paused": {
@@ -1526,7 +1571,11 @@ export async function handleSlash(line: string): Promise<void> {
       return;
     }
     state.inspector = "vertical";
-    await loadVerticalPanels();
+    await Promise.all([
+      loadVerticalPanels(),
+      loadVerticalStatusPills(),
+      loadVerticalSettings(),
+    ]);
     hooks.renderInspector();
     hooks.setInspector?.(true);
     return;

@@ -29,12 +29,19 @@ pub fn searchable_text(event: &SessionEvent) -> String {
         } => format!("{tool} {arguments}"),
         SessionEventKind::ToolCallCompleted { output, .. } => output.clone(),
         SessionEventKind::StepCompleted { model, .. } => format!("step {model}"),
+        SessionEventKind::ProviderRetry {
+            attempt,
+            max_attempts,
+            reason,
+            ..
+        } => format!("retry {attempt}/{max_attempts}: {reason}"),
         SessionEventKind::ApprovalRequested { summary, .. } => summary.clone(),
         SessionEventKind::ApprovalResolved { decision, .. } => format!("{decision:?}"),
         SessionEventKind::TurnCancelled { reason, .. } => reason.clone(),
         SessionEventKind::TurnPaused { step_limit, .. } => {
             format!("paused at step limit {step_limit}")
         }
+        SessionEventKind::Notice { text } => text.clone(),
         SessionEventKind::Error { error } => error.message.clone(),
         SessionEventKind::SessionEnded { reason } => format!("{reason:?}"),
     };
@@ -107,6 +114,7 @@ mod tests {
                 usage: fcode_protocol::TokenUsage::default(),
                 tool_calls: 1,
                 duration_ms: 5,
+                attempts: 1,
             }),
             event(SessionEventKind::ToolCallCompleted {
                 turn_id: TurnId::new(),
@@ -114,6 +122,8 @@ mod tests {
                 ok: true,
                 output: "no leaks found".to_string(),
                 duration_ms: 3,
+                reason: None,
+                timeout_ms: None,
             }),
             event(SessionEventKind::SessionEnded {
                 reason: fcode_protocol::EndReason::Completed,

@@ -7,7 +7,9 @@
 
 <h1 align="center">fcode</h1>
 
-[English](README.md) | [Türkçe](README.tr.md)
+<p align="center">
+  <a href="README.md">English</a> · <strong>Türkçe</strong> · <a href="docs/localized/README.fa.md">Farsça (fa)</a>
+</p>
 
 <p align="center">
   <a href="https://github.com/ftooling/fcode/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftooling/fcode?style=flat&label=release&color=e5484d" /></a>
@@ -108,7 +110,7 @@ fcode run "..."      # tek seferlik başsız çalıştırma
 
 ## Kıyaslamalar
 
-v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)): Ubuntu'da 1.27 ms sıcak `fcode --version` açılışı (Windows'ta 30.92 ms), aynı komut için 4.1 MiB tepe RSS, 46.269 `LINE#HASH` düzenleme/s ve Hermes Harness-Bench'te 7/7 (100.0%). Tam tablolar: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809), [results.json](benchmarks/results.json)) halen son en kataloglanmış bazdır. Bir bakıcının workflow dispatch yoluyla workflow'ı manuel olarak çalıştırıp çıktılarını commit etmesi gerekir; aksi halde `benchmarks/results.json` ve harness JSON yenilenir: Ubuntu'da 1.27 ms sıcak `fcode --version` açılışı (Windows'ta 30.92 ms), aynı komut için 4.1 MiB tepe RSS, 46.269 `LINE#HASH` düzenleme/s ve Hermes Harness-Bench'te 7/7 (100.0%). Tam tablolar ve sınırlar: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <details>
 <summary>fcode nasıl karşılaştırılır (üst kaynak belgeler 2026-12-23 tarihinde denetlendi; ölçülen CLI sürümleri 51396888809 çalıştırmasından ve results.json dosyasından)</summary>
@@ -125,8 +127,9 @@ v1.0.6 kanıtı ([çalıştırma 51396888809](https://github.com/ftooling/fcode/
 | **Zed Agent** | Yerel Rust | Zed IDE | Zed / BYOK / yerel | Düzenleyici tampon incelemesi; düzenleyici thread'leri | ACP, MCP |
 | **Gemini CLI** | Node.js / TypeScript | Terminal CLI, ACP | Google Gemini + Vertex AI (ADC/anahtar) | Araç güdümlü düzenlemeler / shell | MCP, ACP |
 | **Aider** | Python CLI | Terminal CLI | LiteLLM | Arama/değiştirme + otomatik commit'ler; mimar/düzenleyici + depo haritası | Yalnızca depo haritası (MCP/ACP yok) |
+| **pingdotgg/t3code** (control plane) | Electron + Node.js/TypeScript | Web ve mobil yönetim arayüzü, `t3` CLI | Harici agent CLI'ları ve ACP sağlayıcıları yönlendirir; tek başına model döngüsü yok | Düzenlemeleri ve araçları yönlendirilmiş agent'lara devreder; çok agent orchestration | ACP ve harici agent CLI orchestration |
 
-Ölçülen CLI sürümleri [51396888809 çalıştırmasından](https://github.com/ftooling/fcode/actions/runs/51396888809) ve [results.json](benchmarks/results.json) dosyasından gelir.
+Ölçülen CLI sürümleri [51396888809 çalıştırmasından](https://github.com/ftooling/fcode/actions/runs/51396888809) ve [results.json](benchmarks/results.json) dosyasından gelir. `pingdotgg/t3code` (surum 0.1.18, MIT) ayrı bir `category: "control_plane"` kaydı olarak güncellenmiş benchmark script'leri tarafından bir sonraki çalışmada üretilir; henüz committed schema 1 `results.json` içinde bulunmadır; kaydedildiğinde tek başına agent CLI bileşiminden hariç tutulur. MIT lisansı geçerlidir; atıf tamamen fikri yasal bir kayıttır, T3 Tools, Inc. ile bağlantılı değildir ve T3 markası yoktur. Web ve mobil UX yetkinliği, fcode'in şu anda gerisinde olduğu alanlardadır.
 
 </details>
 

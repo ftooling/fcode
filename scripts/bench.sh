@@ -56,8 +56,16 @@ pss_kib_tree() {
     queue=("${queue[@]:1}")
     [ -n "${seen[$pid]:-}" ] && continue
     seen[$pid]=1
-    pss="$(awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null || true)"
-    total=$((total + ${pss:-0}))
+    if [ ! -r "/proc/$pid/smaps_rollup" ]; then
+      echo "BENCH_ERROR: cannot read /proc/$pid/smaps_rollup" >&2
+      return 1
+    fi
+    pss="$(awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup")"
+    if [ -z "$pss" ]; then
+      echo "BENCH_ERROR: no PSS in /proc/$pid/smaps_rollup" >&2
+      return 1
+    fi
+    total=$((total + pss))
     if [ -r "/proc/$pid/task/$pid/children" ]; then
       for child in $(cat "/proc/$pid/task/$pid/children" 2>/dev/null || true); do
         queue+=("$child")
@@ -107,7 +115,13 @@ measure_daemon() {
   fi
   sleep 0.2
   rss_value="$(awk '/^VmRSS:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null || true)"
-  pss_value="$(pss_kib_tree "$pid")"
+  if ! pss_value="$(pss_kib_tree "$pid")"; then
+    echo "BENCH_ERROR: failed to read PSS for daemon trial" >&2
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -rf "$data"
+    return 1
+  fi
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   rm -rf "$data"

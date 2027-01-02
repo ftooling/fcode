@@ -224,6 +224,9 @@ pub enum SessionEventKind {
         tool_calls: u32,
         /// Wall-clock duration of the provider step in milliseconds.
         duration_ms: u64,
+        /// Total provider attempts used by this step, including retries.
+        #[serde(default)]
+        attempts: u32,
     },
     /// A tool call finished successfully or with a captured error.
     ToolCallCompleted {
@@ -237,6 +240,14 @@ pub enum SessionEventKind {
         output: String,
         /// Wall-clock duration in milliseconds.
         duration_ms: u64,
+        /// Structured failure reason when the engine ended the call itself,
+        /// such as an enforced tool timeout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Configured timeout in milliseconds when the engine limit ended the
+        /// call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// A privileged action is waiting for a human decision.
     ApprovalRequested {
@@ -275,6 +286,29 @@ pub enum SessionEventKind {
         reason: TurnPauseReason,
         /// Step budget that was reached.
         step_limit: u32,
+    },
+    /// A user-facing informational notice, such as a repository instruction
+    /// warning.
+    Notice {
+        /// Human-readable notice text.
+        text: String,
+    },
+    /// A failed provider attempt will be retried after a visible wait.
+    ProviderRetry {
+        /// Turn waiting for the next provider attempt.
+        turn_id: TurnId,
+        /// Upcoming attempt number, starting at 2 after the first failure.
+        #[serde(default)]
+        attempt: u32,
+        /// Maximum attempts allowed for this request.
+        #[serde(default)]
+        max_attempts: u32,
+        /// Wait before the upcoming attempt in milliseconds.
+        #[serde(default)]
+        delay_ms: u64,
+        /// Safe, credential-free reason for the retry.
+        #[serde(default)]
+        reason: String,
     },
     /// A recoverable or fatal error was surfaced to the client.
     Error {
@@ -355,4 +389,119 @@ pub fn event_fits_in_frame(event: &SessionEvent) -> Result<bool, crate::ipc::Fra
         },
     }
     .fits_in_frame()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_completed_accepts_legacy_payload_without_timeout_fields() {
+        let mut value = serde_json::to_value(SessionEventKind::ToolCallCompleted {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new(),
+            ok: false,
+            output: "legacy failure".to_string(),
+            duration_ms: 42,
+            reason: Some("timed out after 300s".to_string()),
+            timeout_ms: Some(300_000),
+        })
+        .expect("serialize");
+        let data = value
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("event data");
+        data.remove("reason");
+        data.remove("timeout_ms");
+
+        let legacy: SessionEventKind = serde_json::from_value(value).expect("legacy payload");
+        match legacy {
+            SessionEventKind::ToolCallCompleted {
+                duration_ms,
+                reason,
+                timeout_ms,
+                ..
+            } => {
+                assert_eq!(duration_ms, 42);
+                assert_eq!(reason, None);
+                assert_eq!(timeout_ms, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn step_completed_accepts_legacy_payload_without_attempts() {
+        let mut value = serde_json::to_value(SessionEventKind::StepCompleted {
+            turn_id: TurnId::new(),
+            step: 2,
+            model: "vultr/test".to_string(),
+            usage: TokenUsage::default(),
+            tool_calls: 1,
+            duration_ms: 99,
+            attempts: 3,
+        })
+        .expect("serialize");
+        let data = value
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("event data");
+        data.remove("attempts");
+
+        let legacy: SessionEventKind = serde_json::from_value(value).expect("legacy payload");
+        match legacy {
+            SessionEventKind::StepCompleted {
+                step,
+                duration_ms,
+                attempts,
+                ..
+            } => {
+                assert_eq!(step, 2);
+                assert_eq!(duration_ms, 99);
+                assert_eq!(attempts, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_retry_round_trips_and_defaults_missing_fields() {
+        let event = SessionEventKind::ProviderRetry {
+            turn_id: TurnId::new(),
+            attempt: 2,
+            max_attempts: 3,
+            delay_ms: 1_500,
+            reason: "rate limited (HTTP 429)".to_string(),
+        };
+        let encoded = serde_json::to_value(&event).expect("serialize");
+        let decoded: SessionEventKind =
+            serde_json::from_value(encoded.clone()).expect("round trip");
+        assert_eq!(decoded, event);
+
+        let mut data = encoded;
+        let object = data
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("event data");
+        object.remove("attempt");
+        object.remove("max_attempts");
+        object.remove("delay_ms");
+        object.remove("reason");
+        let defaults: SessionEventKind = serde_json::from_value(data).expect("defaulted payload");
+        match defaults {
+            SessionEventKind::ProviderRetry {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+                ..
+            } => {
+                assert_eq!(attempt, 0);
+                assert_eq!(max_attempts, 0);
+                assert_eq!(delay_ms, 0);
+                assert!(reason.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }
