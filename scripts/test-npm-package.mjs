@@ -518,7 +518,14 @@ async function main() {
       assert.equal(mainManifest.optionalDependencies[name], version);
     }
     const readme = readFileSync(path.join(mainDir, "README.md"), "utf8");
-    assert.equal(readme.replace(/\n$/, "").split("\n").length, 15);
+    const expectedReadme = readFileSync(
+      path.join(root, "packaging", "npm", "main", "README.md"),
+      "utf8",
+    );
+    assert.equal(readme, expectedReadme);
+    assert.ok(Array.isArray(mainManifest.keywords) && mainManifest.keywords.includes("coding-agent"));
+    assert.equal(mainManifest.bugs?.url, "https://github.com/ftooling/fcode/issues");
+    assert.equal(mainManifest.funding?.url, "https://github.com/sponsors/furkankoykiran");
     assert.match(
       readFileSync(path.join(mainDir, "LICENSE"), "utf8"),
       /GNU AFFERO GENERAL PUBLIC LICENSE/,
