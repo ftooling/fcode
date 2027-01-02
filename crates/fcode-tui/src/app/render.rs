@@ -385,6 +385,37 @@ impl AppState {
             .repo_badge()
             .unwrap_or_else(|| truncate(&self.branch, 18));
         let environment = self.environment_badge();
+        let verification_badge = self.session.as_ref().map(|_| self.verification_badge());
+        let verification_width = verification_badge
+            .as_ref()
+            .map_or(0, |(label, _)| 4 + label.chars().count());
+        let mut session_line = vec![
+            Span::styled(
+                format!(
+                    "  {}",
+                    truncate(
+                        &display_workspace_path(&self.workspace),
+                        width.saturating_sub(48 + verification_width)
+                    )
+                ),
+                Style::default().fg(TEXT),
+            ),
+            Span::styled(
+                format!("  {}", truncate(&branch_label, 28)),
+                Style::default().fg(PURPLE),
+            ),
+            Span::styled(format!("  {environment}"), Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("  {}", self.session_status.replace('_', " ")),
+                Style::default().fg(if self.pending { WARNING } else { SUCCESS }),
+            ),
+        ];
+        if let Some((label, color)) = verification_badge {
+            session_line.push(Span::styled(
+                format!("  · {label}"),
+                Style::default().fg(color),
+            ));
+        }
         let mut statusline = vec![
             Span::styled(
                 format!("  {}", truncate(&model_and_state, width.saturating_sub(24))),
@@ -420,27 +451,7 @@ impl AppState {
         }
         let lines = vec![
             Line::from(brand),
-            Line::from(vec![
-                Span::styled(
-                    format!(
-                        "  {}",
-                        truncate(
-                            &display_workspace_path(&self.workspace),
-                            width.saturating_sub(48)
-                        )
-                    ),
-                    Style::default().fg(TEXT),
-                ),
-                Span::styled(
-                    format!("  {}", truncate(&branch_label, 28)),
-                    Style::default().fg(PURPLE),
-                ),
-                Span::styled(format!("  {environment}"), Style::default().fg(ACCENT)),
-                Span::styled(
-                    format!("  {}", self.session_status.replace('_', " ")),
-                    Style::default().fg(if self.pending { WARNING } else { SUCCESS }),
-                ),
-            ]),
+            Line::from(session_line),
             Line::from(statusline),
         ];
         Paragraph::new(lines)
