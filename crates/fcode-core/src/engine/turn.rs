@@ -171,6 +171,8 @@ impl SessionEngine {
             max_session_cost_usd,
             instruction_working_dir,
         } = request;
+        let mut verification_status = VerificationStatus::NotChecked;
+        let mut verification_checks: Vec<VerificationCheckResult> = Vec::new();
         let session_options = self.session_options(session_id);
         let (summary, history) = {
             let store = self
@@ -211,7 +213,14 @@ impl SessionEngine {
             Err(error) => {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, 0, 0, None));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        0,
+                        0,
+                        None,
+                        verification_status,
+                        verification_checks.clone(),
+                    ));
                 }
                 let protocol = error.protocol_error();
                 let _transition = self
@@ -305,6 +314,8 @@ impl SessionEngine {
                         summary: projected.clone(),
                     });
                 }
+                projected.verification_status = VerificationStatus::NotChecked;
+                projected.verification_checks.clear();
                 let event = append_locked(
                     &store,
                     &mut projected,
@@ -434,6 +445,13 @@ impl SessionEngine {
         let step_limit = max_steps
             .or(session_options.max_steps)
             .map_or_else(|| self.max_agent_steps(), clamp_agent_steps);
+        let verification_specs = session_options.verification_checks.clone();
+        let verification_max_attempts = session_options
+            .verification_max_retries
+            .unwrap_or(DEFAULT_VERIFICATION_MAX_RETRIES)
+            .min(MAX_VERIFICATION_MAX_RETRIES)
+            .saturating_add(1);
+        let mut verification_attempt: u32 = 0;
         let mut tool_context = Vec::new();
         let mut final_step = None;
         let mut paused_limit = None;
@@ -457,6 +475,8 @@ impl SessionEngine {
                     step_count,
                     attempts_total,
                     usage_total,
+                    verification_status,
+                    verification_checks.clone(),
                 ));
             }
             let request = ModelRequest {
@@ -529,6 +549,8 @@ impl SessionEngine {
                         step_count,
                         attempts_total,
                         usage_total,
+                        verification_status,
+                        verification_checks.clone(),
                     ));
                 }
             };
@@ -581,8 +603,214 @@ impl SessionEngine {
                 }
             }
             if step.is_final() {
-                final_step = Some(step);
-                break;
+                if gate.is_cancelled() {
+                    self.finalize_cancelled(session_id, turn_id, &state)?;
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                        verification_status,
+                        verification_checks.clone(),
+                    ));
+                }
+                if verification_specs.is_empty() {
+                    self.record_verification_attempt(
+                        session_id,
+                        turn_id,
+                        1,
+                        1,
+                        VerificationStatus::NotChecked,
+                        Vec::new(),
+                    )?;
+                    final_step = Some(step);
+                    break;
+                }
+                verification_attempt = verification_attempt.saturating_add(1);
+                // Bind the effective repository once for the whole verification
+                // attempt so a selection switch between checks cannot mix
+                // repositories into one pass/fail aggregate.
+                let attempt_cwd: Result<PathBuf, String> = match dispatcher.as_deref() {
+                    Some(dispatcher) => {
+                        let bind =
+                            dispatcher.bind_invocation_cwd(session_id, Path::new(&summary.cwd));
+                        tokio::pin!(bind);
+                        let binding = tokio::select! {
+                            biased;
+                            result = &mut bind => Some(result),
+                            () = gate.cancelled() => None,
+                        };
+                        match binding {
+                            None => {
+                                self.finalize_cancelled(session_id, turn_id, &state)?;
+                                return Ok(cancelled_outcome(
+                                    turn_id,
+                                    step_count,
+                                    attempts_total,
+                                    usage_total,
+                                    verification_status,
+                                    verification_checks.clone(),
+                                ));
+                            }
+                            Some(Ok(path)) => Ok(path),
+                            Some(Err(error)) => Err(error.to_string()),
+                        }
+                    }
+                    None => Ok(PathBuf::from(&summary.cwd)),
+                };
+                let mut results = Vec::with_capacity(verification_specs.len());
+                let mut blocked_without_retry = false;
+                for spec in &verification_specs {
+                    if gate.is_cancelled() {
+                        self.finalize_cancelled(session_id, turn_id, &state)?;
+                        return Ok(cancelled_outcome(
+                            turn_id,
+                            step_count,
+                            attempts_total,
+                            usage_total,
+                            verification_status,
+                            verification_checks.clone(),
+                        ));
+                    }
+                    let output_cap = spec
+                        .output_cap
+                        .unwrap_or(fcode_protocol::DEFAULT_VERIFICATION_OUTPUT_CAP)
+                        .clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP);
+                    let result = match (dispatcher.as_deref(), &attempt_cwd) {
+                        (Some(_), Err(error)) => failed_verification_result(
+                            spec,
+                            format!("verification check could not run: {error}"),
+                            output_cap,
+                        ),
+                        (Some(dispatcher), Ok(bound_cwd)) => {
+                            let workspace_root = PathBuf::from(&summary.cwd);
+                            let check = dispatcher.verify_check(
+                                session_id,
+                                bound_cwd,
+                                workspace_root.as_path(),
+                                spec,
+                            );
+                            tokio::pin!(check);
+                            let outcome = tokio::select! {
+                                biased;
+                                outcome = &mut check => Some(outcome),
+                                () = gate.cancelled() => None,
+                            };
+                            match outcome {
+                                None => {
+                                    self.finalize_cancelled(session_id, turn_id, &state)?;
+                                    return Ok(cancelled_outcome(
+                                        turn_id,
+                                        step_count,
+                                        attempts_total,
+                                        usage_total,
+                                        verification_status,
+                                        verification_checks.clone(),
+                                    ));
+                                }
+                                Some(Ok(mut result)) => {
+                                    result.name = spec.name.clone();
+                                    result.program = spec.program.clone();
+                                    result.args = spec.args.clone();
+                                    result.output =
+                                        bound_verification_output(&result.output, output_cap);
+                                    result
+                                }
+                                Some(Err(error)) => {
+                                    if matches!(error, CoreError::ToolPolicyDenied(_)) {
+                                        blocked_without_retry = true;
+                                    }
+                                    failed_verification_result(
+                                        spec,
+                                        format!("verification check could not run: {error}"),
+                                        output_cap,
+                                    )
+                                }
+                            }
+                        }
+                        (None, _) => {
+                            blocked_without_retry = true;
+                            failed_verification_result(
+                                spec,
+                                "verification check could not run: no tool dispatcher is configured"
+                                    .to_string(),
+                                output_cap,
+                            )
+                        }
+                    };
+                    results.push(result);
+                }
+                let passed = results.iter().all(|result| result.passed);
+                let status = if passed {
+                    VerificationStatus::Passed
+                } else {
+                    VerificationStatus::Failed
+                };
+                verification_status = status;
+                verification_checks = results.clone();
+                self.record_verification_attempt(
+                    session_id,
+                    turn_id,
+                    verification_attempt,
+                    verification_max_attempts,
+                    status,
+                    results.clone(),
+                )?;
+                if passed {
+                    final_step = Some(step);
+                    break;
+                }
+                let retry_allowed = verification_attempt < verification_max_attempts;
+                let step_room = round + 1 < step_limit;
+                if retry_allowed && step_room && !blocked_without_retry {
+                    // A failed check that still has retry budget triggers
+                    // another provider call, so the accumulated spend must be
+                    // within both caps before that call starts.
+                    let estimated_turn_cost_micro_usd = estimate_conservative_cost_micro_usd(
+                        &turn_model,
+                        usage_total.unwrap_or_default(),
+                    );
+                    let cumulative_session_cost_micro_usd =
+                        prior_session_spend_micro_usd.saturating_add(estimated_turn_cost_micro_usd);
+                    if let Some(reason) = check_spend_cap_micro_usd(
+                        estimated_turn_cost_micro_usd,
+                        cumulative_session_cost_micro_usd,
+                        effective_turn_cap,
+                        effective_session_cap,
+                    ) {
+                        return self.finish_backend(
+                            session_id,
+                            turn_id,
+                            &state,
+                            &turn_model,
+                            Err(CoreError::InvalidRequest(reason)),
+                            step_count,
+                            attempts_total,
+                            usage_total,
+                        );
+                    }
+                    let feedback = verification_feedback_message(
+                        verification_attempt,
+                        verification_max_attempts,
+                        &results,
+                    );
+                    tool_context.push(ModelTurn::assistant(
+                        step.text.clone(),
+                        step.reasoning.clone(),
+                    ));
+                    tool_context.push(ModelTurn::user(feedback));
+                    continue;
+                }
+                return self.finish_verification_failed(
+                    session_id,
+                    turn_id,
+                    &state,
+                    &turn_model,
+                    step,
+                    step_count,
+                    attempts_total,
+                    usage_total,
+                );
             }
             // The final round is reserved for a tool-less wrap-up summary so a
             // long task pauses cleanly with resumable state instead of failing.
@@ -618,6 +846,8 @@ impl SessionEngine {
                         step_count,
                         attempts_total,
                         usage_total,
+                        verification_status,
+                        verification_checks.clone(),
                     ));
                 }
                 let result = self
@@ -653,6 +883,8 @@ impl SessionEngine {
                     step_count,
                     attempts_total,
                     usage_total,
+                    verification_status,
+                    verification_checks.clone(),
                 ));
             }
             let mut wrap_context = tool_context;
@@ -703,6 +935,8 @@ impl SessionEngine {
                         step_count,
                         attempts_total,
                         usage_total,
+                        verification_status,
+                        verification_checks.clone(),
                     ))
                 }
                 Some(Ok(Ok(reply))) => {
@@ -905,12 +1139,16 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
         if projected.status.is_terminal() {
             return Ok(cancelled_outcome(
                 turn_id,
                 step_count,
                 attempts_total,
                 usage_total,
+                verification_status,
+                verification_checks.clone(),
             ));
         }
         if !state.try_finalize() {
@@ -931,6 +1169,8 @@ impl SessionEngine {
                 step_count,
                 attempts_total,
                 usage_total,
+                verification_status,
+                verification_checks.clone(),
             ));
         }
         projected.status = SessionStatus::Idle;
@@ -1008,6 +1248,165 @@ impl SessionEngine {
             step_count,
             attempts: attempts_total,
             usage: usage_total,
+            verification_status,
+            verification_checks,
+        })
+    }
+
+    fn record_verification_attempt(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        attempt: u32,
+        max_attempts: u32,
+        status: VerificationStatus,
+        checks: Vec<VerificationCheckResult>,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                return Ok(());
+            }
+            projected.verification_status = status;
+            projected.verification_checks = checks.clone();
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::VerificationCompleted {
+                    turn_id,
+                    attempt,
+                    max_attempts,
+                    status,
+                    checks,
+                },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        self.publish_event(update)?;
+        Ok(())
+    }
+
+    /// Persist a final answer whose verification checks were still failing
+    /// after the retry budget was exhausted.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_verification_failed(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        state: &TurnState,
+        model: &str,
+        step: crate::backend::ModelStep,
+        step_count: u32,
+        attempts_total: u32,
+        usage_total: Option<TokenUsage>,
+    ) -> Result<TurnOutcome, CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .inner
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut projected = store.session(session_id)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
+        if projected.status.is_terminal() {
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
+        }
+        if !state.try_finalize() {
+            projected.status = SessionStatus::Idle;
+            let mut events = Vec::new();
+            partial_events_locked(&mut projected, turn_id, state, &mut events)?;
+            events.push(next_event(
+                &mut projected,
+                SessionEventKind::TurnCancelled {
+                    turn_id,
+                    reason: "client cancelled".to_string(),
+                },
+            )?);
+            store.append_events_and_summary(&events, &projected)?;
+            self.publish_batch(events, projected)?;
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+                verification_status,
+                verification_checks.clone(),
+            ));
+        }
+        projected.status = SessionStatus::Idle;
+        let crate::backend::ModelStep {
+            text,
+            reasoning,
+            usage,
+            calls: _,
+            attempts: _,
+        } = step;
+        let kind = SessionEventKind::AssistantMessage {
+            turn_id,
+            text: text.clone(),
+            reasoning,
+            model: model.to_string(),
+            usage,
+        };
+        let event = match next_event(&mut projected, kind) {
+            Ok(event) => event,
+            Err(error @ CoreError::EventTooLarge(_)) => {
+                let protocol = ProtocolError::new(
+                    fcode_protocol::ErrorCode::Internal,
+                    "model output exceeded frame limit",
+                );
+                let event =
+                    next_event(&mut projected, SessionEventKind::Error { error: protocol })?;
+                store.append_event_and_summary(&event, &projected)?;
+                self.publish_event(JournalUpdate {
+                    event,
+                    summary: projected,
+                })?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        store.append_event_and_summary(&event, &projected)?;
+        self.publish_event(JournalUpdate {
+            event,
+            summary: projected,
+        })?;
+        Ok(TurnOutcome {
+            turn_id,
+            stop: TurnStop::Failed,
+            assistant_text: Some(text),
+            pause_reason: None,
+            step_limit: None,
+            step_count,
+            attempts: attempts_total,
+            usage: usage_total,
+            verification_status,
+            verification_checks,
         })
     }
 
@@ -1039,12 +1438,16 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
+        let verification_status = projected.verification_status;
+        let verification_checks = projected.verification_checks.clone();
         if projected.status.is_terminal() {
             return Ok(cancelled_outcome(
                 turn_id,
                 step_count,
                 attempts_total,
                 usage_total,
+                verification_status,
+                verification_checks.clone(),
             ));
         }
         if !state.try_finalize() {
@@ -1065,6 +1468,8 @@ impl SessionEngine {
                 step_count,
                 attempts_total,
                 usage_total,
+                verification_status,
+                verification_checks.clone(),
             ));
         }
         projected.status = SessionStatus::Idle;
@@ -1118,6 +1523,8 @@ impl SessionEngine {
                     step_count,
                     attempts: attempts_total,
                     usage: usage_total,
+                    verification_status,
+                    verification_checks,
                 })
             }
             Err(error) => {
@@ -1241,6 +1648,8 @@ fn cancelled_outcome(
     step_count: u32,
     attempts: u32,
     usage: Option<TokenUsage>,
+    verification_status: VerificationStatus,
+    verification_checks: Vec<VerificationCheckResult>,
 ) -> TurnOutcome {
     TurnOutcome {
         turn_id,
@@ -1251,7 +1660,93 @@ fn cancelled_outcome(
         step_count,
         attempts,
         usage,
+        verification_status,
+        verification_checks,
     }
+}
+
+fn truncate_utf8_prefix(text: &str, max_len: usize) -> &str {
+    let mut end = max_len.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn truncate_utf8_suffix(text: &str, max_len: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_len);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn bound_verification_output(output: &str, cap: usize) -> String {
+    const MARKER: &str = "\n… output truncated";
+    if output.len() <= cap {
+        return output.to_string();
+    }
+    if cap == 0 {
+        return String::new();
+    }
+    if cap <= MARKER.len() {
+        return truncate_utf8_prefix(output, cap).to_string();
+    }
+    let keep = cap.saturating_sub(MARKER.len());
+    let tail = truncate_utf8_suffix(output, keep);
+    let mut bounded = String::from("… output truncated\n");
+    bounded.push_str(tail);
+    if bounded.len() > cap {
+        bounded = truncate_utf8_suffix(&bounded, cap).to_string();
+    }
+    bounded
+}
+
+fn failed_verification_result(
+    spec: &VerificationCheckSpec,
+    message: String,
+    output_cap: usize,
+) -> VerificationCheckResult {
+    VerificationCheckResult {
+        name: spec.name.clone(),
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        passed: false,
+        exit_code: None,
+        duration_ms: 0,
+        timed_out: false,
+        output: bound_verification_output(&message, output_cap),
+    }
+}
+
+fn verification_feedback_message(
+    attempt: u32,
+    max_attempts: u32,
+    checks: &[VerificationCheckResult],
+) -> String {
+    let mut message = format!(
+        "Verification checks failed on attempt {attempt} of {max_attempts}. Fix the failures and finish the turn again."
+    );
+    for check in checks.iter().filter(|check| !check.passed) {
+        let exit = check
+            .exit_code
+            .map_or_else(|| "no exit code".to_string(), |code| format!("exit {code}"));
+        let timeout = if check.timed_out { ", timed out" } else { "" };
+        let output = check.output.trim();
+        let output = bound_verification_output(output, 4096);
+        message.push_str(&format!(
+            "\n- check `{}` (`{} {}`) failed ({exit}{timeout}):\n{}",
+            check.name,
+            check.program,
+            check.args.join(" "),
+            if output.is_empty() {
+                "(no output)"
+            } else {
+                &output
+            }
+        ));
+    }
+    bound_verification_output(&message, 16_384)
 }
 
 #[cfg(test)]
@@ -1342,5 +1837,32 @@ mod attempt_tracker_tests {
             2,
             "backend-reported attempts cannot drop already completed attempts"
         );
+    }
+
+    #[test]
+    fn bound_verification_output_keeps_total_within_cap() {
+        let input = "x".repeat(300);
+        let out = super::bound_verification_output(&input, 64);
+        assert!(out.len() <= 64, "len={} out={out:?}", out.len());
+        assert!(out.contains("output truncated"));
+        assert!(out.ends_with('x'));
+    }
+
+    #[test]
+    fn verification_feedback_preserves_late_failure_line() {
+        let long = format!("{}\nREAL_FAIL_LINE", "noise\n".repeat(2000));
+        let checks = vec![VerificationCheckResult {
+            name: "tests".to_string(),
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            passed: false,
+            exit_code: Some(101),
+            duration_ms: 1,
+            timed_out: false,
+            output: long,
+        }];
+        let msg = super::verification_feedback_message(1, 2, &checks);
+        assert!(msg.contains("REAL_FAIL_LINE"), "{msg}");
+        assert!(msg.len() <= 16_384);
     }
 }

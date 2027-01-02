@@ -29,6 +29,23 @@ pub struct DiffLine {
     pub new_line: Option<u32>,
 }
 
+/// One verification check result shown in the TUI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerificationCheckView {
+    /// Check name.
+    pub name: String,
+    /// Program executed.
+    pub program: String,
+    /// Program arguments.
+    pub args: Vec<String>,
+    /// Whether the check passed.
+    pub passed: bool,
+    /// Duration in milliseconds.
+    pub duration_ms: u64,
+    /// Bounded output.
+    pub output: String,
+}
+
 /// One approval card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalCard {

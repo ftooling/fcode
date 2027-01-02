@@ -861,6 +861,11 @@ pub enum UiEvent {
         /// outcome, not a failure: only the durable turn_cancelled event
         /// renders its note.
         cancelled: bool,
+        /// Whether the verification checks were still failing when the retry
+        /// budget ran out. The answer is already journaled as an assistant
+        /// message and the durable verification_completed event renders the
+        /// failing checks, so this is an outcome, not a turn error.
+        verification_failed: bool,
         /// Session id.
         session: String,
         /// Assistant text or error.
@@ -1286,6 +1291,11 @@ pub async fn submit_prompt(
             let ok = stop == "completed";
             let paused = stop == "paused";
             let cancelled = stop == "cancelled";
+            // `failed` is the verification stop: the engine journaled the
+            // final answer and a verification_completed event, so the runner
+            // must report the outcome instead of repeating the answer as an
+            // error bubble.
+            let verification_failed = stop == "failed";
             let message = outcome["assistantText"]
                 .as_str()
                 .map(str::to_string)
@@ -1311,6 +1321,7 @@ pub async fn submit_prompt(
                     ok,
                     paused,
                     cancelled,
+                    verification_failed,
                     session,
                     message,
                 },
@@ -1324,6 +1335,7 @@ pub async fn submit_prompt(
                     ok: false,
                     paused: false,
                     cancelled: false,
+                    verification_failed: false,
                     session,
                     message: error,
                 },
@@ -2003,5 +2015,98 @@ mod v105_tests {
                 .any(|path| path == "/api/v1/sessions/s1/vertical"),
             "the poller must load the selected session's vertical: {verticals:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn submit_prompt_maps_failed_stop_to_a_verification_outcome() {
+        // The daemon reports `stop: "failed"` when the verification retry
+        // budget ran out with checks still failing. The answer is already
+        // journaled, so submit_prompt must flag the verification outcome
+        // instead of leaving the runner to render the answer as an error.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = concat!(
+                    r#"{"stop":"failed","assistantText":"final answer","#,
+                    r#""verificationStatus":"failed"}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let client = DaemonClient::new(format!("http://{addr}")).expect("client");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(4);
+        submit_prompt(client, "s1".to_string(), "go".to_string(), tx).await;
+        let event = rx.try_recv().expect("prompt done event");
+        match event {
+            UiEvent::PromptDone {
+                ok,
+                paused,
+                cancelled,
+                verification_failed,
+                session,
+                message,
+            } => {
+                assert!(!ok, "a verification failure is not a completed turn");
+                assert!(!paused);
+                assert!(!cancelled);
+                assert!(
+                    verification_failed,
+                    "stop=failed must surface as the verification outcome"
+                );
+                assert_eq!(session, "s1");
+                assert_eq!(message, "final answer");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        server.join().expect("server thread");
+    }
+
+    #[tokio::test]
+    async fn submit_prompt_keeps_completed_turn_out_of_the_verification_path() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let body = r#"{"stop":"completed","assistantText":"all green"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let client = DaemonClient::new(format!("http://{addr}")).expect("client");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(4);
+        submit_prompt(client, "s1".to_string(), "go".to_string(), tx).await;
+        let event = rx.try_recv().expect("prompt done event");
+        match event {
+            UiEvent::PromptDone {
+                ok,
+                verification_failed,
+                message,
+                ..
+            } => {
+                assert!(ok);
+                assert!(!verification_failed);
+                assert_eq!(message, "all green");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        server.join().expect("server thread");
     }
 }

@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use fcode_core::{CoreError, PromptImage, PromptOptions, SessionOptions, StartSessionRequest};
 use fcode_mcp::McpServerConfig;
-use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId};
+use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId, VerificationCheckSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::{OpenApi, ToSchema};
@@ -95,6 +95,14 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub max_session_cost_usd: Option<f64>,
+    /// Optional bounded verification checks run when the model finishes.
+    #[serde(default)]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub verification_checks: Vec<VerificationCheckSpec>,
+    /// Optional retry budget after failed verification (0..=5).
+    #[serde(default)]
+    #[schema(nullable)]
+    pub verification_max_retries: Option<u32>,
     /// Ephemeral per-session external MCP servers.
     #[serde(default)]
     #[schema(value_type = Vec<serde_json::Value>)]
@@ -239,6 +247,19 @@ pub struct PermissionBody {
     pub mode: String,
 }
 
+/// Session verification configuration body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct VerificationBody {
+    /// Bounded verification check specifications.
+    #[serde(default, alias = "verification_checks")]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub checks: Vec<VerificationCheckSpec>,
+    /// Retry budget after a failed verification run (0..=5).
+    #[serde(default, alias = "verification_max_retries")]
+    #[schema(nullable)]
+    pub max_retries: Option<u32>,
+}
+
 /// Undo request body. Both selectors are optional: an empty body reverts the
 /// newest checkpointed turn.
 #[derive(Debug, Deserialize, ToSchema, Default)]
@@ -374,6 +395,10 @@ fn api_router() -> Router<Arc<DaemonState>> {
         .route(
             "/api/v1/sessions/{id}/permission",
             get(permission).post(set_permission),
+        )
+        .route(
+            "/api/v1/sessions/{id}/verification",
+            get(session_verification).post(set_session_verification),
         )
         .route("/api/v1/daemon/shutdown", post(shutdown_daemon))
         .route("/openapi.json", get(openapi))
@@ -743,7 +768,9 @@ fn origin_is_allowed(origin: &str) -> bool {
         workspace_baseline,
         session_mcp,
         permission,
-        set_permission
+        set_permission,
+        session_verification,
+        set_session_verification
     ),
     components(schemas(
         Health,
@@ -759,6 +786,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         BranchBody,
         UndoBody,
         PermissionBody,
+        VerificationBody,
         ApiError
     ))
 )]
@@ -877,6 +905,10 @@ async fn health() -> Json<Health> {
 #[utoipa::path(get, path = "/api/v1/sessions", responses((status = 200, description = "Sessions")))]
 async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value> {
     let sessions = state.engine.list_sessions(200).map_err(|e| api_error(&e))?;
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .map(|session| session.compact_for_list())
+        .collect();
     Ok(Json(json!({ "sessions": sessions })))
 }
 
@@ -952,6 +984,8 @@ async fn create_session(
         system_prompt_append: system_prompt_append.clone(),
         max_turn_cost_usd: body.max_turn_cost_usd,
         max_session_cost_usd: body.max_session_cost_usd,
+        verification_checks: body.verification_checks,
+        verification_max_retries: body.verification_max_retries,
         workspace_instructions,
     };
     let headless_trust = body.trust_mcp.unwrap_or_else(|| {
@@ -1507,10 +1541,18 @@ async fn session_turn_status(
         .and_then(|value| TurnId::from_str(value).ok())
         .and_then(|turn_id| state.turns.completed(id, turn_id));
     let completed_json = completed.map(|completion| match completion {
-        Ok(outcome) => json!({
-            "status": "completed",
-            "outcome": crate::turns::outcome_json(&outcome),
-        }),
+        Ok(outcome) => {
+            let status = match outcome.stop {
+                fcode_core::TurnStop::Completed => "completed",
+                fcode_core::TurnStop::Cancelled => "cancelled",
+                fcode_core::TurnStop::Paused => "paused",
+                fcode_core::TurnStop::Failed => "failed",
+            };
+            json!({
+                "status": status,
+                "outcome": crate::turns::outcome_json(&outcome),
+            })
+        }
         Err(error) => {
             let (status, Json(body)) = api_error(error.as_ref());
             json!({
@@ -2161,6 +2203,52 @@ async fn set_permission(
     }
     state.permissions.set(id, mode);
     Ok(Json(json!({"mode": mode.as_str()})))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/verification", responses((status = 200, description = "Session verification configuration")))]
+async fn session_verification(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let options = state.engine.session_options(id);
+    let summary = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?
+        .summary;
+    Ok(Json(json!({
+        "checks": options.verification_checks,
+        "max_retries": options.verification_max_retries,
+        "verification_status": summary.verification_status,
+        "verification_checks": summary.verification_checks,
+    })))
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/verification", request_body = VerificationBody, responses((status = 200, description = "Session verification configuration updated")))]
+async fn set_session_verification(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<VerificationBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let options = state
+        .engine
+        .update_session_options(id, |options| {
+            options.verification_checks = body.checks;
+            options.verification_max_retries = body.max_retries;
+        })
+        .map_err(|error| api_error(&error))?;
+    let summary = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?
+        .summary;
+    Ok(Json(json!({
+        "session": summary,
+        "checks": options.verification_checks,
+        "max_retries": options.verification_max_retries,
+    })))
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/end", request_body = EndBody, responses((status = 200, description = "Ended")))]
@@ -3524,6 +3612,80 @@ timeout_ms = 5000
         let message = failed["message"].as_str().unwrap_or("");
         assert!(message.contains(session_id), "{failed}");
         assert!(message.contains("prompt-lane"), "{failed}");
+    }
+
+    /// `GET /api/v1/sessions` omits verbose verification check output while the
+    /// per-session snapshot retains it (list projection stays frame-safe).
+    #[tokio::test]
+    async fn list_sessions_omits_verbose_verification_output_but_snapshot_retains_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Verification output projection",
+                "verification_checks": [
+                    {
+                        "name": "echo",
+                        "program": "sh",
+                        "args": ["-lc", "printf 'hello-from-check'"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let prompted = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "run checks" })),
+        )
+        .await;
+        assert_eq!(prompted["stop"], json!("failed"), "{prompted}");
+        assert_eq!(
+            prompted["verificationStatus"],
+            json!("failed"),
+            "{prompted}"
+        );
+        let prompted_output = prompted["verificationChecks"][0]["output"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !prompted_output.is_empty(),
+            "prompt outcome should include check output: {prompted}"
+        );
+
+        let listed = call_json(app.clone(), "GET", "/api/v1/sessions", None).await;
+        let sessions = listed["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        let listed_check = &sessions[0]["verification_checks"][0];
+        assert_eq!(listed_check["name"], json!("echo"));
+        assert!(
+            listed_check["output"].is_null() || listed_check["output"] == json!(""),
+            "list projection must omit verbose output: {listed}"
+        );
+
+        let snapshot = call_json(app, "GET", &format!("/api/v1/sessions/{id}"), None).await;
+        let snapshot_check = &snapshot["summary"]["verification_checks"][0];
+        assert_eq!(snapshot_check["name"], json!("echo"));
+        let snapshot_output = snapshot_check["output"].as_str().unwrap_or_default();
+        assert_eq!(
+            snapshot_output, prompted_output,
+            "per-session snapshot must retain verbose output: {snapshot}"
+        );
     }
 
     #[tokio::test]

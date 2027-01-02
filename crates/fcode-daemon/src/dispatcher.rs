@@ -20,7 +20,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fcode_core::{CoreError, ToolDispatcher, ToolInvocation};
 use fcode_plugin::{CordisRuntime, MiddlewareDecision};
-use fcode_protocol::SessionId;
+use fcode_protocol::{
+    DEFAULT_VERIFICATION_OUTPUT_CAP, DEFAULT_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_OUTPUT_CAP,
+    MAX_VERIFICATION_TIMEOUT_MS, MIN_VERIFICATION_OUTPUT_CAP, MIN_VERIFICATION_TIMEOUT_MS,
+    SessionId, VerificationCheckResult, VerificationCheckSpec,
+};
 use fcode_tools::hash_edit::{EditOp, HashAnchor, line_hash};
 use fcode_tools::{
     Access, Policy, SearchEngine, apply_edits_with_bytes, read_anchored, read_anchored_with_bytes,
@@ -1987,6 +1991,455 @@ impl ToolDispatcher for WorkspaceDispatcher {
             (other, _) => other,
         }
     }
+
+    async fn verify_check(
+        &self,
+        session_id: SessionId,
+        cwd: &Path,
+        session_workspace_root: &Path,
+        spec: &VerificationCheckSpec,
+    ) -> Result<VerificationCheckResult, CoreError> {
+        let started = std::time::Instant::now();
+        let env_id = self.environment_for(session_id);
+        let is_remote = env_id != DEFAULT_ENVIRONMENT_ID;
+        let mode = self
+            .permission
+            .as_ref()
+            .map(|registry| registry.mode(session_id));
+        if self.read_only.is_read_only(session_id) || mode.is_some_and(PermissionMode::is_read_only)
+        {
+            return Err(policy_denial(
+                "verification",
+                Some(&spec.program),
+                mode.map(PermissionMode::as_str),
+                "verification checks are denied for read-only sessions",
+            ));
+        }
+        // Configured checks execute project code, so they follow the same
+        // prompt-free shell rule as language servers: only a session that may
+        // run shell without an interactive approval question can run them.
+        if let Some(mode) = mode
+            && !mode.allows_shell_without_approval()
+        {
+            return Err(policy_denial(
+                "verification",
+                Some(&spec.program),
+                Some(mode.as_str()),
+                format!(
+                    "verification checks are denied in {} mode; switch to swarm-auto to allow shell execution",
+                    mode.as_str()
+                ),
+            ));
+        }
+        // The engine binds the repository once per verification attempt and
+        // passes that bound path here; never re-read the active selection.
+        let effective_cwd = cwd.to_path_buf();
+        let workspace_root = session_workspace_root.to_path_buf();
+        let bound_canonical = if is_remote {
+            let remote_cwd = remote_posix_cwd(&env_id, &effective_cwd);
+            if Path::new(&remote_cwd).is_absolute() {
+                PathBuf::from(canonicalize_remote_path(&env_id, &remote_cwd).await?)
+            } else {
+                PathBuf::from(remote_cwd)
+            }
+        } else {
+            std::fs::canonicalize(&effective_cwd).map_err(|error| {
+                CoreError::Workspace(format!(
+                    "canonicalize verification cwd {}: {error}",
+                    effective_cwd.display()
+                ))
+            })?
+        };
+        let workspace_root_canonical = if is_remote {
+            let remote_root = remote_posix_cwd(&env_id, &workspace_root);
+            PathBuf::from(canonicalize_remote_path(&env_id, &remote_root).await?)
+        } else {
+            std::fs::canonicalize(&workspace_root).map_err(|error| {
+                CoreError::Workspace(format!(
+                    "canonicalize session workspace {}: {error}",
+                    workspace_root.display()
+                ))
+            })?
+        };
+        let within_root = if is_remote {
+            remote_active_repo_contained(
+                &workspace_root_canonical.to_string_lossy(),
+                &bound_canonical.to_string_lossy(),
+            )
+        } else {
+            bound_canonical == workspace_root_canonical
+                || bound_canonical
+                    .strip_prefix(&workspace_root_canonical)
+                    .is_ok_and(|suffix| !suffix.as_os_str().is_empty())
+        };
+        if !within_root {
+            return Err(CoreError::Workspace(format!(
+                "verification cwd escapes session workspace root: {} (root {})",
+                bound_canonical.display(),
+                workspace_root_canonical.display()
+            )));
+        }
+        let policy = if is_remote {
+            Policy::new(".")
+                .map(|policy| policy.with_shell(self.allow_shell))
+                .unwrap_or_else(|_| Policy::new(".").expect("current directory policy"))
+        } else {
+            self.policy(&bound_canonical)?
+        };
+        let timeout_ms = spec
+            .timeout_ms
+            .unwrap_or(DEFAULT_VERIFICATION_TIMEOUT_MS)
+            .clamp(MIN_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_TIMEOUT_MS);
+        let output_cap = spec
+            .output_cap
+            .unwrap_or(DEFAULT_VERIFICATION_OUTPUT_CAP)
+            .clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP);
+        self.authorize_shell_command(
+            &policy,
+            &spec.program,
+            &spec.args,
+            false,
+            mode.map(PermissionMode::as_str),
+            is_remote,
+        )?;
+        let run_cwd = if is_remote {
+            PathBuf::from(remote_posix_cwd(&env_id, &effective_cwd))
+        } else {
+            policy.root().to_path_buf()
+        };
+        let remote_token = is_remote.then(next_verification_token);
+        let mut command = if let Some(token) = remote_token.as_deref() {
+            match remote_verification_command(&env_id, &run_cwd, token, &spec.program, &spec.args)?
+            {
+                Some(command) => command,
+                None => sandboxed_command(&spec.program, &spec.args, &run_cwd, true)?.into(),
+            }
+        } else {
+            sandboxed_command(&spec.program, &spec.args, &run_cwd, true)?.into()
+        };
+        if !is_remote {
+            command.current_dir(&run_cwd);
+        }
+        command
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+        if is_remote {
+            sanitize_remote_environment(&mut command);
+        } else {
+            sanitize_environment(&mut command, policy.root());
+        }
+        let mut verified = VerificationChild::spawn(
+            command,
+            spec.program.as_str(),
+            remote_token.map(|token| (env_id.clone(), run_cwd.clone(), token)),
+        )
+        .await?;
+        let stdout = verified.child.stdout.take();
+        let stderr = verified.child.stderr.take();
+        let stdout_capture = new_bounded_capture();
+        let stderr_capture = new_bounded_capture();
+        let mut stdout_task = tokio::spawn(read_bounded_shared(
+            stdout,
+            output_cap,
+            Arc::clone(&stdout_capture),
+        ));
+        let mut stderr_task = tokio::spawn(read_bounded_shared(
+            stderr,
+            output_cap,
+            Arc::clone(&stderr_capture),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let status = match tokio::time::timeout_at(deadline, verified.child.wait()).await {
+            Ok(status) => status.ok(),
+            Err(_) => None,
+        };
+        let mut timed_out = status.is_none();
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        let drained = if timed_out {
+            false
+        } else {
+            tokio::time::timeout_at(deadline, async {
+                loop {
+                    if stdout_done && stderr_done {
+                        break;
+                    }
+                    tokio::select! {
+                        result = &mut stdout_task, if !stdout_done => {
+                            let _ = result;
+                            stdout_done = true;
+                        }
+                        result = &mut stderr_task, if !stderr_done => {
+                            let _ = result;
+                            stderr_done = true;
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok()
+        };
+        if !drained {
+            timed_out = true;
+            verified.terminate().await;
+            // Give the reader tasks a brief chance to drain bytes that were
+            // already in the pipes before aborting them.
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    if stdout_done && stderr_done {
+                        break;
+                    }
+                    tokio::select! {
+                        result = &mut stdout_task, if !stdout_done => {
+                            let _ = result;
+                            stdout_done = true;
+                        }
+                        result = &mut stderr_task, if !stderr_done => {
+                            let _ = result;
+                            stderr_done = true;
+                        }
+                    }
+                }
+            })
+            .await;
+            if !stdout_done {
+                stdout_task.abort();
+            }
+            if !stderr_done {
+                stderr_task.abort();
+            }
+        } else {
+            verified.mark_finished();
+        }
+        let (raw_stdout, stdout_truncated) = snapshot_bounded_capture(&stdout_capture);
+        let (raw_stderr, stderr_truncated) = snapshot_bounded_capture(&stderr_capture);
+        let exit_code = status.and_then(|status| status.code());
+        let passed = status.is_some_and(|status| status.success()) && !timed_out;
+        let mut output = combined_bounded_output(
+            &raw_stdout,
+            stdout_truncated,
+            &raw_stderr,
+            stderr_truncated,
+            output_cap,
+        );
+        if timed_out {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "verification check timed out after {timeout_ms} ms"
+            ));
+            output = bound_verification_text(&output, output_cap);
+        }
+        Ok(VerificationCheckResult {
+            name: spec.name.clone(),
+            program: spec.program.clone(),
+            args: spec.args.clone(),
+            passed,
+            exit_code,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            timed_out,
+            output,
+        })
+    }
+}
+
+/// A spawned verification command with tree teardown on timeout, cancellation,
+/// or drop. Unix checks run in their own process group; Windows checks are
+/// assigned to a kill-on-close job object. Remote checks additionally record
+/// their remote shell pid so termination can signal the remote process rather
+/// than only the local SSH or WSL transport.
+struct VerificationChild {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    process_group: u32,
+    #[cfg(windows)]
+    job: Option<fcode_winjob::JobObject>,
+    remote: Option<(String, PathBuf, String)>,
+    finished: bool,
+}
+
+impl VerificationChild {
+    async fn spawn(
+        mut command: tokio::process::Command,
+        program: &str,
+        remote: Option<(String, PathBuf, String)>,
+    ) -> Result<Self, CoreError> {
+        let spawned = command
+            .spawn()
+            .map_err(|error| CoreError::Backend(format!("spawn {program}: {error}")))?;
+        #[cfg(windows)]
+        let mut child = spawned;
+        #[cfg(not(windows))]
+        let child = spawned;
+        #[cfg(unix)]
+        let process_group = child
+            .id()
+            .ok_or_else(|| CoreError::Backend(format!("spawn {program}: missing process id")))?;
+        #[cfg(windows)]
+        let job = {
+            let job = fcode_winjob::JobObject::create().map_err(|error| {
+                CoreError::Backend(format!("create Windows job object for {program}: {error}"))
+            })?;
+            let Some(handle) = child.raw_handle() else {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(CoreError::Backend(format!(
+                    "assign Windows job object for {program}: missing process handle"
+                )));
+            };
+            if let Err(error) = job.assign(handle) {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(CoreError::Backend(format!(
+                    "assign Windows job object for {program}: {error}"
+                )));
+            }
+            Some(job)
+        };
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            process_group,
+            #[cfg(windows)]
+            job,
+            remote,
+            finished: false,
+        })
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+
+    async fn terminate(&mut self) {
+        if let Some((env_id, cwd, token)) = self.remote.clone() {
+            terminate_remote_verification(&env_id, &cwd, &token).await;
+            self.remote = None;
+        }
+        #[cfg(unix)]
+        let _ = fcode_winjob::kill_process_group(self.process_group);
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate();
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.finished = true;
+    }
+}
+
+impl Drop for VerificationChild {
+    fn drop(&mut self) {
+        if let Some((env_id, cwd, token)) = self.remote.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                terminate_remote_verification(&env_id, &cwd, &token).await;
+            });
+        }
+        if !self.finished {
+            #[cfg(unix)]
+            let _ = fcode_winjob::kill_process_group(self.process_group);
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                let _ = job.terminate();
+            }
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+fn new_bounded_capture() -> Arc<std::sync::Mutex<(Vec<u8>, bool)>> {
+    Arc::new(std::sync::Mutex::new((Vec::new(), false)))
+}
+
+fn snapshot_bounded_capture(capture: &Arc<std::sync::Mutex<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
+    let guard = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (guard.0.clone(), guard.1)
+}
+
+async fn read_bounded_shared<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    cap: usize,
+    capture: Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+) {
+    let Some(reader) = reader.as_mut() else {
+        return;
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut guard = capture
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.0.extend_from_slice(&buffer[..read]);
+                if guard.0.len() > cap {
+                    let drop_len = guard.0.len().saturating_sub(cap);
+                    guard.0.drain(..drop_len);
+                    guard.1 = true;
+                }
+            }
+        }
+    }
+}
+
+static VERIFICATION_TOKEN_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn next_verification_token() -> String {
+    let sequence = VERIFICATION_TOKEN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{sequence}", std::process::id())
+}
+
+fn remote_verification_pidfile(token: &str) -> String {
+    format!("${{TMPDIR:-/tmp}}/fcode-verify-{token}.pid")
+}
+
+fn remote_verification_command(
+    env_id: &str,
+    cwd: &Path,
+    token: &str,
+    program: &str,
+    args: &[String],
+) -> Result<Option<tokio::process::Command>, CoreError> {
+    if env_id == DEFAULT_ENVIRONMENT_ID {
+        return Ok(None);
+    }
+    let mut script = format!(
+        "pidfile=\"{}\"; printf '%s' \"$$\" > \"$pidfile\"",
+        remote_verification_pidfile(token)
+    );
+    if program == "git" {
+        script.push_str("; export GIT_PAGER=cat PAGER=cat");
+    }
+    script.push_str("; exec ");
+    script.push_str(&environments::shell_quote(program));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&environments::shell_quote(arg));
+    }
+    remote_shell_command(env_id, cwd, &script)
+}
+
+fn remote_verification_kill_script(token: &str) -> String {
+    format!(
+        "pidfile=\"{}\"; if [ -f \"$pidfile\" ]; then pid=$(cat \"$pidfile\" 2>/dev/null || true); if [ -n \"$pid\" ]; then kill -9 \"-$pid\" 2>/dev/null || true; kill -9 \"$pid\" 2>/dev/null || true; fi; rm -f \"$pidfile\"; fi",
+        remote_verification_pidfile(token)
+    )
+}
+
+async fn terminate_remote_verification(env_id: &str, cwd: &Path, token: &str) {
+    let script = remote_verification_kill_script(token);
+    let _ = tokio::time::timeout(Duration::from_secs(2), remote_stdout(env_id, cwd, &script)).await;
 }
 
 fn lsp_program_name(program: &str) -> &str {
@@ -2036,6 +2489,9 @@ fn windows_plain_path(raw: &str) -> String {
 fn sanitize_environment(command: &mut tokio::process::Command, workspace: &Path) {
     let tmp = workspace.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
     let _ = std::fs::create_dir_all(&tmp);
+    // Drop every inherited variable before re-adding the filtered set so
+    // sensitive variables never survive in the child environment.
+    command.env_clear();
     for (key, value) in std::env::vars() {
         let upper = key.to_ascii_uppercase();
         let sensitive = upper.contains("API_KEY")
@@ -3047,7 +3503,14 @@ fn truncate_utf8(text: &mut String, max: usize) {
     text.push_str("\n… output truncated");
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) -> (Vec<u8>, bool) {
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>) -> (Vec<u8>, bool) {
+    read_bounded_with_cap(reader, MAX_TOOL_OUTPUT).await
+}
+
+async fn read_bounded_with_cap<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    cap: usize,
+) -> (Vec<u8>, bool) {
     let Some(reader) = reader.as_mut() else {
         return (Vec::new(), false);
     };
@@ -3058,7 +3521,7 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) ->
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let remaining = MAX_TOOL_OUTPUT.saturating_sub(kept.len());
+                let remaining = cap.saturating_sub(kept.len());
                 if remaining > 0 {
                     kept.extend_from_slice(&buffer[..read.min(remaining)]);
                 }
@@ -3069,6 +3532,148 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: Option<R>) ->
         }
     }
     (kept, truncated)
+}
+
+fn tail_utf8_slice(text: &str, max_len: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_len);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn combined_bounded_output(
+    stdout: &[u8],
+    stdout_truncated: bool,
+    stderr: &[u8],
+    stderr_truncated: bool,
+    cap: usize,
+) -> String {
+    let stdout = String::from_utf8_lossy(stdout).trim_end().to_string();
+    let stderr = String::from_utf8_lossy(stderr).trim_end().to_string();
+    if cap == 0 {
+        return String::new();
+    }
+
+    let joined_len =
+        stdout.len() + usize::from(!stdout.is_empty() && !stderr.is_empty()) + stderr.len();
+    if !stdout_truncated && !stderr_truncated && joined_len <= cap {
+        if stdout.is_empty() {
+            return stderr;
+        }
+        if stderr.is_empty() {
+            return stdout;
+        }
+        let mut out = stdout;
+        out.push('\n');
+        out.push_str(&stderr);
+        return out;
+    }
+
+    let marker = "\n… output truncated\n";
+
+    let render = |stdout_part: &str, stderr_part: &str, truncated: bool| -> String {
+        let mut out = String::new();
+        if truncated {
+            out.push_str("… output truncated\n");
+        }
+        if !stdout_part.is_empty() {
+            out.push_str(stdout_part);
+        }
+        if !stdout_part.is_empty() && !stderr_part.is_empty() {
+            out.push('\n');
+        }
+        if !stderr_part.is_empty() {
+            out.push_str(stderr_part);
+        }
+        bound_verification_text(&out, cap)
+    };
+
+    if stderr.is_empty() {
+        let part = tail_utf8_slice(&stdout, cap.saturating_sub(marker.len()));
+        let truncated = stdout_truncated || part.len() < stdout.len();
+        return render(part, "", truncated);
+    }
+    if stdout.is_empty() {
+        let part = tail_utf8_slice(&stderr, cap.saturating_sub(marker.len()));
+        let truncated = stderr_truncated || part.len() < stderr.len();
+        return render("", part, truncated);
+    }
+
+    let budget = cap.saturating_sub(marker.len());
+    let stderr_budget = budget / 2;
+    let stderr_budget = stderr_budget.min(stderr.len()).max(1).min(budget);
+    let stdout_budget = budget.saturating_sub(stderr_budget);
+    let stderr_part = tail_utf8_slice(&stderr, stderr_budget);
+    let stdout_part = tail_utf8_slice(&stdout, stdout_budget);
+    let truncated = stdout_truncated
+        || stderr_truncated
+        || stdout_part.len() < stdout.len()
+        || stderr_part.len() < stderr.len();
+    render(stdout_part, stderr_part, truncated)
+}
+
+fn bound_verification_text(text: &str, cap: usize) -> String {
+    const MARKER: &str = "\n… output truncated";
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    if cap == 0 {
+        return String::new();
+    }
+    if cap <= MARKER.len() {
+        return tail_utf8_slice(text, cap).to_string();
+    }
+    let keep = cap.saturating_sub(MARKER.len());
+    let tail = tail_utf8_slice(text, keep);
+    let mut bounded = String::from("… output truncated\n");
+    bounded.push_str(tail);
+    if bounded.len() > cap {
+        bounded = tail_utf8_slice(&bounded, cap).to_string();
+    }
+    bounded
+}
+
+#[cfg(test)]
+mod verification_output_tests {
+    use super::{
+        bound_verification_text, combined_bounded_output, remote_verification_kill_script,
+    };
+
+    #[test]
+    fn combined_output_keeps_late_stdout_and_stderr_failures() {
+        let stdout = format!("{}\nREAL_STDOUT_FAIL", "noise\n".repeat(400));
+        let stderr = format!("{}\nREAL_STDERR_FAIL", "warn\n".repeat(400));
+        let out = combined_bounded_output(stdout.as_bytes(), true, stderr.as_bytes(), true, 160);
+        assert!(out.len() <= 160, "len={} out={out:?}", out.len());
+        assert!(out.contains("REAL_STDOUT_FAIL"), "{out}");
+        assert!(out.contains("REAL_STDERR_FAIL"), "{out}");
+    }
+
+    #[test]
+    fn bound_verification_text_keeps_total_within_cap() {
+        let out = bound_verification_text(&"y".repeat(300), 64);
+        assert!(out.len() <= 64);
+        assert!(out.contains("output truncated"));
+    }
+
+    #[test]
+    fn combined_output_preserves_complete_output_when_it_fits_cap() {
+        let out = combined_bounded_output(b"x", false, b"y".repeat(200).as_slice(), false, 256);
+        assert_eq!(out.len(), 202);
+        assert!(out.starts_with("x\n"));
+        assert!(out.contains("yyyy"));
+        assert!(!out.contains("output truncated"), "{out}");
+    }
+
+    #[test]
+    fn remote_kill_script_is_dash_safe() {
+        let script = remote_verification_kill_script("tok");
+        assert!(script.contains("kill -9 \"-$pid\""));
+        assert!(script.contains("kill -9 \"$pid\""));
+        assert!(!script.contains("kill -9 -- \"-$pid\""));
+        assert!(!script.contains("kill -9 -- \"$pid\""));
+    }
 }
 
 #[cfg(test)]
@@ -4799,6 +5404,44 @@ mod phase4_tests {
         assert_eq!(parse_remote_canonical_pair("/srv/app\n/srv/a\rb/x\n"), None);
         assert_eq!(parse_remote_canonical_pair("/srv/app\n"), None);
         assert_eq!(parse_remote_canonical_pair(""), None);
+    }
+    #[test]
+    fn remote_posix_cwd_normalizes_ssh_workspace_uri() {
+        assert_eq!(
+            remote_posix_cwd(
+                "ssh:example.invalid",
+                Path::new("ssh://example.invalid/srv/app")
+            ),
+            "/srv/app"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_check_rejects_cwd_symlink_escaping_session_workspace_root() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let link = root.path().join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+        let dispatcher = WorkspaceDispatcher::new();
+        let session = SessionId::new();
+        let spec = fcode_protocol::VerificationCheckSpec {
+            name: "noop".to_string(),
+            program: "true".to_string(),
+            args: Vec::new(),
+            timeout_ms: None,
+            output_cap: None,
+        };
+        let err = dispatcher
+            .verify_check(session, &link, root.path(), &spec)
+            .await
+            .expect_err("symlink escape must be rejected");
+        match err {
+            CoreError::Workspace(msg) => {
+                assert!(msg.contains("escapes session workspace root"), "{msg}");
+            }
+            other => panic!("expected Workspace error, got {other:?}"),
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::SessionEvent;
 use crate::ids::SessionId;
+use crate::verification::{VerificationCheckResult, VerificationStatus};
 
 /// Lifecycle state of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +67,29 @@ pub struct SessionSummary {
     pub last_seq: u64,
     /// Total number of persisted events.
     pub event_count: u64,
+    /// Verification state of the latest turn; defaults to not checked.
+    #[serde(default)]
+    pub verification_status: VerificationStatus,
+    /// Bounded check outcomes from the latest verification attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_checks: Vec<VerificationCheckResult>,
+}
+
+impl SessionSummary {
+    /// Return a list-safe copy with per-check output text omitted.
+    ///
+    /// `ListSessions` returns up to [`crate::MAX_SESSION_PAGE`] summaries. Full
+    /// bounded check outputs can exceed [`crate::MAX_FRAME_BYTES`], so list
+    /// projections keep check metadata but strip output; per-session reads
+    /// still return the complete summary.
+    #[must_use]
+    pub fn compact_for_list(&self) -> Self {
+        let mut summary = self.clone();
+        for check in &mut summary.verification_checks {
+            check.output.clear();
+        }
+        summary
+    }
 }
 
 /// A summary plus a contiguous window of its journal.
@@ -75,4 +99,76 @@ pub struct SessionSnapshot {
     pub summary: SessionSummary,
     /// Events ordered by `seq`.
     pub events: Vec<SessionEvent>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IpcFrame, MAX_FRAME_BYTES, ServerResponse, VerificationCheckResult};
+
+    fn summary_with_checks(index: usize) -> SessionSummary {
+        let now = jiff::Timestamp::now();
+        SessionSummary {
+            id: SessionId::new(),
+            parent_id: None,
+            title: format!("session {index}"),
+            cwd: "/workspace".to_string(),
+            model: "mock/model".to_string(),
+            status: SessionStatus::Idle,
+            created_at: now,
+            updated_at: now,
+            last_seq: 1,
+            event_count: 1,
+            verification_status: VerificationStatus::Failed,
+            verification_checks: (0..8)
+                .map(|check| VerificationCheckResult {
+                    name: format!("check {check}"),
+                    program: "cargo".to_string(),
+                    args: vec!["test".to_string()],
+                    passed: false,
+                    exit_code: Some(101),
+                    duration_ms: 1_250,
+                    timed_out: false,
+                    output: "x".repeat(32 * 1024),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn compact_list_projection_fits_the_ipc_frame_limit() {
+        let summaries: Vec<SessionSummary> = (0..16).map(summary_with_checks).collect();
+        let full = IpcFrame::Response {
+            request_id: 1,
+            response: ServerResponse::Sessions {
+                sessions: summaries.clone(),
+            },
+        };
+        assert!(!full.fits_in_frame().expect("measure full list"));
+
+        let compact = IpcFrame::Response {
+            request_id: 1,
+            response: ServerResponse::Sessions {
+                sessions: summaries
+                    .iter()
+                    .map(SessionSummary::compact_for_list)
+                    .collect(),
+            },
+        };
+        let encoded = compact.encode().expect("compact list fits");
+        assert!(encoded.len() <= MAX_FRAME_BYTES);
+        let decoded: IpcFrame =
+            serde_json::from_slice(&encoded[..encoded.len() - 1]).expect("decoded compact list");
+        let IpcFrame::Response {
+            response: ServerResponse::Sessions { sessions },
+            ..
+        } = decoded
+        else {
+            panic!("expected sessions response");
+        };
+        assert_eq!(sessions.len(), 16);
+        assert_eq!(sessions[0].verification_checks.len(), 8);
+        assert!(sessions[0].verification_checks[0].output.is_empty());
+        assert_eq!(summaries[0].verification_checks[0].output.len(), 32 * 1024);
+    }
 }

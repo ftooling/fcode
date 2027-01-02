@@ -550,6 +550,7 @@ pub(super) fn apply_ui_event(
             ok,
             paused,
             cancelled,
+            verification_failed,
             session,
             message,
         } => {
@@ -578,6 +579,14 @@ pub(super) fn apply_ui_event(
                     // label it a failure.
                     state.last_prompt_error = None;
                     state.set_status("turn cancelled");
+                } else if verification_failed {
+                    // The retry cap was reached with checks still failing. The
+                    // answer is already journaled as the assistant message and
+                    // the durable verification_completed event plus the badge
+                    // carry the failure. Pushing the answer as an error bubble
+                    // would repeat it and say nothing about the checks.
+                    state.last_prompt_error = None;
+                    state.set_status("verification failed");
                 } else {
                     // Spend-cap failures cross the IPC boundary as the stable
                     // English core message; render the localized status here.
@@ -1168,6 +1177,7 @@ mod tests {
                 ok: true,
                 paused: false,
                 cancelled: false,
+                verification_failed: false,
                 session: "s1".to_string(),
                 message: String::new(),
             },
@@ -1553,6 +1563,7 @@ mod tests {
                 ok: true,
                 paused: false,
                 cancelled: false,
+                verification_failed: false,
                 session: "s1".to_string(),
                 message: String::new(),
             },
@@ -1601,6 +1612,7 @@ mod tests {
                 ok: false,
                 paused: false,
                 cancelled: false,
+                verification_failed: false,
                 session: "s1".to_string(),
                 message: "backend exploded".to_string(),
             },
@@ -1711,6 +1723,7 @@ mod tests {
                 ok: false,
                 paused: false,
                 cancelled: true,
+                verification_failed: false,
                 session: "s1".to_string(),
                 message: "cancelled".to_string(),
             },
@@ -1746,6 +1759,104 @@ mod tests {
     }
 
     #[test]
+    fn a_verification_failed_prompt_shows_no_error_bubble() {
+        // The verification stop means the retry budget ran out with checks
+        // still failing. The answer is journaled as the durable assistant
+        // message and verification_completed renders the failing checks, so
+        // the prompt response must only report the status: repeating the
+        // answer as an error bubble would duplicate it and mislabel a
+        // verification outcome as a turn failure.
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 7,
+            locale: fcode_tui::i18n::Locale::En,
+            pending: true,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        apply_ui_event(
+            &mut state,
+            UiEvent::AssistantDelta {
+                session: "s1".to_string(),
+                generation: 7,
+                turn_id: Some("t1".to_string()),
+                text: "answer".to_string(),
+                reasoning: None,
+            },
+            &active,
+        );
+        apply_ui_event(
+            &mut state,
+            UiEvent::PromptDone {
+                ok: false,
+                paused: false,
+                cancelled: false,
+                verification_failed: true,
+                session: "s1".to_string(),
+                message: "answer".to_string(),
+            },
+            &active,
+        );
+        assert!(!state.pending);
+        assert_eq!(state.status, "verification failed");
+        assert!(
+            state.last_prompt_error.is_none(),
+            "there is no prompt error to deduplicate against the durable events"
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| message.role != Role::Error),
+            "the verification stop must not repeat the answer as an error note"
+        );
+        assert!(
+            state.streaming_provisional,
+            "the durable assistant message of the verification-failed turn still closes the stream"
+        );
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 1,
+            "kind": { "type": "assistant_message", "data": { "turn_id": "t1", "text": "answer" } }
+        })]);
+        state.apply_session_events(&[serde_json::json!({
+            "seq": 2,
+            "kind": {
+                "type": "verification_completed",
+                "data": {
+                    "turn_id": "t1",
+                    "attempt": 2,
+                    "max_attempts": 2,
+                    "status": "failed",
+                    "checks": [{
+                        "name": "tests",
+                        "program": "cargo",
+                        "args": ["test"],
+                        "passed": false,
+                        "exit_code": 101,
+                        "duration_ms": 12,
+                        "output": "test failed"
+                    }]
+                }
+            }
+        })]);
+        assert!(!state.streaming_provisional);
+        let answers = state
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .count();
+        assert_eq!(answers, 1, "the answer is shown exactly once");
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|message| message.role != Role::Error),
+            "the durable events must not add an error bubble either"
+        );
+        assert_eq!(state.verification_status, "failed");
+    }
+
+    #[test]
     fn a_rejected_prompt_does_not_finalize_another_turns_stream() {
         // Another client's running turn streams into a provisional bubble
         // without this client ever owning pending; the daemon rejects this
@@ -1775,6 +1886,7 @@ mod tests {
                 ok: false,
                 paused: false,
                 cancelled: false,
+                verification_failed: false,
                 session: "s1".to_string(),
                 message: "session busy (409)".to_string(),
             },
