@@ -31,11 +31,41 @@ const requiredRoutes = [
   "privacy",
 ];
 const failures = [];
+const stableVersionPattern = /^\d+\.\d+\.\d+$/;
+const prereleaseVersionPattern = /^\d+\.\d+\.\d+-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
 const cargoVersion = (() => {
   const match = /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(root, "Cargo.toml"), "utf8"));
   return match ? match[1] : null;
 })();
 if (!cargoVersion) fail("could not read workspace version from Cargo.toml");
+
+// Prerelease workspace versions are not published as the public current
+// release, so the public site stays on the latest stable release recorded in
+// website/public/releases.json, matching scripts/check-version-parity.sh.
+let expectedPublicVersion = cargoVersion;
+if (cargoVersion && prereleaseVersionPattern.test(cargoVersion)) {
+  try {
+    const releases = JSON.parse(readFileSync(join(root, "website/public/releases.json"), "utf8"));
+    const releaseVersion = releases?.releases?.[0]?.version;
+    if (typeof releaseVersion !== "string" || releaseVersion.length === 0) {
+      fail("could not read website/public/releases.json releases[0].version");
+      expectedPublicVersion = null;
+    } else if (releaseVersion === cargoVersion || stableVersionPattern.test(releaseVersion)) {
+      expectedPublicVersion = releaseVersion;
+    } else {
+      fail(
+        `prerelease workspace ${cargoVersion} requires website/public/releases.json releases[0].version to be a stable version or the workspace version (found '${releaseVersion}')`,
+      );
+      expectedPublicVersion = null;
+    }
+  } catch (error) {
+    fail(`could not read website/public/releases.json (${error})`);
+    expectedPublicVersion = null;
+  }
+} else if (cargoVersion && !stableVersionPattern.test(cargoVersion)) {
+  fail(`workspace version '${cargoVersion}' is not a SemVer stable or prerelease version`);
+  expectedPublicVersion = null;
+}
 
 function discoverRoutes(locale) {
   const prefix = locale === "tr" ? "tr/" : "";
@@ -180,7 +210,9 @@ for (const locale of ["en", "tr"]) {
           const software = graph.find((node) => node["@type"] === "SoftwareApplication");
           const org = graph.find((node) => node["@type"] === "Organization");
           if (!software || !org) fail(`${label}: JSON-LD graph missing SoftwareApplication or Organization`);
-          if (software?.softwareVersion !== cargoVersion) fail(`${label}: JSON-LD softwareVersion is ${software?.softwareVersion}, expected ${cargoVersion}`);
+          if (expectedPublicVersion && software?.softwareVersion !== expectedPublicVersion) {
+            fail(`${label}: JSON-LD softwareVersion is ${software?.softwareVersion}, expected ${expectedPublicVersion}`);
+          }
           if (software?.url !== `${site}/`) fail(`${label}: JSON-LD SoftwareApplication url must stay canonical English`);
           if (!String(software?.downloadUrl ?? "").startsWith(`${site}/`)) fail(`${label}: JSON-LD downloadUrl must stay on English docs`);
         } catch (error) {
@@ -227,8 +259,8 @@ for (const locale of ["en", "tr"]) {
     }
 
     const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)?.[1] ?? "";
-    if (!main.includes(cargoVersion ?? "")) {
-      fail(`${label}: main content is missing current version ${cargoVersion}`);
+    if (expectedPublicVersion && !main.includes(expectedPublicVersion)) {
+      fail(`${label}: main content is missing current public version ${expectedPublicVersion}`);
     }
     if (/\b1\.0\.5\b/.test(html)) {
       fail(`${label}: contains stale 1.0.5 marker`);
