@@ -1142,6 +1142,67 @@ test("docs hamburger stays centered and the open cross is clean at 390 and 820 p
   expect(tracker.externalRequests, "third-party requests").toEqual([]);
 });
 
+test("EN / TR switch stays in the docs top bar and 320 px pages do not overflow", async ({ page }) => {
+  const tracker = trackPage(page);
+  for (const locale of [{ key: "en", prefix: "" }, { key: "tr", prefix: "tr/" }]) {
+    // Mobile landing header keeps the switch in the top bar.
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.goto(`${BASE}${locale.prefix}`, { waitUntil: "networkidle" });
+    const homeLabel = `${locale.key} landing 320x844`;
+    await expectNoOverflow(page, homeLabel);
+    await expect(page.locator(".site-header .header-controls .lang-switch")).toBeVisible();
+
+    // Mobile docs header also keeps the switch in the top bar.
+    for (const doc of ["getting-started", "benchmarks"]) {
+      await page.goto(`${BASE}${locale.prefix}${doc}`, { waitUntil: "networkidle" });
+      const label = `${locale.key} ${doc} 320px`;
+      await expectNoOverflow(page, label);
+      const barSwitch = page.locator(".VPNavBar .lang-switch");
+      await expect(barSwitch, `${label}: bar switch visible`).toBeVisible();
+      const geometry = await page.evaluate(() => {
+        const rect = (sel) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
+        const bar = rect(".VPNavBar");
+        const title = rect(".VPNavBarTitle .title");
+        const button = rect(".VPNavBarHamburger");
+        const sw = document.querySelector(".VPNavBar .lang-switch");
+        const links = [...sw.querySelectorAll("a")].map((a) => a.getBoundingClientRect());
+        return {
+          barHeight: bar.height,
+          barSwitch: sw.getBoundingClientRect(),
+          links: links.map((r) => ({ left: r.left, right: r.right, width: r.width, height: r.height })),
+          title: title && { left: title.left, right: title.right },
+          button: button && { left: button.left, right: button.right },
+        };
+      });
+      expect(Math.round(geometry.barHeight), `${label}: bar height`).toBe(64);
+      for (const link of geometry.links) {
+        expect(link.width, `${label}: switch link width`).toBeGreaterThanOrEqual(44);
+        expect(link.height, `${label}: switch link height`).toBeGreaterThanOrEqual(44);
+        expect(link.left, `${label}: switch link in viewport`).toBeGreaterThanOrEqual(0);
+        expect(link.right, `${label}: switch link in viewport right`).toBeLessThanOrEqual(320);
+      }
+      if (geometry.title) {
+        expect(geometry.title.right, `${label}: title clear of the switch`).toBeLessThanOrEqual(Math.floor(geometry.barSwitch.left));
+      }
+      if (geometry.button) {
+        expect(geometry.barSwitch.right, `${label}: switch clear of the hamburger`).toBeLessThanOrEqual(Math.ceil(geometry.button.left));
+      }
+      // The open drawer still shows its own aligned locale switch.
+      await page.locator(".VPNavBarHamburger").click();
+      const drawerSwitch = page.locator(".VPNavScreen .lang-switch a");
+      await expect(drawerSwitch).toHaveCount(2);
+      for (let index = 0; index < 2; index += 1) {
+        await expect(drawerSwitch.nth(index), `${label}: drawer switch visible`).toBeVisible();
+      }
+      await expectNoOverflow(page, `${label} drawer open`);
+      await page.locator(".VPNavBarHamburger").click();
+    }
+  }
+  expect(tracker.errors, "console errors").toEqual([]);
+  expect(tracker.badResponses, "HTTP failures").toEqual([]);
+  expect(tracker.externalRequests, "third-party requests").toEqual([]);
+});
+
 test("all internal links, images, demo captures, and page resources resolve without errors", async ({ page, request }) => {
   const tracker = trackPage(page);
   const pages = DOC_PATHS;
