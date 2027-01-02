@@ -30,6 +30,10 @@ pub struct AppState {
     pub selection_generation: u64,
     /// Session status.
     pub session_status: String,
+    /// Verification state of the latest turn (`not_checked`, `passed`, `failed`).
+    pub verification_status: String,
+    /// Bounded verification check outcomes from the latest attempt.
+    pub verification_checks: Vec<VerificationCheckView>,
     /// Whether the selected session's workspace is confirmed by the daemon.
     pub workspace_confirmed: bool,
     /// Session title.
@@ -210,6 +214,8 @@ impl Default for AppState {
             session: None,
             selection_generation: 0,
             session_status: "connecting".to_string(),
+            verification_status: "not_checked".to_string(),
+            verification_checks: Vec::new(),
             workspace_confirmed: false,
             title: "new session".to_string(),
             providers: Vec::new(),
@@ -512,10 +518,28 @@ impl AppState {
         {
             return ("error", "✖", DANGER);
         }
-        if self.status.contains("turn completed") || self.status.contains("verified") {
+        match self.verification_status.as_str() {
+            "failed" => return ("verification failed", "✖", DANGER),
+            "passed" => return ("verified", "✔", SUCCESS),
+            _ => {}
+        }
+        if self.status.contains("turn completed") {
+            return ("not checked", "◇", WARNING);
+        }
+        if self.status.contains("verified") {
             return ("verified", "✔", SUCCESS);
         }
         ("idle", "◇", MUTED)
+    }
+
+    /// Localized verification badge label and color for the header.
+    #[must_use]
+    pub fn verification_badge(&self) -> (String, Color) {
+        match self.verification_status.as_str() {
+            "failed" => (self.t().status_verification_failed.to_string(), DANGER),
+            "passed" => (self.t().status_verified.to_string(), SUCCESS),
+            _ => (self.t().status_not_checked.to_string(), MUTED),
+        }
     }
 
     /// Apply one status pill payload, clearing stale pills on malformed or
