@@ -71,6 +71,8 @@ jobs:
               - 'deny.toml'
               - 'rustfmt.toml'
               - 'shared/brand-copy.json'
+              - 'assets/brand/fcode-mark.ico'
+              - 'LICENSE'
               - 'examples/plugins/**'
               - '.github/workflows/ci.yml'
             desktop:
@@ -82,6 +84,7 @@ jobs:
               - 'shared/brand-copy.json'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.github/actions/install-linux-packages/**'
               - '.github/workflows/ci.yml'
             desktop_rust:
               - 'apps/desktop/src-tauri/**'
@@ -90,6 +93,7 @@ jobs:
               - 'crates/fcode-provider/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.github/actions/install-linux-packages/**'
               - '.github/workflows/ci.yml'
             i18n:
               - 'apps/desktop/src/i18n/*.json'
