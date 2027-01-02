@@ -41,6 +41,21 @@ pub fn searchable_text(event: &SessionEvent) -> String {
         SessionEventKind::TurnPaused { step_limit, .. } => {
             format!("paused at step limit {step_limit}")
         }
+        SessionEventKind::VerificationCompleted { status, checks, .. } => {
+            let mut text = format!("verification {}", status.as_str());
+            for check in checks {
+                text.push(' ');
+                text.push_str(&check.name);
+                if let Some(exit_code) = check.exit_code {
+                    text.push_str(&format!(" exit {exit_code}"));
+                }
+                if !check.output.is_empty() {
+                    text.push(' ');
+                    text.push_str(&check.output);
+                }
+            }
+            text
+        }
         SessionEventKind::Notice { text } => text.clone(),
         SessionEventKind::Error { error } => error.message.clone(),
         SessionEventKind::SessionEnded { reason } => format!("{reason:?}"),

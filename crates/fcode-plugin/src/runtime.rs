@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{EffectScope, ServiceDescriptor, ServiceRegistry};
 use crate::error::PluginError;
+use crate::hooks::{HookDispatchReport, LifecycleHookTarget, run_lifecycle_hooks};
 use crate::manifest::{
-    MAX_SYSTEM_PROMPT_FILE_BYTES, PluginCommand, PluginManifest, PluginMcpBridgeDef, PluginModeDef,
-    PluginSettingDef, PluginStatusPillDef, PluginToolDef, PluginTriggerDef, PluginUiPanelDef,
-    PluginVerticalDef, read_plugin_text_file,
+    MAX_SYSTEM_PROMPT_FILE_BYTES, PluginCommand, PluginHookDef, PluginManifest, PluginMcpBridgeDef,
+    PluginModeDef, PluginSettingDef, PluginStatusPillDef, PluginToolDef, PluginTriggerDef,
+    PluginUiPanelDef, PluginVerticalDef, read_plugin_text_file,
 };
 
 /// The lifecycle state of a plugin inside the runtime.
@@ -103,6 +104,9 @@ pub struct PluginRecordView {
     /// Active declarative panel identifiers.
     #[serde(default)]
     pub panels: Vec<String>,
+    /// Active lifecycle hook names.
+    #[serde(default)]
+    pub hooks: Vec<String>,
 }
 
 /// Serialized view of one active vertical workbench pack.
@@ -582,6 +586,73 @@ impl CordisRuntime {
         Ok(())
     }
 
+    /// Returns all active lifecycle hooks paired with their owning plugin and
+    /// capabilities, sorted deterministically by plugin name then hook name.
+    #[must_use]
+    pub fn lifecycle_hook_targets(&self, event: &str) -> Vec<LifecycleHookTarget> {
+        let mut targets = Vec::new();
+        for record in &self.plugins {
+            if record.lifecycle != PluginLifecycleState::Ready {
+                continue;
+            }
+            for hook in &record.manifest.hooks {
+                if hook.event == event {
+                    targets.push(LifecycleHookTarget {
+                        plugin: record.manifest.name.clone(),
+                        hook: hook.clone(),
+                        capabilities: record.manifest.capabilities.clone(),
+                    });
+                }
+            }
+        }
+        targets.sort_by(|left, right| {
+            left.plugin
+                .cmp(&right.plugin)
+                .then_with(|| left.hook.name.cmp(&right.hook.name))
+        });
+        targets
+    }
+
+    /// Returns all active lifecycle hooks sorted by plugin name then hook name.
+    #[must_use]
+    pub fn registered_hooks(&self) -> Vec<(String, PluginHookDef)> {
+        let mut hooks: Vec<(String, PluginHookDef)> = self
+            .plugins
+            .iter()
+            .filter(|record| record.lifecycle == PluginLifecycleState::Ready)
+            .flat_map(|record| {
+                record
+                    .manifest
+                    .hooks
+                    .iter()
+                    .map(|hook| (record.manifest.name.clone(), hook.clone()))
+            })
+            .collect();
+        hooks.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.name.cmp(&right.1.name))
+        });
+        hooks
+    }
+
+    /// Dispatches one lifecycle event to every active hook in deterministic
+    /// order.
+    ///
+    /// Hook failures are captured in the returned report and never crash the
+    /// caller. Only `block` hooks on `before_compaction` can deny the lifecycle
+    /// point; hooks never widen permissions.
+    #[must_use]
+    pub fn dispatch_lifecycle_hooks(
+        &self,
+        event: &str,
+        payload: &serde_json::Value,
+        workspace: &Path,
+    ) -> HookDispatchReport {
+        let targets = self.lifecycle_hook_targets(event);
+        run_lifecycle_hooks(&targets, event, payload, workspace)
+    }
+
     /// Evaluates all active `pre_tool` middlewares for a tool invocation.
     ///
     /// The first matching `deny` wins; otherwise the first matching `annotate`
@@ -910,6 +981,16 @@ impl CordisRuntime {
                     .ui_panels
                     .iter()
                     .map(|panel| panel.id.clone())
+                    .collect()
+            } else {
+                empty.clone()
+            },
+            hooks: if active {
+                record
+                    .manifest
+                    .hooks
+                    .iter()
+                    .map(|hook| hook.name.clone())
                     .collect()
             } else {
                 empty
@@ -1326,6 +1407,7 @@ mod tests {
             vertical: None,
             modes: Vec::new(),
             ui_panels: Vec::new(),
+            hooks: Vec::new(),
             status_pills: Vec::new(),
             settings: Vec::new(),
         }
@@ -1708,6 +1790,75 @@ mod tests {
             runtime.evaluate_post_tool("search", "{}", "ok"),
             MiddlewareDecision::Allow
         );
+    }
+
+    #[test]
+    fn lifecycle_hook_targets_are_sorted_and_only_include_ready_plugins() {
+        let hook_manifest = |name: &str, hooks: &[(&str, &str)]| {
+            let mut text = format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"hooks\"\ncapabilities = [\"hooks.lifecycle\"]\n"
+            );
+            for (hook, message) in hooks {
+                text.push_str(&format!(
+                    "[[hooks]]\nname = \"{hook}\"\nevent = \"session_start\"\naction = \"annotate\"\nmessage = \"{message}\"\n"
+                ));
+            }
+            crate::manifest::parse_manifest(&text).expect("hook manifest")
+        };
+        let mut runtime = CordisRuntime::new();
+        runtime.register(
+            hook_manifest("zeta", &[("last", "from zeta")]),
+            PathBuf::from("/plugins/zeta"),
+            "test",
+            true,
+        );
+        runtime.register(
+            hook_manifest("alpha", &[("b-note", "second"), ("a-note", "first")]),
+            PathBuf::from("/plugins/alpha"),
+            "test",
+            true,
+        );
+        runtime.register(
+            hook_manifest("off", &[("never", "disabled")]),
+            PathBuf::from("/plugins/off"),
+            "test",
+            false,
+        );
+        runtime.start_all().expect("start");
+
+        let targets = runtime.lifecycle_hook_targets("session_start");
+        let pairs: Vec<(&str, &str)> = targets
+            .iter()
+            .map(|target| (target.plugin.as_str(), target.hook.name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("alpha", "a-note"), ("alpha", "b-note"), ("zeta", "last"),]
+        );
+        assert_eq!(
+            runtime
+                .registered_hooks()
+                .iter()
+                .map(|(plugin, hook)| (plugin.as_str(), hook.name.as_str()))
+                .collect::<Vec<_>>(),
+            pairs
+        );
+
+        let report = runtime.dispatch_lifecycle_hooks(
+            "session_start",
+            &serde_json::json!({"session_id": "s1"}),
+            Path::new("."),
+        );
+        let messages = report.visible_messages();
+        assert_eq!(
+            messages,
+            vec![
+                "[hook:alpha/a-note] first",
+                "[hook:alpha/b-note] second",
+                "[hook:zeta/last] from zeta",
+            ]
+        );
+        assert!(!report.has_errors());
     }
 
     #[test]

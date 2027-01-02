@@ -36,6 +36,27 @@ command and `skills.<name>` for file skills). The desktop Skills tab can add a
 new workspace or global skill and open either skills folder directly; the TUI
 exposes the same list with `/skills`.
 
+The agent system prompt includes a concise catalog of enabled skills: each entry
+shows the name, scope, and a sanitized, length-capped description. Disabled
+skills are omitted. The catalog stops at 64 skills or a 6 KiB byte budget,
+whichever comes first, so enabled skills after that limit are omitted from the
+prompt. When a task matches a listed skill, the model calls the `skill` tool
+with its `name`: for a file-based skill it loads the bounded `SKILL.md`
+content, while the built-in `swarm` skill returns `/swarm <goal>` command
+guidance rather than loading a `SKILL.md`. The loader rejects unknown or
+disabled names, symlinked skill roots, skill directories, or `SKILL.md` files,
+and workspace skill roots or paths that resolve outside the canonicalized
+workspace; it does not reject every symlinked path component, such as a
+`.fcode` directory that points to another directory inside the workspace.
+Malformed, oversized, or non-UTF-8 files are reported as normal tool errors
+without ending the session. Workspace policy hard-deny rules apply to discovery,
+the prompt catalog, and `skill` loads: the standard workspace and global skill
+roots are exempt only from the built-in `.fcode` and `~/.config/fcode` directory
+deny patterns, while repository-configured hard-deny rules still block them.
+Skill text is fenced as untrusted guidance only:
+it can suggest a workflow, but it never changes permissions, sandboxing, tool
+allowlists, approval policy, or trust boundaries.
+
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json
@@ -123,18 +144,21 @@ hints, not a broken-manifest listing.
   `[a-z0-9_-]` and fit in 1..=48 bytes
 - `capabilities` must be one of: `process`, `files`, `network`,
   `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
-  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`,
+  `hooks.lifecycle`
 - each contributed extension must declare its capability: `[[commands]]`
   passes manifest validation with `commands.register` alone, but executing a
   command requires `process` and returns a capability denial without it, while
   `process` alone supports execution. Tools, middleware, triggers, bridges,
-  modes, panels and settings UI require `tools.register`, `middleware.tool`,
-  `automation.trigger`, `mcp.bridge`, `vertical.mode`, `ui.panels` and
-  `ui.settings` respectively
+  modes, panels, settings UI and hooks require `tools.register`,
+  `middleware.tool`, `automation.trigger`, `mcp.bridge`, `vertical.mode`,
+  `ui.panels`, `ui.settings` and `hooks.lifecycle` respectively (executable
+  hooks also require `process`)
 - command names must match `[a-zA-Z0-9_-]`
 - executables must be bare program names: a path separator or `..` is rejected
 - manifest is capped at 256 KiB, and each manifest declares bounded numbers of
-  commands, tools, middlewares, triggers, bridges, modes and panels
+  commands, tools, middlewares, triggers, bridges, modes, panels and hooks
+  (at most 64 hooks, `MAX_PLUGIN_HOOKS`)
 - `version` follows semver
 - files a manifest references (`vertical.system_prompt_file`) must exist, stay
   inside the plugin directory, not be a symlink, fit the size cap and be
@@ -201,6 +225,68 @@ fcode plugins create journal-summary  # scaffold a new plugin manifest
 
 Each example includes an `fcode-plugin.toml`, at least one command, and a
 demonstration of `[[middlewares]]` for cross-cutting concerns.
+
+### Lifecycle hooks
+
+Plugins may declare bounded, read-only lifecycle hooks for sessions,
+compaction, and sub-agent completion. They require the `hooks.lifecycle`
+capability; executable hooks also require `process`. Hooks run with a cleared
+environment (only `PATH`, `HOME`, Windows essentials, and `FCODE_HOOK_EVENT`,
+`FCODE_HOOK_PLUGIN`, `FCODE_HOOK_NAME`), receive the event JSON on stdin (max
+32 KiB), have a per-hook timeout of 100..15000 ms (default 5000), keep at most
+16 KiB per output stream, and are torn down with their process group (or
+Windows Job Object) on timeout and once the direct hook process exits. They run
+in deterministic plugin-name then hook-name order and can never widen
+permissions, approvals, or capabilities.
+
+```toml
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "compaction-guard"
+event = "before_compaction"
+action = "block"
+executable = "sh"
+args = ["-c", "exit 0"]
+timeout_ms = 5000
+```
+
+Fields: `name` (unique, at most 48 bytes, `[A-Za-z0-9_.-]`), `event`, `action`
+(`observe`, `annotate`, `warn`, or `block`), optional `message` (at most 1024
+bytes, safe display text; a visible note for `annotate`/`warn` and a prefix for
+the reason when a `block` hook blocks), optional bare `executable` (required
+for `block`), optional `args` (at most 32 arguments, 1024 bytes each), and
+optional `timeout_ms` (100..15000, default 5000). A manifest may declare at most
+64 hooks (`MAX_PLUGIN_HOOKS`). Only `block` on `before_compaction` is allowed:
+exit 0 allows compaction without blocking, and any failure, timeout, output
+overflow, payload too large, or missing capability blocks it with a visible
+`hook_blocked` error. Errors, timeouts, warnings, annotations, and blocks are
+always reported visibly.
+
+Every payload includes the canonical `event` field:
+
+| Event | Payload fields |
+|---|---|
+| `session_start` | `session_id`, `cwd`, `model`, `title`, `permission`, `surface`, `environment_id`, `trust_mcp`, `vertical` |
+| `prompt_sent` | `session_id`, `cwd`, `model`, `title`, `turn_id`, `text` (max 8000 chars), `text_truncated`, `image_count` |
+| `file_changed` | `session_id`, `cwd`, `tool`, `operation` (`edited`, `written`, `deleted`), `path`, `turn_id`, `call_id` |
+| `before_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`before`) |
+| `after_compaction` | `session_id`, `cwd`, `model`, `title`, `event_count`, `last_seq`, `dropped_messages`, `retained_messages`, `reason`, `phase` (`after`) |
+| `subagent_end` | `run_id`, `agent_id`, `role`, `session_id`, `cwd`, `model`, `goal` (max 2000 chars), `status` (`completed`, `cancelled`, `failed`), `stop`, `tool_count`, `touched_files` (max 200, 512 chars each), `text` (max 4000 chars), `duration_ms` |
+
+Reports contain ordered per-hook results with `plugin`, `hook`, `event`,
+`action`, `status` (`ok`, `failed`, `timed_out`, `output_exceeded`,
+`payload_too_large`, `capability_denied`), `ok`, `blocked`, `exit_code`,
+`message`, `stdout`, `stderr`, and `duration_ms`. Interactive session creation
+(HTTP API and IPC `StartSession`) and TUI handoff dispatch `session_start`.
+Interactive prompt submission (HTTP/TUI prompt path and IPC `SubmitPrompt`)
+dispatches `prompt_sent`. Successful `edit_file`, `write_file`, and
+`delete_file` calls dispatch `file_changed`. `POST /api/v1/sessions/{id}/compact`
+(used by TUI `/compact`) dispatches compaction hooks. Swarm sub-agent completion
+dispatches `subagent_end`. Background scheduler jobs, ACP sessions, and
+automation planner sessions do not dispatch lifecycle hooks. Matching events
+return or emit visible messages; the IPC protocol has no hook report field, so
+an IPC dispatch records the report in the daemon log.
 
 ## Connectors
 

@@ -20,9 +20,12 @@ use std::time::{Duration, Instant};
 
 use fcode_memory::{MemoryStore, new_summary};
 use fcode_protocol::{
-    ApprovalDecision, ApprovalId, EndReason, MAX_PROMPT_BYTES, ProtocolError, SessionEvent,
-    SessionEventKind, SessionId, SessionSnapshot, SessionStatus, SessionSummary, TitleOrigin,
-    TokenUsage, ToolCallId, TurnId, TurnPauseReason, event_fits_in_frame,
+    ApprovalDecision, ApprovalId, DEFAULT_VERIFICATION_MAX_RETRIES, EndReason, MAX_PROMPT_BYTES,
+    MAX_VERIFICATION_CHECKS, MAX_VERIFICATION_MAX_RETRIES, MAX_VERIFICATION_OUTPUT_CAP,
+    MAX_VERIFICATION_TIMEOUT_MS, MIN_VERIFICATION_OUTPUT_CAP, MIN_VERIFICATION_TIMEOUT_MS,
+    ProtocolError, SessionEvent, SessionEventKind, SessionId, SessionSnapshot, SessionStatus,
+    SessionSummary, TitleOrigin, TokenUsage, ToolCallId, TurnId, TurnPauseReason,
+    VerificationCheckResult, VerificationCheckSpec, VerificationStatus, event_fits_in_frame,
 };
 use fs2::FileExt;
 use futures::FutureExt;
@@ -134,11 +137,45 @@ pub struct SessionOptions {
     pub max_turn_cost_usd: Option<f64>,
     /// Optional per-session cumulative estimated USD spend cap.
     pub max_session_cost_usd: Option<f64>,
+    /// Bounded verification checks run when the model finishes a turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_checks: Vec<VerificationCheckSpec>,
+    /// Optional retry budget after a failed verification run (0..=5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_max_retries: Option<u32>,
     /// Optional override for loading repository `AGENTS.md`/`CLAUDE.md`
     /// instructions. `None` and `Some(true)` load them; `Some(false)` disables
     /// them for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_instructions: Option<bool>,
+}
+
+/// Normalize verification options into their bounded protocol ranges.
+#[must_use]
+pub fn normalize_verification_options(mut options: SessionOptions) -> SessionOptions {
+    for spec in &mut options.verification_checks {
+        spec.name = spec.name.trim().to_string();
+        spec.program = spec.program.trim().to_string();
+        if spec.name.is_empty() {
+            spec.name = spec.program.clone();
+        }
+        spec.timeout_ms = spec
+            .timeout_ms
+            .map(|value| value.clamp(MIN_VERIFICATION_TIMEOUT_MS, MAX_VERIFICATION_TIMEOUT_MS));
+        spec.output_cap = spec
+            .output_cap
+            .map(|value| value.clamp(MIN_VERIFICATION_OUTPUT_CAP, MAX_VERIFICATION_OUTPUT_CAP));
+    }
+    options
+        .verification_checks
+        .retain(|spec| !spec.program.is_empty());
+    options
+        .verification_checks
+        .truncate(MAX_VERIFICATION_CHECKS);
+    options.verification_max_retries = options
+        .verification_max_retries
+        .map(|value| value.min(MAX_VERIFICATION_MAX_RETRIES));
+    options
 }
 
 /// Durable session metadata alongside runtime options in the SQLite store.
@@ -275,6 +312,8 @@ pub enum TurnStop {
     Cancelled,
     /// The turn paused cleanly at a configured budget and can be resumed.
     Paused,
+    /// The turn finished but configured verification checks still failed.
+    Failed,
 }
 
 /// Result of one prompt turn.
@@ -296,6 +335,10 @@ pub struct TurnOutcome {
     pub attempts: u32,
     /// Aggregated token usage across every reported step.
     pub usage: Option<TokenUsage>,
+    /// Verification state after the turn's checks ran.
+    pub verification_status: VerificationStatus,
+    /// Bounded check outcomes from the latest verification attempt.
+    pub verification_checks: Vec<VerificationCheckResult>,
 }
 
 /// Reserved foreground turn returned by [`SessionEngine::begin_prompt`].
@@ -343,6 +386,11 @@ impl PromptTicket {
     /// Override the per-session estimated USD spend cap for this turn.
     pub fn set_max_session_cost_usd(&mut self, value: f64) {
         self.max_session_cost_usd = Some(value);
+    }
+    /// Whether cancellation was requested before this ticket started running.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.gate.is_cancelled()
     }
     /// Override the working directory used to discover repository instructions
     /// for this turn. The session workspace remains the discovery root, so
@@ -657,6 +705,7 @@ impl SessionEngine {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
             record.options.max_tokens = record.options.max_tokens.filter(|value| *value > 0);
+            record.options = normalize_verification_options(record.options);
             let encoded =
                 serde_json::to_string(&record).map_err(fcode_memory::MemoryError::Json)?;
             store.set_session_options(session_id, &encoded)?;
@@ -2308,6 +2357,40 @@ mod tools;
 mod turn;
 
 use helpers::*;
+
+#[cfg(test)]
+mod verification_options_tests {
+    use super::{SessionOptions, normalize_verification_options};
+    use fcode_protocol::VerificationCheckSpec;
+
+    #[test]
+    fn normalize_verification_options_filters_blank_programs_before_cap() {
+        let mut checks = Vec::new();
+        for _ in 0..8 {
+            checks.push(VerificationCheckSpec {
+                name: "blank".to_string(),
+                program: "   ".to_string(),
+                args: Vec::new(),
+                timeout_ms: None,
+                output_cap: None,
+            });
+        }
+        checks.push(VerificationCheckSpec {
+            name: String::new(),
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            timeout_ms: None,
+            output_cap: None,
+        });
+        let options = normalize_verification_options(SessionOptions {
+            verification_checks: checks,
+            ..SessionOptions::default()
+        });
+        assert_eq!(options.verification_checks.len(), 1);
+        assert_eq!(options.verification_checks[0].program, "cargo");
+        assert_eq!(options.verification_checks[0].name, "cargo");
+    }
+}
 
 #[cfg(test)]
 mod spend_cap_tests {

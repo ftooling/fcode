@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use fcode_core::{CoreError, PromptImage, PromptOptions, SessionOptions, StartSessionRequest};
 use fcode_mcp::McpServerConfig;
-use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId};
+use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId, VerificationCheckSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::{OpenApi, ToSchema};
@@ -95,6 +95,14 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub max_session_cost_usd: Option<f64>,
+    /// Optional bounded verification checks run when the model finishes.
+    #[serde(default)]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub verification_checks: Vec<VerificationCheckSpec>,
+    /// Optional retry budget after failed verification (0..=5).
+    #[serde(default)]
+    #[schema(nullable)]
+    pub verification_max_retries: Option<u32>,
     /// Ephemeral per-session external MCP servers.
     #[serde(default)]
     #[schema(value_type = Vec<serde_json::Value>)]
@@ -168,6 +176,23 @@ pub struct PromptBody {
     pub enqueue: Option<bool>,
 }
 
+/// Compaction lifecycle request body.
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct CompactBody {
+    /// Number of local transcript messages the client will drop.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub dropped_messages: Option<u32>,
+    /// Number of local transcript messages the client will keep.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub retained_messages: Option<u32>,
+    /// Human-readable trigger reason, usually `manual` or `auto`.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub reason: Option<String>,
+}
+
 /// Cancel request body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CancelBody {
@@ -220,6 +245,19 @@ pub struct BranchBody {
 pub struct PermissionBody {
     /// `ask`, `plan`, `auto-edit`, or `swarm-auto`.
     pub mode: String,
+}
+
+/// Session verification configuration body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct VerificationBody {
+    /// Bounded verification check specifications.
+    #[serde(default, alias = "verification_checks")]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub checks: Vec<VerificationCheckSpec>,
+    /// Retry budget after a failed verification run (0..=5).
+    #[serde(default, alias = "verification_max_retries")]
+    #[schema(nullable)]
+    pub max_retries: Option<u32>,
 }
 
 /// Undo request body. Both selectors are optional: an empty body reverts the
@@ -338,6 +376,7 @@ fn api_router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/spend", get(session_spend))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
+        .route("/api/v1/sessions/{id}/compact", post(compact_session))
         .route("/api/v1/sessions/{id}/turn", get(session_turn_status))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/api/v1/sessions/{id}/approvals", post(resolve_approval))
@@ -356,6 +395,10 @@ fn api_router() -> Router<Arc<DaemonState>> {
         .route(
             "/api/v1/sessions/{id}/permission",
             get(permission).post(set_permission),
+        )
+        .route(
+            "/api/v1/sessions/{id}/verification",
+            get(session_verification).post(set_session_verification),
         )
         .route("/api/v1/daemon/shutdown", post(shutdown_daemon))
         .route("/openapi.json", get(openapi))
@@ -712,6 +755,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         session_events,
         session_spend,
         submit_prompt,
+        compact_session,
         session_turn_status,
         cancel_turn,
         resolve_approval,
@@ -724,13 +768,16 @@ fn origin_is_allowed(origin: &str) -> bool {
         workspace_baseline,
         session_mcp,
         permission,
-        set_permission
+        set_permission,
+        session_verification,
+        set_session_verification
     ),
     components(schemas(
         Health,
         CreateSessionBody,
         PromptBody,
         PromptImageBody,
+        CompactBody,
         CancelBody,
         ApprovalBody,
         EndBody,
@@ -739,6 +786,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         BranchBody,
         UndoBody,
         PermissionBody,
+        VerificationBody,
         ApiError
     ))
 )]
@@ -857,6 +905,10 @@ async fn health() -> Json<Health> {
 #[utoipa::path(get, path = "/api/v1/sessions", responses((status = 200, description = "Sessions")))]
 async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value> {
     let sessions = state.engine.list_sessions(200).map_err(|e| api_error(&e))?;
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .map(|session| session.compact_for_list())
+        .collect();
     Ok(Json(json!({ "sessions": sessions })))
 }
 
@@ -932,6 +984,8 @@ async fn create_session(
         system_prompt_append: system_prompt_append.clone(),
         max_turn_cost_usd: body.max_turn_cost_usd,
         max_session_cost_usd: body.max_session_cost_usd,
+        verification_checks: body.verification_checks,
+        verification_max_retries: body.verification_max_retries,
         workspace_instructions,
     };
     let headless_trust = body.trust_mcp.unwrap_or_else(|| {
@@ -1162,6 +1216,14 @@ async fn create_session(
             }
         }
     }
+    let session_start_report = crate::hooks::dispatch_session_start_for_session(
+        &state,
+        session_id,
+        surface,
+        vertical_activation.clone(),
+    )
+    .await;
+    let mut prompt_hooks: Option<Value> = None;
     let turn_id = if let Some(prompt) = body.prompt {
         let result = match crate::turns::run_or_accept(
             &state,
@@ -1208,6 +1270,7 @@ async fn create_session(
                 return Err((status, Json(body)));
             }
         };
+        prompt_hooks = result.get("hooks").cloned();
         result["turnId"]
             .as_str()
             .and_then(|value| TurnId::from_str(value).ok())
@@ -1228,6 +1291,16 @@ async fn create_session(
             json!({ "app_mode": "daemon", "surface": surface }),
         ));
     }
+    let mut hooks = serde_json::Map::new();
+    hooks.insert(
+        "session_start".to_string(),
+        serde_json::to_value(&session_start_report).unwrap_or(Value::Null),
+    );
+    if let Some(Value::Object(prompt_map)) = prompt_hooks
+        && let Some(report) = prompt_map.get("prompt_sent")
+    {
+        hooks.insert("prompt_sent".to_string(), report.clone());
+    }
     Ok(Json(json!({
         "session": summary,
         "turnId": turn_id,
@@ -1236,6 +1309,7 @@ async fn create_session(
         "worktree": created_worktree
             .as_ref()
             .map(crate::worktree_api::worktree_json),
+        "hooks": Value::Object(hooks),
     })))
 }
 
@@ -1369,6 +1443,86 @@ async fn submit_prompt(
     Ok(Json(value))
 }
 
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/compact", request_body = CompactBody, responses((status = 200, description = "Compaction lifecycle hooks dispatched")))]
+async fn compact_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<CompactBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let snapshot = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?;
+    let summary = &snapshot.summary;
+    let dropped = body.dropped_messages.unwrap_or(0);
+    let retained = body.retained_messages.unwrap_or(0);
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("manual");
+    let workspace = crate::hooks::hook_workspace(&summary.cwd);
+    let base_fields = |phase: &str| {
+        json!({
+            "session_id": id.to_string(),
+            "cwd": summary.cwd,
+            "model": summary.model,
+            "title": summary.title,
+            "event_count": snapshot.events.len(),
+            "last_seq": snapshot.events.last().map(|event| event.seq),
+            "dropped_messages": dropped,
+            "retained_messages": retained,
+            "reason": reason,
+            "phase": phase,
+        })
+    };
+    let before = crate::hooks::dispatch_state_hooks(
+        &state,
+        "before_compaction",
+        crate::hooks::event_payload("before_compaction", base_fields("before")),
+        &workspace,
+    )
+    .await;
+    if before.blocked {
+        let message = before
+            .block_message()
+            .unwrap_or_else(|| format!("compaction blocked by plugin hook: {}", before.event));
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                code: "hook_blocked".into(),
+                message,
+                retryable: false,
+                details: Some(Box::new(json!({
+                    "hooks": { "before_compaction": before },
+                }))),
+            }),
+        ));
+    }
+    let after = crate::hooks::dispatch_state_hooks(
+        &state,
+        "after_compaction",
+        crate::hooks::event_payload("after_compaction", base_fields("after")),
+        &workspace,
+    )
+    .await;
+    let visible_messages: Vec<String> = before
+        .visible_messages()
+        .into_iter()
+        .chain(after.visible_messages())
+        .collect();
+    Ok(Json(json!({
+        "compacted": true,
+        "hooks": {
+            "before_compaction": before,
+            "after_compaction": after,
+        },
+        "visible_messages": visible_messages,
+    })))
+}
+
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/turn", responses((status = 200, description = "Turn status")))]
 async fn session_turn_status(
     State(state): State<Arc<DaemonState>>,
@@ -1387,10 +1541,18 @@ async fn session_turn_status(
         .and_then(|value| TurnId::from_str(value).ok())
         .and_then(|turn_id| state.turns.completed(id, turn_id));
     let completed_json = completed.map(|completion| match completion {
-        Ok(outcome) => json!({
-            "status": "completed",
-            "outcome": crate::turns::outcome_json(&outcome),
-        }),
+        Ok(outcome) => {
+            let status = match outcome.stop {
+                fcode_core::TurnStop::Completed => "completed",
+                fcode_core::TurnStop::Cancelled => "cancelled",
+                fcode_core::TurnStop::Paused => "paused",
+                fcode_core::TurnStop::Failed => "failed",
+            };
+            json!({
+                "status": status,
+                "outcome": crate::turns::outcome_json(&outcome),
+            })
+        }
         Err(error) => {
             let (status, Json(body)) = api_error(error.as_ref());
             json!({
@@ -1698,6 +1860,36 @@ fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
     lines.join("\n")
 }
 
+const HANDOFF_OPEN: &str = "<!-- fcode:handoff len=";
+const HANDOFF_CLOSE: &str = "\n<!-- /fcode:handoff -->";
+
+/// The child's system prompt append: the parent's own text plus only the latest
+/// handoff summary, which replaces the block left by an earlier handoff.
+fn handoff_append(existing: Option<&str>, summary: &str) -> String {
+    let kept = without_handoff_block(existing.unwrap_or_default()).trim();
+    let length = summary.len();
+    let block = format!("{HANDOFF_OPEN}{length} -->\n{summary}{HANDOFF_CLOSE}");
+    match kept {
+        "" => block,
+        kept => format!("{kept}\n\n{block}"),
+    }
+}
+
+/// Drops a trailing block that `handoff_append` wrote. The recorded length has to
+/// match, so operator text that merely shows the markers is never removed.
+fn without_handoff_block(text: &str) -> &str {
+    let Some(body) = text.strip_suffix(HANDOFF_CLOSE) else {
+        return text;
+    };
+    body.match_indices(HANDOFF_OPEN)
+        .find(|(start, _)| {
+            body[start + HANDOFF_OPEN.len()..]
+                .split_once(" -->\n")
+                .is_some_and(|(length, summary)| length.parse() == Ok(summary.len()))
+        })
+        .map_or(text, |(start, _)| &body[..start])
+}
+
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/handoff", request_body = HandoffBody, responses((status = 200, description = "Handoff child session created")))]
 async fn handoff_session(
     State(state): State<Arc<DaemonState>>,
@@ -1731,10 +1923,7 @@ async fn handoff_session(
         .map(ToString::to_string)
         .unwrap_or_else(|| snapshot.summary.model.clone());
     let base_options = state.engine.session_options(parent_id);
-    let append = match base_options.system_prompt_append {
-        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
-        _ => summary.clone(),
-    };
+    let append = handoff_append(base_options.system_prompt_append.as_deref(), &summary);
     let (parent_env_id, is_remote, parent_local_only) = {
         let _bind_guard = state.environments.lock_bind_sync();
         let parent_local_only = state.session_is_local_only(parent_id);
@@ -1805,11 +1994,17 @@ async fn handoff_session(
     }
     let effective_env = state.environments.for_session(child_id);
     let remote_workspace = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+    let session_start =
+        crate::hooks::dispatch_session_start_for_session(&state, child_id, "tui_handoff", None)
+            .await;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
         "remote_workspace": remote_workspace,
+        "hooks": {
+            "session_start": session_start,
+        },
     })))
 }
 
@@ -2035,6 +2230,52 @@ async fn set_permission(
     }
     state.permissions.set(id, mode);
     Ok(Json(json!({"mode": mode.as_str()})))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/verification", responses((status = 200, description = "Session verification configuration")))]
+async fn session_verification(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let options = state.engine.session_options(id);
+    let summary = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?
+        .summary;
+    Ok(Json(json!({
+        "checks": options.verification_checks,
+        "max_retries": options.verification_max_retries,
+        "verification_status": summary.verification_status,
+        "verification_checks": summary.verification_checks,
+    })))
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/verification", request_body = VerificationBody, responses((status = 200, description = "Session verification configuration updated")))]
+async fn set_session_verification(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<VerificationBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let options = state
+        .engine
+        .update_session_options(id, |options| {
+            options.verification_checks = body.checks;
+            options.verification_max_retries = body.max_retries;
+        })
+        .map_err(|error| api_error(&error))?;
+    let summary = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?
+        .summary;
+    Ok(Json(json!({
+        "session": summary,
+        "checks": options.verification_checks,
+        "max_retries": options.verification_max_retries,
+    })))
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/end", request_body = EndBody, responses((status = 200, description = "Ended")))]
@@ -2492,6 +2733,93 @@ mod tests {
         assert!(!state.engine.session_is_remote(handoff_id));
     }
 
+    #[test]
+    fn handoff_append_keeps_operator_text_that_mentions_the_markers() {
+        for operator in [
+            "Keep literal <handoff-summary> in examples. Always run tests.",
+            "Keep literal <!-- fcode:handoff --> in examples. Always run tests.",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            let second = handoff_append(Some(&first), "second <!-- /fcode:handoff --> tail");
+            let third = handoff_append(Some(&second), "third");
+            assert!(third.starts_with(operator), "{third}");
+            assert!(third.contains("third"), "{third}");
+            assert!(!third.contains("first"), "{third}");
+            assert!(!third.contains("second"), "{third}");
+            assert!(!third.contains("tail"), "{third}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_keeps_an_operator_written_marker_pair() {
+        for operator in [
+            "Never emit <!-- fcode:handoff --> or <!-- /fcode:handoff --> yourself. Always run tests.",
+            "Never emit this:\n<!-- fcode:handoff len=1 -->\nexample\n<!-- /fcode:handoff -->",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            assert!(first.starts_with(operator), "{first}");
+            let second = handoff_append(Some(&first), "second");
+            assert!(second.starts_with(operator), "{second}");
+            assert!(!second.contains("first"), "{second}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_leaves_ordinary_marker_names_intact() {
+        let append = handoff_append(None, "Read docs/fcode:handoff.md");
+        assert!(append.contains("Read docs/fcode:handoff.md"), "{append}");
+    }
+
+    #[tokio::test]
+    async fn repeated_handoff_does_not_stack_earlier_summaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "system_prompt_append": "workspace rule",
+            })),
+        )
+        .await;
+        let mut current = created["session"]["id"].as_str().expect("id").to_string();
+        let mut parent = String::new();
+        for _ in 0..3 {
+            parent.clone_from(&current);
+            let handoff = call_json(
+                app.clone(),
+                "POST",
+                &format!("/api/v1/sessions/{current}/handoff"),
+                Some(json!({})),
+            )
+            .await;
+            current = handoff["session"]["id"].as_str().expect("id").to_string();
+        }
+        let append = state
+            .engine
+            .session_options(current.parse().expect("uuid"))
+            .system_prompt_append
+            .expect("append");
+        assert!(append.contains("workspace rule"), "{append}");
+        assert_eq!(
+            append.matches("Handoff from session").count(),
+            1,
+            "{append}"
+        );
+        assert!(
+            append.contains(&format!("Handoff from session `{parent}`")),
+            "{append}"
+        );
+    }
+
     #[tokio::test]
     async fn branch_preserves_post_creation_child_rebind() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2875,6 +3203,131 @@ mod tests {
         std::fs::write(root.join("README.md"), "seed\n").expect("seed");
         git_in(root, &["add", "README.md"]);
         git_in(root, &["commit", "-q", "-m", "initial"]);
+    }
+
+    fn install_session_start_hook(state: &DaemonState, stdout_prefix: &str) {
+        // Windows has no stock `sh`, and a first launch of the AppContainer
+        // sandbox helper for a fresh temp workspace can spend longer granting
+        // read-only toolchain roots than the 5s hook budget allows. Exercise
+        // the same HTTP report wiring there with a declarative hook; Unix
+        // keeps the executable-hook path that captures stdout.
+        #[cfg(windows)]
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+message = "{stdout_prefix} session_start"
+"#
+        );
+        #[cfg(not(windows))]
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+executable = "sh"
+args = ["-c", "printf \"{stdout_prefix} %s\" \"$FCODE_HOOK_EVENT\""]
+timeout_ms = 5000
+"#
+        );
+        let manifest = fcode_plugin::parse_manifest(&manifest_text).expect("hook manifest");
+        let mut runtime = state.plugins.write().expect("plugins lock");
+        runtime.register(
+            manifest,
+            std::path::PathBuf::from("/plugins/hooks-demo"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("start hook plugin");
+    }
+
+    #[tokio::test]
+    async fn create_session_returns_session_start_hook_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        install_session_start_hook(&state, "session");
+
+        let app = router(state);
+        let response = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "hooked",
+            })),
+        )
+        .await;
+
+        let session_start = &response["hooks"]["session_start"];
+        assert_eq!(session_start["event"], "session_start");
+        assert_eq!(session_start["blocked"], false);
+        assert_eq!(session_start["results"][0]["ok"], true);
+        assert_eq!(session_start["results"][0]["plugin"], "hooks-demo");
+        assert!(
+            session_start["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("session session_start")),
+            "unexpected hook report: {session_start}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_dispatches_session_start_hook_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        install_session_start_hook(&state, "handoff");
+
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+            })),
+        )
+        .await;
+        let parent = created["session"]["id"].as_str().expect("parent id");
+
+        let handoff = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{parent}/handoff"),
+            Some(json!({ "title": "child-handoff" })),
+        )
+        .await;
+
+        let session_start = &handoff["hooks"]["session_start"];
+        assert_eq!(session_start["event"], "session_start");
+        assert_eq!(session_start["blocked"], false);
+        assert_eq!(session_start["results"][0]["plugin"], "hooks-demo");
+        assert!(
+            session_start["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("handoff session_start")),
+            "unexpected hook report: {session_start}"
+        );
     }
 
     #[tokio::test]
@@ -3293,6 +3746,80 @@ mod tests {
         let message = failed["message"].as_str().unwrap_or("");
         assert!(message.contains(session_id), "{failed}");
         assert!(message.contains("prompt-lane"), "{failed}");
+    }
+
+    /// `GET /api/v1/sessions` omits verbose verification check output while the
+    /// per-session snapshot retains it (list projection stays frame-safe).
+    #[tokio::test]
+    async fn list_sessions_omits_verbose_verification_output_but_snapshot_retains_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Verification output projection",
+                "verification_checks": [
+                    {
+                        "name": "echo",
+                        "program": "sh",
+                        "args": ["-lc", "printf 'hello-from-check'"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let prompted = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "run checks" })),
+        )
+        .await;
+        assert_eq!(prompted["stop"], json!("failed"), "{prompted}");
+        assert_eq!(
+            prompted["verificationStatus"],
+            json!("failed"),
+            "{prompted}"
+        );
+        let prompted_output = prompted["verificationChecks"][0]["output"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !prompted_output.is_empty(),
+            "prompt outcome should include check output: {prompted}"
+        );
+
+        let listed = call_json(app.clone(), "GET", "/api/v1/sessions", None).await;
+        let sessions = listed["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        let listed_check = &sessions[0]["verification_checks"][0];
+        assert_eq!(listed_check["name"], json!("echo"));
+        assert!(
+            listed_check["output"].is_null() || listed_check["output"] == json!(""),
+            "list projection must omit verbose output: {listed}"
+        );
+
+        let snapshot = call_json(app, "GET", &format!("/api/v1/sessions/{id}"), None).await;
+        let snapshot_check = &snapshot["summary"]["verification_checks"][0];
+        assert_eq!(snapshot_check["name"], json!("echo"));
+        let snapshot_output = snapshot_check["output"].as_str().unwrap_or_default();
+        assert_eq!(
+            snapshot_output, prompted_output,
+            "per-session snapshot must retain verbose output: {snapshot}"
+        );
     }
 
     #[tokio::test]

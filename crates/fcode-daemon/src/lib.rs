@@ -14,6 +14,7 @@ pub mod config_raw;
 pub mod dispatcher;
 pub mod environments;
 pub mod extensions;
+pub mod hooks;
 pub mod http;
 pub mod importer;
 pub mod ipc;

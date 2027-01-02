@@ -166,6 +166,79 @@ write_fixture "$dir" "1.2.0"
 append_readme "$dir" "Requires fcode v1.0.6."
 expect_fail "stale fcode requirement claim is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
 
+# Pinned third-party competitor versions are not fcode version claims.
+dir="$tmp/third-party-competitors"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "Pinned: \`jcode\` v1.12.0, DeepSeek Harness (\`dsh\`) v0.4.0-rc.1, Goose v1.64.0, Crush v1.2.1, and \`pi\` v1.12.0."
+append_readme "$dir" "DeepSeek Harness v0.4.0-rc.1 and \`t3\` v0.1.18 are separate references."
+append_readme "$dir" "Control plane: \`pingdotgg/t3code\` v0.1.18 is recorded separately."
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+`crush`
+v1.2.1 is pinned for the control plane.
+EOF
+expect_pass "pinned third-party competitor versions are ignored" "$dir"
+
+# A stale fcode claim next to a pinned third-party competitor still fails.
+dir="$tmp/third-party-plus-fcode-stale"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "Pinned \`jcode\` v1.12.0; fcode v1.0.6 is stale."
+expect_fail "stale fcode claim next to third-party competitor is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A wrapped fcode version after a line that only mentions a competitor must
+# still be rejected (the version belongs to fcode, not the competitor).
+dir="$tmp/third-party-wrap-fcode-stale"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+Compared with Goose, fcode
+v1.0.6 is the current release.
+EOF
+expect_fail "wrapped fcode version after competitor mention is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A version after a parenthesized comparison belongs to fcode, not the
+# competitor mentioned in the comparison.
+dir="$tmp/third-party-parenthesized-comparison"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+fcode (unlike Goose) v1.0.6 is the current release.
+EOF
+expect_fail "wrapped version after parenthesized comparison is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A namespaced competitor reference on the previous line owns the version.
+dir="$tmp/third-party-namespaced-previous-line"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+`vendor/opencode`
+v2.6.4 is pinned.
+EOF
+expect_pass "namespaced competitor previous line is ignored" "$dir"
+
+# A product token ending with a competitor name is not a third-party reference.
+dir="$tmp/third-party-api-suffix"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "fcode API v1.0.6 is the current release."
+expect_fail "competitor suffix inside product token is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A wrapped version after a product token ending with a competitor name is rejected.
+dir="$tmp/third-party-api-suffix-wrapped"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# fcode
+
+Current release: fcode v1.2.0.
+
+fcode API
+v1.0.6 is the current release.
+EOF
+expect_fail "competitor suffix inside wrapped product token is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
 # A prerelease workspace keeps public current-release references and generated
 # llms output on the latest stable release while website/package.json follows
 # the workspace version.

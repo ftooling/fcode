@@ -110,7 +110,7 @@ fcode run "..."  # اجرای یک‌باره و بدون رابط تعاملی
 
 ## بنچمارک‌ها
 
-شواهد نسخهٔ v1.0.6 ([اجرا 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)، [results.json](../../benchmarks/results.json)): راه‌اندازی گرم `fcode --version` در ۱٫۲۷ میلی‌ثانیه روی Ubuntu (و ۳۰٫۹۲ میلی‌ثانیه روی Windows)، اوج RSS برابر ۴٫۱ MiB برای همان دستور، ۴۶٬۲۶۹ ویرایش `LINE#HASH` در ثانیه و ۷ از ۷ (۱۰۰٪) در Hermes Harness-Bench. جدول‌های کامل: [docs/BENCHMARKS.md](../BENCHMARKS.md).
+شواهد نسخهٔ v1.0.6 ([اجرا 51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809)، [results.json](../../benchmarks/results.json)) همچنان آخرین مبنای ثبت‌شده است. یک نگه‌دارنده باید به‌صورت دستی `.github/workflows/benchmarks.yml` را با workflow dispatch اجرا کند، خروجی‌های رندرشدهٔ آن را commit کند و صفحه‌های منتشرشدهٔ benchmark را از همان خروجی رندرشده به‌روز کند تا `benchmarks/results.json` و harness JSON تازه شوند: راه‌اندازی گرم `fcode --version` در ۱٫۲۷ میلی‌ثانیه روی Ubuntu (و ۳۰٫۹۲ میلی‌ثانیه روی Windows)، اوج RSS برابر ۴٫۱ MiB برای همان دستور، ۴۶٬۲۶۹ ویرایش `LINE#HASH` در ثانیه و ۷ از ۷ (۱۰۰٪) در Hermes Harness-Bench. جدول‌های کامل و محدودیت‌ها: [docs/BENCHMARKS.md](../BENCHMARKS.md).
 
 <details>
 <summary>مقایسهٔ fcode با دیگران (مستندات بالادستی بررسی‌شده در ۲۰۲۶-۱۲-۲۳؛ نسخه‌های CLI اندازه‌گیری‌شده از اجرای 51396888809 و results.json)</summary>
@@ -127,8 +127,9 @@ fcode run "..."  # اجرای یک‌باره و بدون رابط تعاملی
 | **Zed Agent** | Rust بومی | Zed IDE | Zed / کلید خودتان / محلی | بازبینی بافر ادیتور؛ رشته‌های ایجنت | ‏ACP، ‏MCP |
 | **Gemini CLI** | Node.js / TypeScript | CLI ترمینال، ‏ACP | Google Gemini + ‏Vertex AI (ADC/کلید) | ویرایش و شل مبتنی بر ابزار | ‏MCP، ‏ACP |
 | **Aider** | Python CLI | CLI ترمینال | LiteLLM | جست‌وجو/جایگزینی + کامیت خودکار؛ معمار/ویرایشگر + نقشهٔ مخزن | فقط نقشهٔ مخزن (بدون MCP/ACP) |
+| **pingdotgg/t3code** (control plane) | Electron + Node.js/TypeScript | رابط وب و موبایل برای اکشن orchestration، CLI `t3` | ابزارهای خارجی و پروتکل‌های ACP را هدایت می‌کند؛ بدون حلقهٔ مدل مستقل | ویرایش و ابزارها را به ابزارهای هدایت‌شده واگذار می‌کند؛ orchestration چند ابزار | ACP و orchestration ابزارهای خارجی |
 
-نسخه‌های CLI اندازه‌گیری‌شده از اجرای [51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) و [results.json](../../benchmarks/results.json) می‌آیند.
+نسخه‌های CLI اندازه‌گیری‌شده از اجرای [51396888809](https://github.com/ftooling/fcode/actions/runs/51396888809) و [results.json](../../benchmarks/results.json) می‌آیند. نسخهٔ `pingdotgg/t3code` (۰٫۱٫۱۸، MIT) به‌عنوان یک `category: "control_plane"` record توسط اسکریپت‌های به‌روز شده در یک اجرای آینده تولید می‌شود؛ هنوز در `benchmarks/results.json` (schema 1) ثبت نشده است؛ هنگامی که ثبت شود، از مجموعهٔ CLI یک‌باینری خارج می‌شود. آن مجوز MIT دارد؛ ارجاع‌دهی کاملاً فکری است، نه وابسته به T3 Tools, Inc.، و هیچ برند T3 استفاده نمی‌شود. رشه‌های UX وب و موبایل آن در حوزه‌هایی هستند که fcode در حال حاضر عقب‌تر است.
 
 </details>
 

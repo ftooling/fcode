@@ -243,6 +243,10 @@ body.light .mascot-light-only, body.light .mascot-for-light { display: block; }
 .session-info-value { color: var(--text-secondary); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; display: inline-flex; align-items: center; gap: 6px; }
 .session-info-value code { font-family: var(--mono); font-size: 10.5px; color: var(--text); }
 .session-info-id { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.session-info-checks { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 2px; border-top: 1px solid var(--hairline); }
+.session-info-check { font-size: 10.5px; color: var(--text-secondary); }
+.session-info-check.failed { color: var(--danger, #e06c75); }
+.session-info-output { margin: 2px 0 0; padding: 4px 6px; max-height: 90px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 10px; color: var(--text-secondary); background: var(--code-bg, transparent); border-radius: 4px; }
 .session-info-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--hairline); }
 
 /* ---------- remote directory browser (WSL / SSH) ---------- */
