@@ -25,7 +25,21 @@ const WORKSPACE_VERSION = (() => {
   if (!versionMatch) throw new Error("could not read [workspace.package].version from Cargo.toml");
   return versionMatch[1];
 })();
-const CURRENT_TAG = `v${WORKSPACE_VERSION}`;
+const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
+const PRERELEASE_VERSION = /^\d+\.\d+\.\d+-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+// Prerelease workspace versions are not published as the public current
+// release, so the public site stays on the latest stable release recorded in
+// website/public/releases.json, matching scripts/check-version-parity.sh.
+const PUBLIC_VERSION = (() => {
+  if (!PRERELEASE_VERSION.test(WORKSPACE_VERSION)) return WORKSPACE_VERSION;
+  if (LATEST_VERSION !== WORKSPACE_VERSION && !STABLE_VERSION.test(LATEST_VERSION ?? "")) {
+    throw new Error(
+      `prerelease workspace ${WORKSPACE_VERSION} requires releases.json latest version to be stable or the workspace version (found '${LATEST_VERSION}')`,
+    );
+  }
+  return LATEST_VERSION;
+})();
+const CURRENT_TAG = `v${PUBLIC_VERSION}`;
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // Require a complete version token while still allowing punctuation and
 // suffixes such as "v1.2.3'da".
@@ -1140,7 +1154,7 @@ test("all internal links, images, demo captures, and page resources resolve with
       expect(response.status(), `${url} status`).toBeLessThan(400);
       const html = await response.text();
       expect(html, `${url} stale v1.0.5 marker`).not.toMatch(/\bv?1\.0\.5\b/);
-      expect(html, `${url} current ${CURRENT_TAG} marker`).toMatch(exactVersion(WORKSPACE_VERSION));
+      expect(html, `${url} current ${CURRENT_TAG} marker`).toMatch(exactVersion(PUBLIC_VERSION));
       for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
         const value = match[1];
         if (!value || value.startsWith("#") || value.startsWith("data:") || value.startsWith("mailto:")) continue;
