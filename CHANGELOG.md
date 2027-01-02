@@ -2,6 +2,12 @@
 
 All notable changes to fcode are documented here. Release entries are generated from categorized GitHub release notes on every tag.
 
+## [Unreleased]
+
+### Fixes & Security Hardening
+
+- Repeated `/handoff` no longer stacks every earlier summary into the new session's system prompt. The child keeps your own appended instructions plus only the latest handoff summary (#236).
+
 ## [1.1.0] - 2026-12-30
 
 ### Fixes & Security Hardening
