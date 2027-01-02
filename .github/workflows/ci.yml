@@ -15,6 +15,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Skip heavy DWARF debug symbols for dev/test builds to speed up compile,
+  # link, and cache steps on macOS and Windows runners.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
   RUST_BACKTRACE: 1
   RUST_TOOLCHAIN: "stable"
 
@@ -30,25 +34,77 @@ jobs:
       # that is not Markdown, not under docs/ and not under website/ flips the
       # "code" filter to true, which makes this output false.
       docs_only: ${{ steps.detect.outputs.code == 'false' }}
+      rust: ${{ steps.detect.outputs.rust == 'true' }}
+      desktop: ${{ steps.detect.outputs.desktop == 'true' }}
+      desktop_rust: ${{ steps.detect.outputs.desktop_rust == 'true' }}
+      # Desktop translation-only pull requests touch only i18n JSON files.
+      i18n_only: ${{ steps.detect.outputs.i18n == 'true' && steps.detect.outputs.non_i18n == 'false' }}
+      rust_macos: ${{ steps.detect.outputs.rust == 'true' }}
     steps:
       # For pull requests the action uses the GitHub API, so no checkout is
-      # needed. It is skipped on push and workflow_dispatch, where macOS must
-      # run anyway; an empty output then evaluates docs_only to false.
-      - name: Detect docs-only pull request
+      # needed. It is skipped on push and workflow_dispatch, where all jobs must
+      # run anyway; an empty output then evaluates every filter to false.
+      - name: Detect changed paths on pull request
         id: detect
         if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
-          predicate-quantifier: every
+          predicate-quantifier: some-with-excludes
           filters: |
             code:
+              - '**'
               - '!*.md'
               - '!**/*.md'
               - '!docs/**'
               - '!website/**'
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - 'rust-toolchain*'
+              - '.cargo/**'
+              - 'scripts/build-npm-packages.mjs'
+              - 'scripts/test-npm-package.mjs'
+              - 'scripts/test-install*'
+              - 'scripts/install*'
+              - 'packaging/**'
+              - 'deny.toml'
+              - 'rustfmt.toml'
+              - 'shared/brand-copy.json'
+              - 'assets/brand/fcode-mark.ico'
+              - 'LICENSE'
+              - 'examples/plugins/**'
+              - '.github/workflows/ci.yml'
+            desktop:
+              - 'apps/desktop/**'
+              - 'crates/fcode-protocol/**'
+              - 'crates/fcode-provider/**'
+              - 'crates/fcode-daemon/**'
+              - 'crates/fcode-tui/**'
+              - 'shared/brand-copy.json'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/actions/install-linux-packages/**'
+              - '.github/workflows/ci.yml'
+            desktop_rust:
+              - 'apps/desktop/src-tauri/**'
+              - 'apps/desktop/src/i18n/**'
+              - 'crates/fcode-protocol/**'
+              - 'crates/fcode-provider/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/actions/install-linux-packages/**'
+              - '.github/workflows/ci.yml'
+            i18n:
+              - 'apps/desktop/src/i18n/*.json'
+            non_i18n:
+              - '**'
+              - '!apps/desktop/src/i18n/*.json'
 
   rust:
     name: Rust · ${{ matrix.os }}
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.rust == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -75,6 +131,12 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install cargo-nextest
+        if: matrix.os == 'ubuntu-24.04'
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: nextest
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -82,6 +144,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo nextest run --workspace --all-targets
+
+      - name: Tests (Windows)
+        if: matrix.os == 'windows-latest'
         run: cargo test --workspace --all-targets
 
       - name: Build fcode CLI for npm package test
@@ -124,7 +191,7 @@ jobs:
   rust-macos:
     name: Rust · macos-15
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.docs_only != 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.rust == 'true') }}
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
@@ -147,6 +214,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: nextest
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -154,7 +226,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --all-targets
+        run: cargo nextest run --workspace --all-targets
 
       - name: Build fcode CLI for npm package test
         shell: bash
@@ -178,20 +250,10 @@ jobs:
           rustup target add x86_64-apple-darwin
           cargo check --workspace --all-targets --target x86_64-apple-darwin
 
-      - name: Desktop frontend check (macOS)
-        shell: bash
-        run: |
-          corepack enable
-          corepack prepare pnpm@10.15.0 --activate
-          node --version
-          pnpm --version
-          pnpm --dir apps/desktop install --frozen-lockfile
-          pnpm --dir apps/desktop typecheck
-          pnpm --dir apps/desktop test
-          pnpm --dir apps/desktop build
-
   desktop:
     name: Desktop · ${{ matrix.os }}
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -199,8 +261,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The macOS desktop frontend check is folded into the single macOS
-        # Rust job so CI only requests one macOS runner per run.
+        # JavaScript frontend checks are cross-platform; Linux and Windows cover
+        # the desktop frontend while the macOS job covers the Rust build.
         os: [ubuntu-24.04, windows-latest]
     steps:
       - name: Check out repository
@@ -209,6 +271,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop_rust == 'true') }}
         shell: bash
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
@@ -216,24 +279,26 @@ jobs:
           rustc --version
 
       - name: Cache Rust build artifacts
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop_rust == 'true') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Tauri system packages (Linux)
-        if: matrix.os == 'ubuntu-24.04'
+        if: ${{ matrix.os == 'ubuntu-24.04' && !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop_rust == 'true') }}
         timeout-minutes: 10
         uses: ./.github/actions/install-linux-packages # zizmor: ignore[self-repository] actionlint 1.7.12 does not parse $/ self-repository syntax
         with:
           package-set: tauri
 
       - name: Format desktop Rust crate
-        if: matrix.os == 'ubuntu-24.04'
+        if: ${{ matrix.os == 'ubuntu-24.04' && !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop_rust == 'true') }}
         working-directory: apps/desktop/src-tauri
         run: cargo fmt --all -- --check
 
       - name: Clippy desktop Rust crate
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop_rust == 'true') }}
         working-directory: apps/desktop/src-tauri
         env:
           # Sidecars are release artifacts; checks only need the config to parse.
@@ -241,6 +306,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test desktop Rust crate
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.desktop_rust == 'true') }}
         working-directory: apps/desktop/src-tauri
         env:
           # Sidecars are release artifacts; checks only need the config to parse.
@@ -269,6 +335,8 @@ jobs:
 
   eval:
     name: Black-box eval · ${{ matrix.os }}
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'failure' || needs.changes.outputs.rust == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
