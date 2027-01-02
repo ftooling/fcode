@@ -1014,6 +1014,7 @@ impl WorktreeManager {
                 head,
             ));
         }
+        remove_daemon_scratch_links(&worktree.path)?;
         let branch = if worktree.branch.is_empty() {
             format!("fcode/{name}")
         } else {
@@ -1099,6 +1100,14 @@ impl WorktreeManager {
             .lines()
             .filter_map(|line| line.strip_prefix("!! "))
             .map(|path| path.trim_matches('"').to_string())
+            .filter(|path| {
+                let trimmed = path.trim_end_matches('/');
+                trimmed != fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME
+                    && !trimmed.starts_with(&format!(
+                        "{}/",
+                        fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME
+                    ))
+            })
             .collect())
     }
 
@@ -1207,6 +1216,69 @@ impl WorktreeManager {
             .output()?;
         Ok(output.status.success())
     }
+}
+
+fn remove_daemon_scratch_links(worktree_path: &Path) -> Result<(), ToolsError> {
+    let scratch = worktree_path.join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+    let Some(scratch_meta) = (match std::fs::symlink_metadata(&scratch) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ToolsError::Io(err)),
+    }) else {
+        return Ok(());
+    };
+    if scratch_meta.file_type().is_symlink() || !scratch_meta.file_type().is_dir() {
+        return Ok(());
+    }
+
+    let cargo_home = scratch.join("cargo-home");
+    let cargo_home_meta = match std::fs::symlink_metadata(&cargo_home) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ToolsError::Io(err)),
+    };
+    if let Some(meta) = cargo_home_meta
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_dir()
+    {
+        for name in ["registry", "bin"] {
+            remove_symlink_or_junction_if_present(&cargo_home.join(name))?;
+        }
+
+        let git = cargo_home.join("git");
+        let git_meta = match std::fs::symlink_metadata(&git) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ToolsError::Io(err)),
+        };
+        if let Some(meta) = git_meta
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+        {
+            for name in ["db", "checkouts"] {
+                remove_symlink_or_junction_if_present(&git.join(name))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn remove_symlink_or_junction_if_present(path: &Path) -> Result<(), ToolsError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(ToolsError::Io(err)),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    std::fs::remove_dir(path)?;
+    #[cfg(not(windows))]
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 fn os_refs(args: &[OsString]) -> Vec<&OsStr> {
@@ -2472,6 +2544,135 @@ mod tests {
         );
         manager.remove("dirty", true).expect("forced remove");
         assert!(!worktree.path.exists());
+    }
+
+    #[test]
+    fn remove_allows_daemon_owned_scratch_without_force() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        let worktree = manager.create("scratch-lane", "HEAD").expect("create");
+        let scratch = worktree
+            .path
+            .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+        std::fs::create_dir_all(scratch.join("cargo-home").join("registry")).expect("scratch");
+        std::fs::write(scratch.join(".gitignore"), "*\n").expect("gitignore");
+        assert!(
+            manager
+                .ignored_paths("scratch-lane")
+                .expect("ignored paths")
+                .is_empty(),
+            "daemon-owned scratch must be exempt from the ignored-path guard"
+        );
+        manager
+            .remove("scratch-lane", false)
+            .expect("remove without force");
+        assert!(!worktree.path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_unlinks_daemon_scratch_symlinks_before_git_worktree_remove() {
+        use std::os::unix::fs::symlink;
+
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        let worktree = manager.create("link-lane", "HEAD").expect("create");
+
+        let external = dir.path().join("external-cargo");
+        std::fs::create_dir_all(external.join("registry")).expect("external registry");
+        std::fs::create_dir_all(external.join("git").join("db")).expect("external git db");
+        std::fs::write(external.join("keep.txt"), "keep\n").expect("keep");
+        std::fs::write(
+            external.join("git").join("db").join("keep.txt"),
+            "keep-db\n",
+        )
+        .expect("keep db");
+
+        let scratch = worktree
+            .path
+            .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+        let cargo_home = scratch.join("cargo-home");
+        std::fs::create_dir_all(cargo_home.join("git")).expect("scratch git dir");
+        std::fs::write(scratch.join(".gitignore"), "*\n").expect("gitignore");
+        symlink(external.join("registry"), cargo_home.join("registry")).expect("registry link");
+        symlink(
+            external.join("git").join("db"),
+            cargo_home.join("git").join("db"),
+        )
+        .expect("git db link");
+
+        manager
+            .remove("link-lane", false)
+            .expect("remove without force");
+
+        assert!(!worktree.path.exists(), "worktree should be removed");
+        assert_eq!(
+            std::fs::read_to_string(external.join("keep.txt")).expect("keep survives"),
+            "keep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(external.join("git").join("db").join("keep.txt"))
+                .expect("db keep survives"),
+            "keep-db\n"
+        );
+        assert!(
+            external.join("registry").is_dir(),
+            "external registry target must remain"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_unlinks_daemon_scratch_junctions_before_git_worktree_remove() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        let worktree = manager.create("link-lane", "HEAD").expect("create");
+
+        let external = dir.path().join("external-cargo");
+        std::fs::create_dir_all(external.join("registry")).expect("external registry");
+        std::fs::create_dir_all(external.join("git").join("db")).expect("external git db");
+        std::fs::write(external.join("keep.txt"), "keep\n").expect("keep");
+        std::fs::write(
+            external.join("git").join("db").join("keep.txt"),
+            "keep-db\n",
+        )
+        .expect("keep db");
+
+        let scratch = worktree
+            .path
+            .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
+        let cargo_home = scratch.join("cargo-home");
+        std::fs::create_dir_all(cargo_home.join("git")).expect("scratch git dir");
+        std::fs::write(scratch.join(".gitignore"), "*\n").expect("gitignore");
+        fcode_winjob::create_directory_junction(
+            &cargo_home.join("registry"),
+            &external.join("registry"),
+        )
+        .expect("registry junction");
+        fcode_winjob::create_directory_junction(
+            &cargo_home.join("git").join("db"),
+            &external.join("git").join("db"),
+        )
+        .expect("git db junction");
+
+        manager
+            .remove("link-lane", false)
+            .expect("remove without force");
+
+        assert!(!worktree.path.exists(), "worktree should be removed");
+        assert_eq!(
+            std::fs::read_to_string(external.join("keep.txt")).expect("keep survives"),
+            "keep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(external.join("git").join("db").join("keep.txt"))
+                .expect("db keep survives"),
+            "keep-db\n"
+        );
+        assert!(
+            external.join("registry").is_dir(),
+            "external registry target must remain"
+        );
     }
 
     #[test]

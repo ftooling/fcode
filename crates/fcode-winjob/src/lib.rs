@@ -296,6 +296,167 @@ impl JobObject {
     }
 }
 
+/// Create an NTFS directory junction at `link` pointing at `target`.
+///
+/// `link` must not already exist as a path entry; this function creates the
+/// empty directory that becomes the reparse point. On failure after directory
+/// creation, the empty directory is removed.
+///
+/// # Errors
+///
+/// Returns an OS error when path canonicalization, directory creation, handle
+/// creation, or the reparse-point `DeviceIoControl` call fails.
+#[cfg(windows)]
+pub fn create_directory_junction(
+    link: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    fn to_wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn plain_windows_path(raw: &str) -> String {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if let Some(unc) = rest.strip_prefix(r"UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                rest.to_string()
+            }
+        } else {
+            raw.to_string()
+        }
+    }
+
+    let canonical_target = std::fs::canonicalize(target)?;
+    let plain = plain_windows_path(&canonical_target.to_string_lossy());
+    let substitute_name = if let Some(unc) = plain.strip_prefix(r"\\") {
+        format!(r"\??\UNC\{}", &unc[2..])
+    } else {
+        format!(r"\??\{plain}")
+    };
+    let print_name = plain;
+
+    let substitute: Vec<u16> = OsStr::new(&substitute_name).encode_wide().collect();
+    let print: Vec<u16> = OsStr::new(&print_name).encode_wide().collect();
+    let substitute_name_length = u16::try_from(substitute.len() * 2).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path is too long",
+        )
+    })?;
+    let print_name_length = u16::try_from(print.len() * 2).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path is too long",
+        )
+    })?;
+
+    let reparse_data_length = 8u16
+        .checked_add(substitute_name_length)
+        .and_then(|value| value.checked_add(2))
+        .and_then(|value| value.checked_add(print_name_length))
+        .and_then(|value| value.checked_add(2))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "junction target path is too long",
+            )
+        })?;
+    let total_len = 8usize + usize::from(reparse_data_length);
+    let mut buffer = vec![0u8; total_len];
+    buffer[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer[4..6].copy_from_slice(&reparse_data_length.to_le_bytes());
+    // Reserved u16 at 6..8 stays zero.
+    // SubstituteNameOffset
+    buffer[8..10].copy_from_slice(&0u16.to_le_bytes());
+    buffer[10..12].copy_from_slice(&substitute_name_length.to_le_bytes());
+    let print_name_offset = substitute_name_length.checked_add(2).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path is too long",
+        )
+    })?;
+    buffer[12..14].copy_from_slice(&print_name_offset.to_le_bytes());
+    buffer[14..16].copy_from_slice(&print_name_length.to_le_bytes());
+
+    let mut cursor = 16usize;
+    for value in &substitute {
+        buffer[cursor..cursor + 2].copy_from_slice(&value.to_le_bytes());
+        cursor += 2;
+    }
+    cursor += 2; // NUL terminator for substitute name
+    for value in &print {
+        buffer[cursor..cursor + 2].copy_from_slice(&value.to_le_bytes());
+        cursor += 2;
+    }
+    // trailing NUL for print name already zeroed
+
+    std::fs::create_dir(link)?;
+    let link_wide = to_wide(link.as_os_str());
+    // SAFETY: link_wide is a NUL-terminated UTF-16 path and the returned
+    // handle is closed exactly once on every path below.
+    let handle = unsafe {
+        CreateFileW(
+            link_wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link);
+        return Err(error);
+    }
+
+    let mut bytes_returned = 0u32;
+    // SAFETY: handle is a valid open directory handle, buffer points to a live
+    // reparse payload of total_len bytes, and bytes_returned is writable.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            u32::try_from(total_len).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "junction target path is too long",
+                )
+            })?,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: handle is owned by this scope and closed exactly once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link);
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

@@ -368,6 +368,7 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mut args = args.into_iter();
     let mut workspace = None;
     let mut extra_writable = Vec::new();
+    let mut extra_read_only = Vec::new();
     let mut allow_network = true;
     let mut quiet = false;
     let mut program = None;
@@ -390,6 +391,14 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             extra_writable.push(std::path::PathBuf::from(path));
         } else if let Some(rest) = text.strip_prefix("--rw=") {
             extra_writable.push(std::path::PathBuf::from(rest));
+        } else if arg == "--ro" {
+            let Some(path) = args.next() else {
+                eprintln!("fcode-daemon sandbox-exec: --ro requires a path");
+                return std::process::ExitCode::from(126);
+            };
+            extra_read_only.push(std::path::PathBuf::from(path));
+        } else if let Some(rest) = text.strip_prefix("--ro=") {
+            extra_read_only.push(std::path::PathBuf::from(rest));
         } else if text.starts_with("--") {
             eprintln!("fcode-daemon sandbox-exec: unknown option `{text}`");
             return std::process::ExitCode::from(126);
@@ -412,6 +421,7 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let program_args: Vec<std::ffi::OsString> = args.collect();
     let mut policy = fcode_tools::SandboxPolicy::workspace(&workspace);
     policy.extra_writable = extra_writable;
+    policy.read_only.extend(extra_read_only);
     policy.allow_network = allow_network;
 
     #[cfg(target_os = "linux")]

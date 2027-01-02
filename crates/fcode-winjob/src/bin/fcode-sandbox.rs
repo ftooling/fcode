@@ -22,6 +22,7 @@ use std::process::ExitCode;
 struct Invocation {
     workspace: PathBuf,
     extra_writable: Vec<PathBuf>,
+    extra_read_only: Vec<PathBuf>,
     allow_network: bool,
     quiet: bool,
     program: OsString,
@@ -47,6 +48,7 @@ fn parse(argv: Vec<OsString>) -> Result<Invocation, String> {
     }
     let mut workspace: Option<OsString> = None;
     let mut extra_writable = Vec::new();
+    let mut extra_read_only = Vec::new();
     let mut allow_network = true;
     let mut quiet = false;
     let mut index = 0;
@@ -71,6 +73,14 @@ fn parse(argv: Vec<OsString>) -> Result<Invocation, String> {
             extra_writable.push(PathBuf::from(path));
         } else if let Some(rest) = text.strip_prefix("--rw=") {
             extra_writable.push(PathBuf::from(rest));
+        } else if text == "--ro" {
+            index += 1;
+            let Some(path) = argv.get(index) else {
+                return Err("--ro requires a path".to_string());
+            };
+            extra_read_only.push(PathBuf::from(path));
+        } else if let Some(rest) = text.strip_prefix("--ro=") {
+            extra_read_only.push(PathBuf::from(rest));
         } else if text.starts_with("--") {
             return Err(format!("unknown option `{text}`"));
         } else {
@@ -90,6 +100,7 @@ fn parse(argv: Vec<OsString>) -> Result<Invocation, String> {
     Ok(Invocation {
         workspace: PathBuf::from(workspace),
         extra_writable,
+        extra_read_only,
         allow_network,
         quiet,
         program: program.clone(),
@@ -114,7 +125,8 @@ fn run(invocation: Invocation) -> ExitCode {
     let temp_dir = invocation
         .workspace
         .join(fcode_winjob::sandbox_spec::SANDBOX_TEMP_DIR_NAME);
-    let read_only = fcode_winjob::sandbox_spec::default_read_only_roots();
+    let mut read_only = fcode_winjob::sandbox_spec::default_read_only_roots();
+    read_only.extend(invocation.extra_read_only);
     let no_env: &[(&str, String)] = &[];
     match fcode_winjob::appcontainer::run(fcode_winjob::appcontainer::SandboxRequest {
         program: &program,
@@ -192,6 +204,7 @@ mod tests {
             invocation.extra_writable,
             vec![PathBuf::from("/extra"), PathBuf::from("/other")]
         );
+        assert!(invocation.extra_read_only.is_empty());
         assert!(!invocation.allow_network);
         assert_eq!(invocation.program, "git");
         assert_eq!(invocation.program_args, words(&["status", "--porcelain"]));
@@ -202,6 +215,7 @@ mod tests {
         let invocation = parse(words(&["/workspace", "--", "git", "status"])).expect("parses");
         assert!(invocation.allow_network);
         assert!(invocation.extra_writable.is_empty());
+        assert!(invocation.extra_read_only.is_empty());
         assert!(!invocation.quiet);
     }
 
@@ -220,6 +234,25 @@ mod tests {
     }
 
     #[test]
+    fn accepts_read_only_roots() {
+        let invocation = parse(words(&[
+            "sandbox-exec",
+            "--ro",
+            "/cargo",
+            "--ro=/rustup",
+            "/workspace",
+            "--",
+            "git",
+            "status",
+        ]))
+        .expect("parses");
+        assert_eq!(
+            invocation.extra_read_only,
+            vec![PathBuf::from("/cargo"), PathBuf::from("/rustup")]
+        );
+    }
+
+    #[test]
     fn rejects_usage_errors() {
         assert_eq!(
             parse(words(&["--no-network", "--", "git"])).expect_err("workspace required"),
@@ -232,6 +265,10 @@ mod tests {
         assert_eq!(
             parse(words(&["/ws", "--rw"])).expect_err("path required"),
             "--rw requires a path"
+        );
+        assert_eq!(
+            parse(words(&["/ws", "--ro"])).expect_err("path required"),
+            "--ro requires a path"
         );
         assert_eq!(
             parse(words(&["/ws", "--bogus"])).expect_err("unknown option"),

@@ -517,6 +517,9 @@ impl LspServer {
                 child_command.env(key, value);
             }
         }
+        if let Some(cargo_home) = crate::dispatcher::isolated_cargo_home_for_workspace(&root) {
+            child_command.env("CARGO_HOME", cargo_home);
+        }
         child_command
             .env("TMPDIR", &temp_dir)
             .env("TMP", &temp_dir)
