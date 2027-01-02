@@ -98,6 +98,10 @@ fn http_host_is_loopback(addr: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+fn remote_mode_enabled(allow_remote: bool, token: Option<&str>) -> bool {
+    allow_remote && token.map(str::trim).is_some_and(|token| !token.is_empty())
+}
+
 fn validate_http_bind(addr: &str, allow_remote: bool, token: Option<&str>) -> Result<(), String> {
     if http_host_is_loopback(addr) {
         return Ok(());
@@ -138,6 +142,7 @@ fn opens_journal_of(db: &std::path::Path, folder: &std::path::Path) -> bool {
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
     let api_token = std::env::var("FCODE_API_TOKEN").ok();
+    let remote_mode = remote_mode_enabled(allow_remote, api_token.as_deref());
     validate_http_bind(&options.http, allow_remote, api_token.as_deref())?;
     // Issue #114: the platform data folder and the old default
     // ~/.local/share folder can each hold a journal. The platform folder is
@@ -252,6 +257,11 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
     let state = state
         .with_updater_token(updater_token)
         .with_shutdown(shutdown.clone());
+    if remote_mode {
+        state
+            .load_remote_persistent_state()
+            .map_err(|error| format!("failed to load remote device state: {error}"))?;
+    }
     let forced = CancellationToken::new();
 
     let ipc_state = state.clone();
@@ -562,6 +572,14 @@ mod tests {
         );
         std::env::set_current_dir(&original).expect("restore current dir");
         assert!(opened);
+    }
+
+    #[test]
+    fn remote_mode_requires_flag_and_non_empty_token() {
+        assert!(!remote_mode_enabled(false, Some("secret")));
+        assert!(!remote_mode_enabled(true, None));
+        assert!(!remote_mode_enabled(true, Some("  ")));
+        assert!(remote_mode_enabled(true, Some("secret")));
     }
 
     #[test]

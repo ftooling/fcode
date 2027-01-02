@@ -97,6 +97,11 @@ jobs:
         shell: bash
         run: bash scripts/test-installers.sh
 
+      - name: Installer preview resolver tests (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: bash scripts/test-install-sh.sh
+
       - name: Installer checksum tests (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -162,6 +167,10 @@ jobs:
       - name: Installer checksum tests (Unix)
         shell: bash
         run: bash scripts/test-installers.sh
+
+      - name: Installer preview resolver tests (Unix)
+        shell: bash
+        run: bash scripts/test-install-sh.sh
 
       - name: Cross-check x86_64 Apple Silicon build (macOS)
         shell: bash

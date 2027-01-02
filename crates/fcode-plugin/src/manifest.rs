@@ -12,6 +12,7 @@ use crate::hooks::{
     HOOK_ACTIONS, HOOK_MAX_TIMEOUT_MS, HOOK_MIN_TIMEOUT_MS, LIFECYCLE_HOOK_EVENTS,
     MAX_HOOK_ARG_BYTES, MAX_HOOK_ARGS, MAX_PLUGIN_HOOKS,
 };
+use crate::panel::MAX_PANEL_STRING_CHARS;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -50,6 +51,14 @@ pub const MAX_VERTICAL_MODES: usize = 16;
 pub const MAX_VERTICAL_PANELS: usize = 16;
 /// Maximum number of actions attached to one declarative panel.
 pub const MAX_PANEL_ACTIONS: usize = 16;
+/// Maximum number of declarative statusline/header pills.
+pub const MAX_STATUS_PILLS: usize = 12;
+/// Maximum number of pack-scoped settings entries.
+pub const MAX_SETTINGS_ENTRIES: usize = 32;
+/// Maximum number of guided form fields attached to one action.
+pub const MAX_ACTION_FIELDS: usize = 16;
+/// Maximum number of options for one enum setting or field.
+pub const MAX_SETTING_OPTIONS: usize = 32;
 /// Maximum bytes of a vertical or mode system prompt append.
 pub const MAX_VERTICAL_PROMPT_BYTES: usize = 32 * 1024;
 /// Maximum bytes read from a vertical `system_prompt_file`.
@@ -184,7 +193,7 @@ fn default_permission_profile() -> String {
 }
 
 /// One declarative panel rendered safely by the host (no HTML/JS).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PluginUiPanelDef {
     /// Unique panel identifier.
     pub id: String,
@@ -212,8 +221,43 @@ fn default_refresh_on() -> String {
     "manual".to_string()
 }
 
+/// One guided form field attached to a declarative panel action.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct PluginActionFieldDef {
+    /// Stable field key passed as a named argument.
+    pub key: String,
+    /// Human-readable field label.
+    pub label: String,
+    /// Field type: `bool`, `string`, `enum`, or `number`.
+    pub kind: String,
+    /// Optional placeholder/help text.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the field must be provided before submit.
+    #[serde(default)]
+    pub required: bool,
+    /// Default value (type must match `kind`).
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    /// Allowed options for `enum` fields.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Minimum numeric value for `number` fields.
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Maximum numeric value for `number` fields.
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// Minimum length for `string` fields.
+    #[serde(default)]
+    pub min_length: Option<usize>,
+    /// Maximum length for `string` fields.
+    #[serde(default)]
+    pub max_length: Option<usize>,
+}
+
 /// One declarative action button attached to a panel.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PluginPanelActionDef {
     /// Unique action identifier.
     pub id: String,
@@ -224,6 +268,62 @@ pub struct PluginPanelActionDef {
     /// Optional verbatim arguments.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional guided form fields rendered by the host before execution.
+    #[serde(default)]
+    pub fields: Vec<PluginActionFieldDef>,
+}
+
+/// One declarative statusline/header pill indicator.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginStatusPillDef {
+    /// Unique pill identifier.
+    pub id: String,
+    /// Bounded label rendered by the host.
+    pub label: String,
+    /// Optional tone: `neutral`, `accent`, `ok`, `warn`, or `danger`.
+    #[serde(default)]
+    pub tone: Option<String>,
+    /// Declared command that returns a bounded status payload/value.
+    #[serde(default)]
+    pub source_command: Option<String>,
+    /// Static status text when no command source is used.
+    #[serde(default)]
+    pub static_text: Option<String>,
+    /// Refresh trigger: `session_start`, `turn_end`, or `manual`.
+    #[serde(default = "default_refresh_on")]
+    pub refresh_on: String,
+}
+
+/// One typed pack-scoped setting declaration.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct PluginSettingDef {
+    /// Stable setting key stored under the plugin namespace.
+    pub key: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Setting type: `bool`, `string`, `enum`, or `number`.
+    pub kind: String,
+    /// Optional default value (type must match `kind`).
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    /// Allowed options for `enum` settings.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Minimum numeric value for `number` settings.
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Maximum numeric value for `number` settings.
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// Minimum length for `string` settings.
+    #[serde(default)]
+    pub min_length: Option<usize>,
+    /// Maximum length for `string` settings.
+    #[serde(default)]
+    pub max_length: Option<usize>,
 }
 
 /// A bounded, read-only lifecycle hook contributed by a plugin.
@@ -304,6 +404,12 @@ pub struct PluginManifest {
     /// (at most [`MAX_PLUGIN_HOOKS`] per manifest).
     #[serde(default)]
     pub hooks: Vec<PluginHookDef>,
+    /// Declarative statusline/header pill indicators (v2 manifests).
+    #[serde(default)]
+    pub status_pills: Vec<PluginStatusPillDef>,
+    /// Typed pack-scoped settings declarations (v2 manifests).
+    #[serde(default)]
+    pub settings: Vec<PluginSettingDef>,
 }
 
 /// Returns `true` when `name` is a valid plugin identifier.
@@ -330,6 +436,8 @@ const ALLOWED_PANEL_KINDS: &[&str] = &[
 ];
 const ALLOWED_REFRESH_ON: &[&str] = &["session_start", "turn_end", "manual"];
 const ALLOWED_PERMISSION_PROFILES: &[&str] = &["ask", "plan", "auto-edit", "swarm-auto"];
+const ALLOWED_SETTING_KINDS: &[&str] = &["bool", "string", "enum", "number"];
+const ALLOWED_PILL_TONES: &[&str] = &["neutral", "accent", "ok", "warn", "danger"];
 
 /// Validates a `#RRGGBB` color token.
 pub fn valid_hex_color(value: &str) -> bool {
@@ -350,6 +458,232 @@ fn safe_display_text(value: &str, max: usize, allow_empty: bool) -> bool {
     })
 }
 
+fn validate_number_bounds(
+    min: Option<f64>,
+    max: Option<f64>,
+    context: &str,
+) -> Result<(), PluginError> {
+    for (name, value) in [("min", min), ("max", max)] {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(PluginError::Manifest(format!(
+                "{context}.{name} must be a finite number"
+            )));
+        }
+    }
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        return Err(PluginError::Manifest(format!(
+            "{context}.min must be <= max"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_string_length_bounds(
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    context: &str,
+) -> Result<(), PluginError> {
+    if let Some(max_length) = max_length
+        && !(1..=MAX_PANEL_STRING_CHARS).contains(&max_length)
+    {
+        return Err(PluginError::Manifest(format!(
+            "{context}.max_length must be between 1 and {MAX_PANEL_STRING_CHARS}"
+        )));
+    }
+    if let Some(min_length) = min_length
+        && min_length > MAX_PANEL_STRING_CHARS
+    {
+        return Err(PluginError::Manifest(format!(
+            "{context}.min_length must be <= {MAX_PANEL_STRING_CHARS}"
+        )));
+    }
+    if let (Some(min_length), Some(max_length)) = (min_length, max_length)
+        && min_length > max_length
+    {
+        return Err(PluginError::Manifest(format!(
+            "{context}.min_length must be <= max_length"
+        )));
+    }
+    Ok(())
+}
+
+/// Bounds and options shared by setting/field default and spec validation.
+struct TypedFieldBounds<'a> {
+    kind: &'a str,
+    options: &'a [String],
+    min: Option<f64>,
+    max: Option<f64>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+}
+
+fn validate_typed_default(
+    default: Option<&serde_json::Value>,
+    constraints: &TypedFieldBounds<'_>,
+    context: &str,
+) -> Result<(), PluginError> {
+    let Some(default) = default else {
+        return Ok(());
+    };
+    let TypedFieldBounds {
+        kind,
+        options,
+        min,
+        max,
+        min_length,
+        max_length,
+    } = *constraints;
+    match kind {
+        "bool" => {
+            if !default.is_boolean() {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must be a boolean"
+                )));
+            }
+        }
+        "string" => {
+            let Some(value) = default.as_str() else {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must be a string"
+                )));
+            };
+            if !safe_display_text(value, max_length.unwrap_or(256), true) {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must be safe text within bounds"
+                )));
+            }
+            let len = value.chars().count();
+            if let Some(min_length) = min_length
+                && len < min_length
+            {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default is shorter than min_length"
+                )));
+            }
+            if let Some(max_length) = max_length
+                && len > max_length
+            {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default is longer than max_length"
+                )));
+            }
+        }
+        "enum" => {
+            let Some(value) = default.as_str() else {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must be a string"
+                )));
+            };
+            if !options.iter().any(|option| option == value) {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must match one of the declared options"
+                )));
+            }
+        }
+        "number" => {
+            let Some(value) = default.as_f64() else {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must be a number"
+                )));
+            };
+            if !value.is_finite() {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default must be a finite number"
+                )));
+            }
+            if let Some(min) = min
+                && value < min
+            {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default is below min"
+                )));
+            }
+            if let Some(max) = max
+                && value > max
+            {
+                return Err(PluginError::Manifest(format!(
+                    "{context}.default is above max"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_typed_spec(
+    constraints: &TypedFieldBounds<'_>,
+    context: &str,
+) -> Result<(), PluginError> {
+    let TypedFieldBounds {
+        kind,
+        options,
+        min,
+        max,
+        min_length,
+        max_length,
+    } = *constraints;
+    if !ALLOWED_SETTING_KINDS.contains(&kind) {
+        return Err(PluginError::Manifest(format!(
+            "{context}.kind must be bool, string, enum, or number"
+        )));
+    }
+    validate_number_bounds(min, max, context)?;
+    validate_string_length_bounds(min_length, max_length, context)?;
+    match kind {
+        "bool" => {
+            if !options.is_empty()
+                || min.is_some()
+                || max.is_some()
+                || min_length.is_some()
+                || max_length.is_some()
+            {
+                return Err(PluginError::Manifest(format!(
+                    "{context} (bool) must not declare options or numeric/string bounds"
+                )));
+            }
+        }
+        "string" => {
+            if !options.is_empty() || min.is_some() || max.is_some() {
+                return Err(PluginError::Manifest(format!(
+                    "{context} (string) must not declare options or numeric bounds"
+                )));
+            }
+        }
+        "enum" => {
+            if options.is_empty() || options.len() > MAX_SETTING_OPTIONS {
+                return Err(PluginError::Manifest(format!(
+                    "{context} (enum) must declare 1..={MAX_SETTING_OPTIONS} options"
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for option in options {
+                if !safe_display_text(option, 120, false) || !seen.insert(option.clone()) {
+                    return Err(PluginError::Manifest(format!(
+                        "{context} declares an invalid or duplicate enum option"
+                    )));
+                }
+            }
+            if min.is_some() || max.is_some() || min_length.is_some() || max_length.is_some() {
+                return Err(PluginError::Manifest(format!(
+                    "{context} (enum) must not declare numeric or string bounds"
+                )));
+            }
+        }
+        "number" if !options.is_empty() || min_length.is_some() || max_length.is_some() => {
+            return Err(PluginError::Manifest(format!(
+                "{context} (number) must not declare options or string bounds"
+            )));
+        }
+        "number" => {}
+        _ => {}
+    }
+    Ok(())
+}
 /// Validates a free-form symbol identifier used by modes, panels, and actions.
 fn valid_symbol(value: &str, max: usize) -> bool {
     let len = value.len();
@@ -643,6 +977,8 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
         || manifest.modes.len() > MAX_VERTICAL_MODES
         || manifest.ui_panels.len() > MAX_VERTICAL_PANELS
         || manifest.hooks.len() > MAX_PLUGIN_HOOKS
+        || manifest.status_pills.len() > MAX_STATUS_PILLS
+        || manifest.settings.len() > MAX_SETTINGS_ENTRIES
     {
         return Err(PluginError::Manifest(
             "manifest declares too many extensions".to_string(),
@@ -784,6 +1120,95 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
         .iter()
         .map(|command| command.name.trim().trim_start_matches('/'))
         .collect();
+
+    let mut pill_ids = std::collections::BTreeSet::new();
+    for pill in &manifest.status_pills {
+        let context = format!("status_pill {:?}", pill.id);
+        if !valid_symbol(&pill.id, 48) || !pill_ids.insert(pill.id.clone()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid or duplicate status pill id: {:?}",
+                pill.id
+            )));
+        }
+        if !safe_display_text(&pill.label, 48, false) {
+            return Err(PluginError::Manifest(format!(
+                "invalid label for {context}"
+            )));
+        }
+        if let Some(tone) = pill.tone.as_deref()
+            && !ALLOWED_PILL_TONES.contains(&tone)
+        {
+            return Err(PluginError::Manifest(format!(
+                "invalid tone for {context}: {tone:?}"
+            )));
+        }
+        if !ALLOWED_REFRESH_ON.contains(&pill.refresh_on.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid refresh_on for {context}: {:?}",
+                pill.refresh_on
+            )));
+        }
+        match (&pill.source_command, &pill.static_text) {
+            (Some(command), None) => {
+                let name = command.trim().trim_start_matches('/');
+                if !command_names.contains(name) {
+                    return Err(PluginError::Manifest(format!(
+                        "{context} references undeclared command {command:?}"
+                    )));
+                }
+            }
+            (None, Some(text)) => {
+                if !safe_display_text(text, 64, false) {
+                    return Err(PluginError::Manifest(format!(
+                        "invalid static_text for {context}"
+                    )));
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(PluginError::Manifest(format!(
+                    "{context} must declare only one of source_command or static_text"
+                )));
+            }
+            (None, None) => {
+                return Err(PluginError::Manifest(format!(
+                    "{context} must declare source_command or static_text"
+                )));
+            }
+        }
+    }
+
+    let mut setting_keys = std::collections::BTreeSet::new();
+    for setting in &manifest.settings {
+        let context = format!("setting {:?}", setting.key);
+        if !valid_symbol(&setting.key, 64) || !setting_keys.insert(setting.key.clone()) {
+            return Err(PluginError::Manifest(format!(
+                "invalid or duplicate setting key: {:?}",
+                setting.key
+            )));
+        }
+        if !safe_display_text(&setting.label, 120, false) {
+            return Err(PluginError::Manifest(format!(
+                "invalid label for {context}"
+            )));
+        }
+        if let Some(description) = &setting.description
+            && !safe_display_text(description, 240, true)
+        {
+            return Err(PluginError::Manifest(format!(
+                "invalid description for {context}"
+            )));
+        }
+        let constraints = TypedFieldBounds {
+            kind: &setting.kind,
+            options: &setting.options,
+            min: setting.min,
+            max: setting.max,
+            min_length: setting.min_length,
+            max_length: setting.max_length,
+        };
+        validate_typed_spec(&constraints, &context)?;
+        validate_typed_default(setting.default.as_ref(), &constraints, &context)?;
+    }
     let mut panel_ids = std::collections::BTreeSet::new();
     for panel in &manifest.ui_panels {
         if !valid_symbol(&panel.id, 48) || !panel_ids.insert(panel.id.clone()) {
@@ -911,11 +1336,56 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
                     panel.id, action.command
                 )));
             }
-            if action.args.len() > 32 || action.args.iter().any(|arg| arg.len() > 1024) {
+            if action.args.len() > 32
+                || action
+                    .args
+                    .iter()
+                    .any(|arg| arg.len() > 1024 || !safe_display_text(arg, 1024, true))
+            {
                 return Err(PluginError::Manifest(format!(
                     "invalid action args in panel {:?}",
                     panel.id
                 )));
+            }
+            if action.fields.len() > MAX_ACTION_FIELDS {
+                return Err(PluginError::Manifest(format!(
+                    "panel {:?} action {:?} declares too many fields",
+                    panel.id, action.id
+                )));
+            }
+            let mut field_keys = std::collections::BTreeSet::new();
+            for field in &action.fields {
+                let context = format!(
+                    "panel {:?} action {:?} field {:?}",
+                    panel.id, action.id, field.key
+                );
+                if !valid_symbol(&field.key, 64) || !field_keys.insert(field.key.clone()) {
+                    return Err(PluginError::Manifest(format!(
+                        "invalid or duplicate field key in {context}"
+                    )));
+                }
+                if !safe_display_text(&field.label, 120, false) {
+                    return Err(PluginError::Manifest(format!(
+                        "invalid label for {context}"
+                    )));
+                }
+                if let Some(description) = &field.description
+                    && !safe_display_text(description, 240, true)
+                {
+                    return Err(PluginError::Manifest(format!(
+                        "invalid description for {context}"
+                    )));
+                }
+                let constraints = TypedFieldBounds {
+                    kind: &field.kind,
+                    options: &field.options,
+                    min: field.min,
+                    max: field.max,
+                    min_length: field.min_length,
+                    max_length: field.max_length,
+                };
+                validate_typed_spec(&constraints, &context)?;
+                validate_typed_default(field.default.as_ref(), &constraints, &context)?;
             }
         }
     }
@@ -931,6 +1401,20 @@ fn validate(manifest: &PluginManifest) -> Result<(), PluginError> {
     }
     if !manifest.ui_panels.is_empty() && !has("ui.panels") {
         return Err(deny("ui.panels"));
+    }
+    if !manifest.status_pills.is_empty() && !has("ui.panels") {
+        return Err(deny("ui.panels"));
+    }
+    if !manifest.settings.is_empty() && !has("ui.settings") {
+        return Err(deny("ui.settings"));
+    }
+    if manifest
+        .status_pills
+        .iter()
+        .any(|pill| pill.source_command.is_some())
+        && !has("process")
+    {
+        return Err(deny("process"));
     }
     if manifest
         .ui_panels
@@ -1619,6 +2103,144 @@ action = "{action}"
             ));
         }
         let _ = outside;
+    }
+
+    #[test]
+    fn parses_status_pills_settings_and_action_fields() {
+        let text = r##"
+name = "demo-vertical"
+version = "0.2.0"
+description = "Demo vertical"
+capabilities = ["commands.register", "process", "ui.panels", "ui.settings", "vertical.mode"]
+
+[vertical]
+id = "demo"
+display_name = "Demo Vertical"
+accent_hex = "#E5484D"
+
+[[commands]]
+name = "status_json"
+description = "Return demo status"
+executable = "echo"
+args = ["{}"]
+
+[[status_pills]]
+id = "health"
+label = "Health"
+tone = "ok"
+source_command = "status_json"
+refresh_on = "turn_end"
+
+[[settings]]
+key = "endpoint"
+label = "Endpoint"
+kind = "string"
+default = "https://example.test"
+min_length = 3
+max_length = 64
+
+[[settings]]
+key = "retries"
+label = "Retries"
+kind = "number"
+default = 2
+min = 0
+max = 5
+
+[[ui_panels]]
+id = "actions"
+title = "Actions"
+slot = "inspector"
+kind = "action_bar"
+actions = [{ id = "run", label = "Run", command = "status_json", args = [], fields = [
+  { key = "target", label = "Target", kind = "string", required = true, min_length = 1, max_length = 32 },
+  { key = "mode", label = "Mode", kind = "enum", options = ["fast", "safe"], default = "safe" }
+] }]
+"##;
+        let manifest = parse_manifest(text).expect("manifest should parse");
+        assert_eq!(manifest.status_pills.len(), 1);
+        assert_eq!(manifest.settings.len(), 2);
+        assert_eq!(manifest.ui_panels[0].actions[0].fields.len(), 2);
+    }
+
+    #[test]
+    fn rejects_invalid_status_pills_settings_and_fields() {
+        let bad_pill = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = ["commands.register", "process", "ui.panels"]
+[[commands]]
+name = "status_json"
+description = "S"
+executable = "echo"
+[[status_pills]]
+id = "health"
+label = "Health"
+tone = "loud"
+source_command = "status_json"
+"##;
+        assert!(matches!(
+            parse_manifest(bad_pill),
+            Err(PluginError::Manifest(_))
+        ));
+
+        let bad_setting = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = ["ui.settings"]
+[[settings]]
+key = "mode"
+label = "Mode"
+kind = "enum"
+options = []
+"##;
+        assert!(matches!(
+            parse_manifest(bad_setting),
+            Err(PluginError::Manifest(_))
+        ));
+
+        let bad_field = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = ["commands.register", "process", "ui.panels"]
+[[commands]]
+name = "run"
+description = "Run"
+executable = "echo"
+[[ui_panels]]
+id = "actions"
+title = "Actions"
+slot = "inspector"
+kind = "action_bar"
+actions = [{ id = "run", label = "Run", command = "run", fields = [
+  { key = "count", label = "Count", kind = "number", min = 5, max = 1 }
+] }]
+"##;
+        assert!(matches!(
+            parse_manifest(bad_field),
+            Err(PluginError::Manifest(_))
+        ));
+
+        let missing_cap = r##"
+name = "demo"
+version = "0.1.0"
+description = "Demo"
+capabilities = ["commands.register", "ui.panels"]
+[[commands]]
+name = "health"
+description = "Health"
+executable = "echo"
+[[status_pills]]
+id = "x"
+label = "X"
+source_command = "health"
+"##;
+        assert!(
+            matches!(parse_manifest(missing_cap), Err(PluginError::CapabilityDenied { capability, .. }) if capability == "process")
+        );
     }
 
     #[test]

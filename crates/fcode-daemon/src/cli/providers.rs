@@ -1124,7 +1124,9 @@ pub(super) async fn cmd_providers(mut args: Vec<String>) -> Result<(), String> {
                 .first()
                 .ok_or("providers delete requires <provider_id>")?;
             let api = ensure_daemon().await?;
-            let res = api.delete(&format!("/api/v1/providers/{id}")).await?;
+            let res = api
+                .delete(&format!("/api/v1/providers/{}", path_segment(id)?))
+                .await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
@@ -1165,13 +1167,20 @@ pub(super) async fn cmd_providers(mut args: Vec<String>) -> Result<(), String> {
             let api = ensure_daemon().await?;
             let res = if let Some(key_id) = args.get(1) {
                 api.post(
-                    &format!("/api/v1/providers/{provider_id}/keys/{key_id}/test"),
+                    &format!(
+                        "/api/v1/providers/{}/keys/{}/test",
+                        path_segment(provider_id)?,
+                        path_segment(key_id)?
+                    ),
                     json!({}),
                 )
                 .await?
             } else {
-                api.post(&format!("/api/v1/providers/{provider_id}/test"), json!({}))
-                    .await?
+                api.post(
+                    &format!("/api/v1/providers/{}/test", path_segment(provider_id)?),
+                    json!({}),
+                )
+                .await?
             };
             println!(
                 "{}",

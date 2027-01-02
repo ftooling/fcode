@@ -647,6 +647,21 @@ impl PairingStore {
         Ok(())
     }
 
+    /// Validate pairing offer inputs without touching storage or initializing
+    /// remote state.
+    pub fn validate_offer_inputs(
+        endpoint: &str,
+        label: Option<&str>,
+        ttl: Duration,
+    ) -> Result<(), RemoteError> {
+        if ttl < MIN_PAIRING_TTL || ttl > MAX_PAIRING_TTL {
+            return Err(RemoteError::InvalidTtl);
+        }
+        normalize_endpoint(endpoint)?;
+        crate::registry::normalize_label(label.unwrap_or(""))?;
+        Ok(())
+    }
+
     /// Create a pending pairing record and return the host-facing offer.
     pub fn create_pairing(
         &mut self,
@@ -656,9 +671,7 @@ impl PairingStore {
         ttl: Duration,
         now_ms: u64,
     ) -> Result<PairingOffer, RemoteError> {
-        if ttl < MIN_PAIRING_TTL || ttl > MAX_PAIRING_TTL {
-            return Err(RemoteError::InvalidTtl);
-        }
+        Self::validate_offer_inputs(endpoint, label, ttl)?;
         let endpoint = normalize_endpoint(endpoint)?;
         let label = crate::registry::normalize_label(label.unwrap_or(""))?;
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);

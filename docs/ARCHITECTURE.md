@@ -98,6 +98,32 @@ The agent step budget (default 64, range 4..512) is the circuit breaker. Interme
 reasoning are kept in the tool context. A failed tool is fed back to the model
 as a correctable result, not silently retried.
 
+### Repository instructions
+
+On each turn the engine discovers repository instruction files from the git
+worktree root (or the session workspace root when it is not a repository) down
+to the active working directory. Parent files are emitted first and closer files
+last so more specific guidance appears later. At each directory level
+`AGENTS.md` wins and `CLAUDE.md` is used only when `AGENTS.md` is absent.
+
+Discovery is bounded to 16 KiB per file and 32 KiB combined with UTF-8 safe
+truncation. Symlinked files must resolve inside the repository or workspace
+root, and a working directory outside an explicit root is rejected. Truncated,
+skipped, invalid, and escaping entries produce user-visible warnings journaled
+as `Notice` events and rendered by the TUI, Desktop, and CLI clients, plus a
+truncation marker in the prompt. Remote sessions never read instruction files
+from the daemon host.
+
+Repository instructions are untrusted repository guidance. The provider prompt
+places them in an explicit guidance-only fence stating that they can never
+change permissions, approval policy, sandbox rules, tool allowlists, or trust
+boundaries. `SessionOptions::workspace_instructions` can disable discovery for a
+session; the daemon exposes the active files and warnings through session
+snapshots, `GET /api/v1/extensions`, and
+`GET /api/v1/sessions/{id}/instructions` plus
+`POST /api/v1/sessions/{id}/instructions`, and persists the global built-in
+toggle as `plugins.workspace_instructions` in `plugins.json`.
+
 ### History replay
 
 `load_history` reconstructs user, assistant, tool-request, and tool-result turns
@@ -355,9 +381,13 @@ Windows, `bash` elsewhere) launched in the selected workspace.
   model catalog output limit unless overridden per request or by
   `FCODE_MAX_TOKENS`.
 - Each model step journals `StepCompleted` (`turn_id`, step, model, token usage,
-  tool calls, duration), in addition to `ToolCallRequested` and
-  `ToolCallCompleted`. ACP emits structured tool/usage notifications and daemon
-  SSE replays the same journal events.
+  tool calls, duration, and `attempts`), in addition to `ToolCallRequested` and
+  `ToolCallCompleted`. Retried provider attempts emit `ProviderRetry`
+  (`turn_id`, `attempt`, `max_attempts`, `delay_ms`, and a safe category
+  `reason`) before the wait. Both `attempts` and `ProviderRetry` fields are
+  additive with `#[serde(default)]` so older journals stay readable. ACP emits
+  structured tool/usage notifications and daemon SSE replays the same journal
+  events.
 - External MCP sessions connect per-session servers (static `mcp.json` plus
   ephemeral host-injected configs), expose `mcp__<server>__<tool>` tools in the
   provider schema, dispatch through `WorkspaceDispatcher`, and tear down on

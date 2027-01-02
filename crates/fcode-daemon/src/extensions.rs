@@ -115,6 +115,36 @@ pub fn builtin_swarm_plugin(plugins_json: &Path) -> Value {
     })
 }
 
+/// Built-in toggle controlling whether repository `AGENTS.md` and `CLAUDE.md`
+/// files are loaded into the system prompt as untrusted guidance.
+pub const WORKSPACE_INSTRUCTIONS_PLUGIN: &str = "workspace_instructions";
+
+/// Whether repository instruction discovery is enabled globally in
+/// `plugins.json`.
+#[must_use]
+pub fn workspace_instructions_enabled(plugins_json: &Path) -> bool {
+    builtin_feature_enabled(plugins_json, WORKSPACE_INSTRUCTIONS_PLUGIN)
+}
+
+/// Default session option derived from the global `plugins.workspace_instructions`
+/// toggle: `Some(false)` when disabled, `None` (enabled by default) otherwise.
+#[must_use]
+pub fn default_workspace_instructions(plugins_json: &Path) -> Option<bool> {
+    (!workspace_instructions_enabled(plugins_json)).then_some(false)
+}
+
+/// The built-in repository-instructions entry for the plugins overview.
+#[must_use]
+pub fn builtin_workspace_instructions_plugin(plugins_json: &Path) -> Value {
+    json!({
+        "name": WORKSPACE_INSTRUCTIONS_PLUGIN,
+        "builtin": true,
+        "scope": "builtin",
+        "enabled": workspace_instructions_enabled(plugins_json),
+        "description": "Load AGENTS.md and CLAUDE.md from the repository root down to the working folder as untrusted guidance.",
+    })
+}
+
 /// One skill root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRoot {
@@ -274,15 +304,7 @@ fn validate_skill_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Persist a skill enabled/disabled toggle in `plugins.json`.
-///
-/// Built-in `/swarm` uses the existing `plugins.swarm` key for backwards
-/// compatibility; file skills use `skills.<name>`.
-///
-/// # Errors
-///
-/// Returns an error for an invalid name, unreadable/corrupt `plugins.json`, or
-/// a failed atomic write.
+/// Serialize `plugins.json` read-modify-write operations with raw config edits.
 static PLUGINS_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serialize `plugins.json` read-modify-write operations with raw config edits.
@@ -292,6 +314,58 @@ pub(crate) fn lock_plugins_json() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Persist a built-in plugin toggle in `plugins.json`, never in the user
+/// plugin enabled-state file. Unknown keys and sections are preserved.
+///
+/// # Errors
+///
+/// Returns an error for an unreadable/corrupt `plugins.json`, a non-object
+/// document or section, or a failed atomic write.
+pub fn persist_builtin_plugin_enabled(
+    plugins_json: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let _guard = lock_plugins_json();
+    let mut document = if plugins_json.exists() {
+        let text = std::fs::read_to_string(plugins_json).map_err(|error| error.to_string())?;
+        serde_json::from_str::<Value>(&text)
+            .map_err(|error| format!("plugins.json must be valid JSON: {error}"))?
+    } else {
+        json!({"plugins": {}})
+    };
+    if !document.is_object() {
+        return Err("plugins.json must be a JSON object".to_string());
+    }
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| "plugins.json must be a JSON object".to_string())?;
+    let map = root
+        .entry("plugins")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| "plugins.json `plugins` must be an object".to_string())?;
+    match map.get_mut(name) {
+        Some(Value::Object(entry)) => {
+            entry.insert("enabled".to_string(), Value::Bool(enabled));
+        }
+        _ => {
+            map.insert(name.to_string(), Value::Bool(enabled));
+        }
+    }
+    let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    crate::config_raw::atomic_write(plugins_json, &format!("{text}\n"))
+}
+
+/// Persist a skill enabled/disabled toggle in `plugins.json`.
+///
+/// Built-in `/swarm` uses the existing `plugins.swarm` key for backwards
+/// compatibility; file skills use `skills.<name>`.
+///
+/// # Errors
+///
+/// Returns an error for an invalid name, unreadable/corrupt `plugins.json`, or
+/// a failed atomic write.
 pub fn set_skill_enabled(
     workspace: &Path,
     plugins_json: &Path,
@@ -782,7 +856,7 @@ pub struct BrokenPlugin {
 
 /// Best-effort read of the declared top-level `name` from manifest text that
 /// failed full parsing or validation.
-fn declared_manifest_name(text: &str) -> Option<String> {
+pub(crate) fn declared_manifest_name(text: &str) -> Option<String> {
     let toml::Value::Table(table) = toml::from_str::<toml::Value>(text).ok()? else {
         return None;
     };
@@ -2141,6 +2215,31 @@ args = ["fmt"]
     }
 
     #[test]
+    fn workspace_disable_clears_a_stored_user_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("repo");
+        let user_root = dir.path().join("plugins");
+        let state = dir.path().join("plugins-enabled.json");
+        write_trust_plugin(
+            &workspace.join(".fcode").join("plugins"),
+            "twin",
+            "twin",
+            "1.0.0",
+        );
+        std::fs::write(&state, r#"{"enabled":["twin"],"keep":true}"#).expect("write state");
+        super::set_plugin_enabled_in(&workspace, &user_root, &state, "twin", false)
+            .expect("disable must clear the stored user name before the workspace refusal");
+        assert!(super::load_plugin_state_from(&state).is_empty());
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).expect("read state"))
+                .expect("state json");
+        assert_eq!(value["keep"], json!(true), "unknown keys are preserved");
+        let error = super::set_plugin_enabled_in(&workspace, &user_root, &state, "twin", true)
+            .expect_err("the workspace twin still cannot be enabled");
+        assert_eq!(error, super::WORKSPACE_PLUGIN_NOT_STARTED_REASON);
+    }
+
+    #[test]
     fn disable_clears_state_for_a_removed_plugin_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("empty-workspace");
@@ -2940,6 +3039,66 @@ executable = "echo"
                 .as_str()
                 .is_some_and(|text| text.contains("/swarm"))
         );
+    }
+
+    #[test]
+    fn builtin_plugin_toggle_is_written_only_to_plugins_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins_json = dir.path().join("plugins.json");
+        let state_path = dir.path().join("plugins-enabled.json");
+        std::fs::write(
+            &plugins_json,
+            r#"{"plugins":{"swarm":true},"skills":{"review":false},"keep":1}"#,
+        )
+        .expect("write plugins.json");
+        std::fs::write(&state_path, r#"{"enabled":["user-plugin"]}"#).expect("write state");
+
+        super::persist_builtin_plugin_enabled(&plugins_json, "git-guard-plugin", false)
+            .expect("disable builtin");
+        let value: Value = serde_json::from_str(
+            &std::fs::read_to_string(&plugins_json).expect("read plugins.json"),
+        )
+        .expect("plugins.json");
+        assert_eq!(value["plugins"]["git-guard-plugin"], json!(false));
+        assert_eq!(value["plugins"]["swarm"], json!(true));
+        assert_eq!(value["skills"]["review"], json!(false));
+        assert_eq!(value["keep"], json!(1));
+        assert!(!super::builtin_feature_enabled(
+            &plugins_json,
+            "git-guard-plugin"
+        ));
+        assert_eq!(
+            super::load_plugin_state_from(&state_path),
+            vec!["user-plugin".to_string()],
+            "a built-in toggle must never touch the user plugin state file"
+        );
+    }
+
+    #[test]
+    fn builtin_plugin_toggle_preserves_object_entry_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins_json = dir.path().join("plugins.json");
+        std::fs::write(
+            &plugins_json,
+            r#"{"plugins":{"swarm":{"enabled":true,"keep":1},"legacy":true}}"#,
+        )
+        .expect("write plugins.json");
+
+        super::persist_builtin_plugin_enabled(&plugins_json, "swarm", false)
+            .expect("disable object-form builtin");
+        super::persist_builtin_plugin_enabled(&plugins_json, "legacy", false)
+            .expect("disable boolean-form builtin");
+        let value: Value = serde_json::from_str(
+            &std::fs::read_to_string(&plugins_json).expect("read plugins.json"),
+        )
+        .expect("plugins.json");
+        assert_eq!(
+            value["plugins"]["swarm"],
+            json!({"enabled": false, "keep": 1})
+        );
+        assert_eq!(value["plugins"]["legacy"], json!(false));
+        assert!(!super::builtin_feature_enabled(&plugins_json, "swarm"));
+        assert!(!super::builtin_feature_enabled(&plugins_json, "legacy"));
     }
 
     #[test]

@@ -49,8 +49,14 @@ impl HttpRequest {
     /// Build a POST request with a JSON content type.
     #[must_use]
     pub fn post_json(url: impl Into<String>, body: Vec<u8>) -> Self {
+        Self::post(url, body, "application/json")
+    }
+
+    /// Build a POST request with an explicit content type.
+    #[must_use]
+    pub fn post(url: impl Into<String>, body: Vec<u8>, content_type: &str) -> Self {
         let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert("content-type".to_string(), content_type.to_string());
         Self {
             method: "POST".to_string(),
             url: url.into(),

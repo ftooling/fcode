@@ -266,6 +266,7 @@ mod prompt_cancel_tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -276,6 +277,7 @@ mod prompt_cancel_tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }
@@ -345,11 +347,14 @@ args = ["-c", {script:?}]
             crate::turns::run_or_accept(
                 &state_for_prompt,
                 session.summary.id,
-                "hello".to_string(),
-                Vec::new(),
-                PromptOptions::default(),
+                crate::turns::RunPrompt {
+                    text: "hello".to_string(),
+                    images: Vec::new(),
+                    options: PromptOptions::default(),
+                },
                 false,
                 false,
+                None,
             )
             .await
         });
@@ -463,11 +468,14 @@ args = ["-c", {script:?}]
             crate::turns::run_or_accept(
                 &state_for_prompt,
                 session_id,
-                "hello".to_string(),
-                Vec::new(),
-                PromptOptions::default(),
+                crate::turns::RunPrompt {
+                    text: "hello".to_string(),
+                    images: Vec::new(),
+                    options: PromptOptions::default(),
+                },
                 false,
                 false,
+                None,
             )
             .await
         };
@@ -519,6 +527,7 @@ args = ["-c", {script:?}]
             state.policies.get(session_id),
             state.permissions.mode(session_id),
             None,
+            None,
         );
         assert_eq!(position, 1);
         state.turns.drain_queue(&state, session_id);
@@ -569,6 +578,7 @@ mod unix_tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -578,6 +588,7 @@ mod unix_tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }

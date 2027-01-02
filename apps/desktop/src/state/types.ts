@@ -383,7 +383,7 @@ export interface UiState {
   diagnosticsEnabled: boolean;
   maxAgentSteps: number;
   updateCheckEnabled: boolean;
-  updateChannel: "stable" | "rc";
+  updateChannel: "stable" | "preview" | "rc";
   updateAutoDownload: boolean;
   onboardingCompleted: boolean;
   updateStatus: UpdateStatus | null;
@@ -435,6 +435,14 @@ export interface UiState {
   activeVerticalMode: Json | null;
   /** Cached declarative panel payloads keyed by panel id. */
   verticalPanelData: Record<string, { data?: Json; error?: string; loading?: boolean }>;
+  /** Evaluated status pills for the active vertical pack. */
+  verticalStatusPills: Json[];
+  /** Fail-closed status pill payload error for the active vertical pack. */
+  verticalStatusPillsError: string;
+  /** Pack-scoped settings entries for the active vertical pack. */
+  verticalSettings: Json[];
+  /** Fail-closed settings payload error for the active vertical pack. */
+  verticalSettingsError: string;
   /** Per-session notes for the active session. */
   sessionNotes: Json[];
   /** Last per-session notes load error, when present. */

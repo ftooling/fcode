@@ -5,6 +5,70 @@
 
 use super::*;
 
+/// Per-call attempt accounting that survives failures and cancellation.
+///
+/// Retry notices only announce an upcoming attempt before its wait starts. An
+/// attempt counts once the backend reports that it actually started, so a
+/// governor rejection after the announcement is never counted.
+#[derive(Debug, Default)]
+struct AttemptTracker {
+    state: std::sync::Mutex<AttemptState>,
+}
+
+#[derive(Debug, Default)]
+struct AttemptState {
+    known: u32,
+}
+
+impl AttemptTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn record_started(&self, attempt: u32) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.known = state.known.max(attempt.max(1));
+    }
+
+    fn finish_success(&self, reported: u32) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reported.max(1).max(state.known)
+    }
+
+    fn finish_error(&self) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.known
+    }
+
+    fn finish_cancelled(&self) -> u32 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.known
+    }
+}
+
+type RetryJournalSink = Arc<dyn Fn(RetryNotice) + Send + Sync>;
+
+fn tracked_retry_sink(tracker: &Arc<AttemptTracker>, journal: &RetryJournalSink) -> RetrySink {
+    let tracker = Arc::clone(tracker);
+    let journal = Arc::clone(journal);
+    Arc::new(move |event: RetryEvent| match event {
+        RetryEvent::Wait(notice) => journal(notice),
+        RetryEvent::AttemptStarted { attempt } => tracker.record_started(attempt),
+    })
+}
+
 /// Tool-less instruction appended for the graceful wrap-up turn.
 const WRAP_UP_INSTRUCTION: &str = "The tool step budget for this turn is exhausted. Do not call any tools. Write a concise progress summary of what you found and did, the current state, and the next concrete steps so the user can continue in a new turn.";
 
@@ -105,6 +169,7 @@ impl SessionEngine {
             model_override,
             max_turn_cost_usd,
             max_session_cost_usd,
+            instruction_working_dir,
         } = request;
         let session_options = self.session_options(session_id);
         let (summary, history) = {
@@ -117,12 +182,36 @@ impl SessionEngine {
             let history = load_history(&store, session_id)?;
             (summary, history)
         };
+        let workspace_instructions = if session_options.workspace_instructions == Some(false)
+            || self.is_remote_session(session_id)
+        {
+            None
+        } else {
+            let root = Path::new(&summary.cwd);
+            let found = match instruction_working_dir.as_deref() {
+                Some(working_dir) if working_dir != root => {
+                    crate::instructions::discover_workspace_instructions_from_root(
+                        root,
+                        working_dir,
+                    )
+                }
+                _ => crate::instructions::discover_workspace_instructions(root),
+            };
+            for warning in &found.warnings {
+                tracing::warn!(%session_id, "{warning}");
+            }
+            if found.is_empty() { None } else { Some(found) }
+        };
+        let instruction_notices = workspace_instructions
+            .as_ref()
+            .map(crate::instructions::WorkspaceInstructions::user_notices)
+            .unwrap_or_default();
         let workspace_baseline = match self.preflight_workspace(session_id, &summary.cwd).await {
             Ok(baseline) => baseline,
             Err(error) => {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, 0, None));
+                    return Ok(cancelled_outcome(turn_id, 0, 0, None));
                 }
                 let protocol = error.protocol_error();
                 let _transition = self
@@ -228,6 +317,19 @@ impl SessionEngine {
                     event,
                     summary: projected.clone(),
                 });
+                for notice in &instruction_notices {
+                    let event = append_locked(
+                        &store,
+                        &mut projected,
+                        SessionEventKind::Notice {
+                            text: notice.clone(),
+                        },
+                    )?;
+                    updates.push(JournalUpdate {
+                        event,
+                        summary: projected.clone(),
+                    });
+                }
                 let rename_update = if let Some(title) = provisional.clone()
                     && store.latest_title_origin(session_id)? != Some(TitleOrigin::Manual)
                 {
@@ -299,6 +401,7 @@ impl SessionEngine {
                 &turn_model,
                 Err(CoreError::InvalidRequest(reason)),
                 0,
+                0,
                 None,
             );
         }
@@ -325,6 +428,7 @@ impl SessionEngine {
             system_prompt_append: session_options.system_prompt_append.clone(),
             max_tokens: max_tokens.or(session_options.max_tokens),
             workspace_baseline,
+            workspace_instructions,
         };
         let span = telemetry::model_span(&request_base, capture);
         let step_limit = max_steps
@@ -334,12 +438,26 @@ impl SessionEngine {
         let mut final_step = None;
         let mut paused_limit = None;
         let mut step_count: u32 = 0;
+        let mut attempts_total: u32 = 0;
         let mut usage_total: Option<TokenUsage> = None;
+        let retry_sink: RetryJournalSink = {
+            let engine = self.clone();
+            Arc::new(move |notice: RetryNotice| {
+                if let Err(error) = engine.record_provider_retry(session_id, turn_id, notice) {
+                    tracing::warn!(%error, "retry status event could not be journaled");
+                }
+            })
+        };
 
         for round in 0..step_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id, &state)?;
-                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                return Ok(cancelled_outcome(
+                    turn_id,
+                    step_count,
+                    attempts_total,
+                    usage_total,
+                ));
             }
             let request = ModelRequest {
                 history: history.clone(),
@@ -350,16 +468,18 @@ impl SessionEngine {
             let span_for_task = span.clone();
             let step_started = Instant::now();
             let delta_sink = Some(self.delta_sink(session_id, turn_id, &state));
+            let attempt_tracker = AttemptTracker::new();
+            let call_retry = Some(tracked_retry_sink(&attempt_tracker, &retry_sink));
             // Own the backend step in a task so cancellation can abort it
             // instead of leaving a stuck provider call wedged in the turn.
             let mut backend_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.step_streaming(request, delta_sink))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(CoreError::Backend("model backend panicked".into()))
-                        })
+                    AssertUnwindSafe(
+                        backend.step_streaming_with_retry(request, delta_sink, call_retry),
+                    )
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(CoreError::Backend("model backend panicked".into())))
                 }
                 .instrument(span_for_task),
             );
@@ -372,6 +492,7 @@ impl SessionEngine {
             let step = match backend_result {
                 Some(Ok(Ok(step))) => step,
                 Some(Ok(Err(error))) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
                     return self.finish_backend(
                         session_id,
                         turn_id,
@@ -379,10 +500,12 @@ impl SessionEngine {
                         &turn_model,
                         Err(error),
                         step_count,
+                        attempts_total,
                         usage_total,
                     );
                 }
                 Some(Err(error)) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
                     return self.finish_backend(
                         session_id,
                         turn_id,
@@ -392,19 +515,29 @@ impl SessionEngine {
                             "model backend task failed: {error}"
                         ))),
                         step_count,
+                        attempts_total,
                         usage_total,
                     );
                 }
                 None => {
                     abort_and_join(&mut backend_task).await;
+                    attempts_total =
+                        attempts_total.saturating_add(attempt_tracker.finish_cancelled());
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    ));
                 }
             };
             telemetry::record_step(&span, &step, capture, &turn_model);
             let step_duration_ms =
                 u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             step_count = step_count.saturating_add(1);
+            let step_attempts = attempt_tracker.finish_success(step.attempts);
+            attempts_total = attempts_total.saturating_add(step_attempts);
             accumulate_usage(&mut usage_total, step.usage);
             if let Err(error) = self.record_step_completed(
                 session_id,
@@ -414,6 +547,7 @@ impl SessionEngine {
                 step.usage.unwrap_or_default(),
                 u32::try_from(step.calls.len()).unwrap_or(u32::MAX),
                 step_duration_ms,
+                step_attempts,
             ) {
                 tracing::warn!(%error, "step telemetry event could not be journaled");
             }
@@ -441,6 +575,7 @@ impl SessionEngine {
                         &turn_model,
                         Err(CoreError::InvalidRequest(reason)),
                         step_count,
+                        attempts_total,
                         usage_total,
                     );
                 }
@@ -466,6 +601,7 @@ impl SessionEngine {
                     &turn_model,
                     Err(error),
                     step_count,
+                    attempts_total,
                     usage_total,
                 );
             };
@@ -477,7 +613,12 @@ impl SessionEngine {
             for call in &step.calls {
                 if gate.is_cancelled() {
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                    return Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    ));
                 }
                 let result = self
                     .execute_provider_tool(
@@ -507,7 +648,12 @@ impl SessionEngine {
         if let Some(limit) = paused_limit {
             if gate.is_cancelled() {
                 self.finalize_cancelled(session_id, turn_id, &state)?;
-                return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+                return Ok(cancelled_outcome(
+                    turn_id,
+                    step_count,
+                    attempts_total,
+                    usage_total,
+                ));
             }
             let mut wrap_context = tool_context;
             wrap_context.push(ModelTurn::user(WRAP_UP_INSTRUCTION));
@@ -521,16 +667,22 @@ impl SessionEngine {
             let backend = Arc::clone(&backend);
             let span_for_task = span.clone();
             let wrap_delta = Some(self.delta_sink(session_id, turn_id, &state));
+            let attempt_tracker = AttemptTracker::new();
+            let wrap_retry = Some(tracked_retry_sink(&attempt_tracker, &retry_sink));
             let mut wrap_task = tokio::spawn(
                 async move {
-                    AssertUnwindSafe(backend.complete_streaming(wrap_request, wrap_delta))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(CoreError::Backend(
-                                "model backend panicked while writing the wrap-up summary".into(),
-                            ))
-                        })
+                    AssertUnwindSafe(backend.complete_streaming_with_retry(
+                        wrap_request,
+                        wrap_delta,
+                        wrap_retry,
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CoreError::Backend(
+                            "model backend panicked while writing the wrap-up summary".into(),
+                        ))
+                    })
                 }
                 .instrument(span_for_task),
             );
@@ -543,11 +695,20 @@ impl SessionEngine {
             return match wrap_result {
                 None => {
                     abort_and_join(&mut wrap_task).await;
+                    attempts_total =
+                        attempts_total.saturating_add(attempt_tracker.finish_cancelled());
                     self.finalize_cancelled(session_id, turn_id, &state)?;
-                    Ok(cancelled_outcome(turn_id, step_count, usage_total))
+                    Ok(cancelled_outcome(
+                        turn_id,
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    ))
                 }
                 Some(Ok(Ok(reply))) => {
                     step_count = step_count.saturating_add(1);
+                    let reply_attempts = attempt_tracker.finish_success(reply.attempts);
+                    attempts_total = attempts_total.saturating_add(reply_attempts);
                     accumulate_usage(&mut usage_total, reply.usage);
                     if let Err(error) = self.record_step_completed(
                         session_id,
@@ -557,6 +718,7 @@ impl SessionEngine {
                         reply.usage.unwrap_or_default(),
                         0,
                         0,
+                        reply_attempts,
                     ) {
                         tracing::warn!(%error, "wrap-up step telemetry event could not be journaled");
                     }
@@ -568,29 +730,38 @@ impl SessionEngine {
                         limit,
                         Ok(reply),
                         step_count,
+                        attempts_total,
                         usage_total,
                     )
                 }
-                Some(Ok(Err(error))) => self.finish_paused(
-                    session_id,
-                    turn_id,
-                    &state,
-                    &turn_model,
-                    limit,
-                    Err(error),
-                    step_count,
-                    usage_total,
-                ),
-                Some(Err(error)) => self.finish_paused(
-                    session_id,
-                    turn_id,
-                    &state,
-                    &turn_model,
-                    limit,
-                    Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
-                    step_count,
-                    usage_total,
-                ),
+                Some(Ok(Err(error))) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
+                    self.finish_paused(
+                        session_id,
+                        turn_id,
+                        &state,
+                        &turn_model,
+                        limit,
+                        Err(error),
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    )
+                }
+                Some(Err(error)) => {
+                    attempts_total = attempts_total.saturating_add(attempt_tracker.finish_error());
+                    self.finish_paused(
+                        session_id,
+                        turn_id,
+                        &state,
+                        &turn_model,
+                        limit,
+                        Err(CoreError::Backend(format!("wrap-up task failed: {error}"))),
+                        step_count,
+                        attempts_total,
+                        usage_total,
+                    )
+                }
             };
         }
 
@@ -602,6 +773,7 @@ impl SessionEngine {
                 &turn_model,
                 Ok(step),
                 step_count,
+                attempts_total,
                 usage_total,
             ),
             None => self.finish_backend(
@@ -613,6 +785,7 @@ impl SessionEngine {
                     "agent loop ended without a final answer".into(),
                 )),
                 step_count,
+                attempts_total,
                 usage_total,
             ),
         }
@@ -628,6 +801,7 @@ impl SessionEngine {
         usage: TokenUsage,
         tool_calls: u32,
         duration_ms: u64,
+        attempts: u32,
     ) -> Result<(), CoreError> {
         let _transition = self
             .inner
@@ -654,6 +828,48 @@ impl SessionEngine {
                     usage,
                     tool_calls,
                     duration_ms,
+                    attempts,
+                },
+            )?;
+            JournalUpdate {
+                event,
+                summary: projected,
+            }
+        };
+        self.publish_event(update)
+    }
+
+    /// Journal one retry notice so clients can show the upcoming wait.
+    fn record_provider_retry(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        notice: RetryNotice,
+    ) -> Result<(), CoreError> {
+        let _transition = self
+            .inner
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let update = {
+            let store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut projected = store.session(session_id)?;
+            if projected.status.is_terminal() {
+                return Ok(());
+            }
+            let event = append_locked(
+                &store,
+                &mut projected,
+                SessionEventKind::ProviderRetry {
+                    turn_id,
+                    attempt: notice.attempt,
+                    max_attempts: notice.max_attempts,
+                    delay_ms: notice.delay_ms,
+                    reason: notice.reason,
                 },
             )?;
             JournalUpdate {
@@ -675,6 +891,7 @@ impl SessionEngine {
         step_limit: usize,
         reply: Result<crate::backend::ModelReply, CoreError>,
         step_count: u32,
+        attempts_total: u32,
         usage_total: Option<TokenUsage>,
     ) -> Result<TurnOutcome, CoreError> {
         let _transition = self
@@ -689,7 +906,12 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -704,7 +926,12 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         projected.status = SessionStatus::Idle;
         let (summary_text, reasoning, usage) = match reply {
@@ -779,6 +1006,7 @@ impl SessionEngine {
             pause_reason: Some(TurnPauseReason::MaxStepsReached),
             step_limit: Some(limit),
             step_count,
+            attempts: attempts_total,
             usage: usage_total,
         })
     }
@@ -797,6 +1025,7 @@ impl SessionEngine {
         model: &str,
         reply: Result<crate::backend::ModelStep, CoreError>,
         step_count: u32,
+        attempts_total: u32,
         usage_total: Option<TokenUsage>,
     ) -> Result<TurnOutcome, CoreError> {
         let _transition = self
@@ -811,7 +1040,12 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut projected = store.session(session_id)?;
         if projected.status.is_terminal() {
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         if !state.try_finalize() {
             projected.status = SessionStatus::Idle;
@@ -826,7 +1060,12 @@ impl SessionEngine {
             )?);
             store.append_events_and_summary(&events, &projected)?;
             self.publish_batch(events, projected)?;
-            return Ok(cancelled_outcome(turn_id, step_count, usage_total));
+            return Ok(cancelled_outcome(
+                turn_id,
+                step_count,
+                attempts_total,
+                usage_total,
+            ));
         }
         projected.status = SessionStatus::Idle;
         match reply {
@@ -836,6 +1075,7 @@ impl SessionEngine {
                     reasoning,
                     usage,
                     calls: _,
+                    attempts: _,
                 } = reply;
                 let kind = SessionEventKind::AssistantMessage {
                     turn_id,
@@ -876,6 +1116,7 @@ impl SessionEngine {
                     pause_reason: None,
                     step_limit: None,
                     step_count,
+                    attempts: attempts_total,
                     usage: usage_total,
                 })
             }
@@ -995,7 +1236,12 @@ fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<TokenUsage>) {
     };
 }
 
-fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>) -> TurnOutcome {
+fn cancelled_outcome(
+    turn_id: TurnId,
+    step_count: u32,
+    attempts: u32,
+    usage: Option<TokenUsage>,
+) -> TurnOutcome {
     TurnOutcome {
         turn_id,
         stop: TurnStop::Cancelled,
@@ -1003,6 +1249,98 @@ fn cancelled_outcome(turn_id: TurnId, step_count: u32, usage: Option<TokenUsage>
         pause_reason: None,
         step_limit: None,
         step_count,
+        attempts,
         usage,
+    }
+}
+
+#[cfg(test)]
+mod attempt_tracker_tests {
+    use super::*;
+
+    fn notice(attempt: u32, delay_ms: u64) -> RetryNotice {
+        RetryNotice {
+            attempt,
+            max_attempts: attempt + 1,
+            delay_ms,
+            reason: "rate limited".to_string(),
+        }
+    }
+
+    fn journal() -> RetryJournalSink {
+        Arc::new(|_notice: RetryNotice| {})
+    }
+
+    #[test]
+    fn governor_rejection_after_retry_announcement_does_not_count_attempt() {
+        let tracker = AttemptTracker::new();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::AttemptStarted { attempt: 1 });
+        sink(RetryEvent::Wait(notice(2, 0)));
+        assert_eq!(
+            tracker.finish_error(),
+            1,
+            "an announced retry rejected before dispatch must not count"
+        );
+    }
+
+    #[test]
+    fn governor_rejected_first_attempt_reports_zero_attempts() {
+        let tracker = AttemptTracker::new();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::Wait(notice(2, 0)));
+        assert_eq!(
+            tracker.finish_error(),
+            0,
+            "a first attempt rejected before dispatch must not count"
+        );
+    }
+
+    #[test]
+    fn cancelled_call_keeps_started_attempt_but_not_unstarted_retry() {
+        let tracker = AttemptTracker::new();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::AttemptStarted { attempt: 1 });
+        sink(RetryEvent::Wait(notice(2, 60_000)));
+        assert_eq!(
+            tracker.finish_cancelled(),
+            1,
+            "the first attempt happened; the announced retry has not started"
+        );
+    }
+
+    #[test]
+    fn cancelled_call_counts_a_retry_only_after_the_attempt_starts() {
+        let tracker = AttemptTracker::new();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::AttemptStarted { attempt: 1 });
+        sink(RetryEvent::Wait(notice(2, 0)));
+        sink(RetryEvent::AttemptStarted { attempt: 2 });
+        assert_eq!(
+            tracker.finish_cancelled(),
+            2,
+            "a retry counts once the backend reports it started"
+        );
+    }
+
+    #[test]
+    fn failed_call_counts_started_attempts_and_success_never_undercounts() {
+        let tracker = AttemptTracker::new();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::AttemptStarted { attempt: 1 });
+        sink(RetryEvent::Wait(notice(2, 500)));
+        sink(RetryEvent::AttemptStarted { attempt: 2 });
+        assert_eq!(tracker.finish_error(), 2);
+
+        let tracker = AttemptTracker::new();
+        let sink = tracked_retry_sink(&tracker, &journal());
+        sink(RetryEvent::AttemptStarted { attempt: 1 });
+        sink(RetryEvent::Wait(notice(3, 0)));
+        sink(RetryEvent::AttemptStarted { attempt: 2 });
+        assert_eq!(
+            tracker.finish_success(1),
+            2,
+            "backend-reported attempts cannot drop already completed attempts"
+        );
     }
 }

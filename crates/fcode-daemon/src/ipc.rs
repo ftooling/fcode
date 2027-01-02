@@ -52,7 +52,10 @@ async fn handle_request(
                 model,
                 title,
                 prompt,
-                options: fcode_core::SessionOptions::default(),
+                options: fcode_core::SessionOptions {
+                    workspace_instructions: state.default_workspace_instructions(),
+                    ..fcode_core::SessionOptions::default()
+                },
             })
             .await
         {
@@ -93,7 +96,11 @@ async fn handle_request(
                 ServerResponse::Error(core_error(error))
             } else {
                 match state.engine.begin_prompt(session_id, turn_id, &text) {
-                    Ok(ticket) => {
+                    Ok(mut ticket) => {
+                        if let Some(working_dir) = state.session_instruction_working_dir(session_id)
+                        {
+                            ticket.set_instruction_working_dir(working_dir);
+                        }
                         let prompt_turn_id = ticket.turn_id();
                         // Hook dispatch and turn execution run in the daemon
                         // task, in order, so the connection loop keeps
@@ -505,6 +512,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -514,6 +522,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }
@@ -530,6 +539,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -540,6 +550,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }

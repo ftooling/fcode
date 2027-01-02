@@ -29,6 +29,7 @@ pub struct EngineSwarmRunner {
     read_only: ReadOnlyRegistry,
     permissions: Option<Arc<crate::permission::PermissionRegistry>>,
     plugins: Option<Arc<RwLock<CordisRuntime>>>,
+    plugins_json: PathBuf,
 }
 
 impl EngineSwarmRunner {
@@ -40,6 +41,7 @@ impl EngineSwarmRunner {
             read_only,
             permissions: None,
             plugins: None,
+            plugins_json: crate::extensions::plugins_json_path(),
         }
     }
 
@@ -57,6 +59,13 @@ impl EngineSwarmRunner {
     #[must_use]
     pub fn with_plugins(mut self, plugins: Arc<RwLock<CordisRuntime>>) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    /// Override the `plugins.json` path used for the global instruction toggle.
+    #[must_use]
+    pub fn with_plugins_json(mut self, path: impl Into<PathBuf>) -> Self {
+        self.plugins_json = path.into();
         self
     }
 }
@@ -77,7 +86,12 @@ impl SwarmSessionRunner for EngineSwarmRunner {
                 model: request.model.clone(),
                 title: Some(title),
                 prompt: None,
-                options: fcode_core::SessionOptions::default(),
+                options: fcode_core::SessionOptions {
+                    workspace_instructions: crate::extensions::default_workspace_instructions(
+                        &self.plugins_json,
+                    ),
+                    ..fcode_core::SessionOptions::default()
+                },
             })
             .await
             .map_err(|error| SwarmError::Agent(error.to_string()))?;
@@ -415,7 +429,47 @@ pub fn engine_for(
     read_only: ReadOnlyRegistry,
     setup: SwarmEngineSetup<'_>,
 ) -> Result<fcode_swarm::SwarmEngine, SwarmError> {
+    build_swarm_engine(engine, hub, read_only, setup, None)
+}
+
+/// Build a swarm engine using an explicit `plugins.json` path for the global
+/// instruction toggle.
+///
+/// # Errors
+///
+/// Never fails today; the signature keeps runtime construction explicit.
+#[allow(clippy::too_many_arguments)]
+pub fn engine_for_with_plugins(
+    engine: SessionEngine,
+    hub: fcode_swarm::SwarmHub,
+    read_only: ReadOnlyRegistry,
+    permissions: Option<Arc<crate::permission::PermissionRegistry>>,
+    config: fcode_swarm::SwarmConfig,
+    worktrees: bool,
+    cwd: &Path,
+    plugins_json: &Path,
+) -> Result<fcode_swarm::SwarmEngine, SwarmError> {
+    let setup = SwarmEngineSetup {
+        permissions,
+        plugins: None,
+        config,
+        worktrees,
+        cwd,
+    };
+    build_swarm_engine(engine, hub, read_only, setup, Some(plugins_json))
+}
+
+fn build_swarm_engine(
+    engine: SessionEngine,
+    hub: fcode_swarm::SwarmHub,
+    read_only: ReadOnlyRegistry,
+    setup: SwarmEngineSetup<'_>,
+    plugins_json: Option<&Path>,
+) -> Result<fcode_swarm::SwarmEngine, SwarmError> {
     let mut runner = EngineSwarmRunner::new(engine, read_only);
+    if let Some(plugins_json) = plugins_json {
+        runner = runner.with_plugins_json(plugins_json);
+    }
     if let Some(permissions) = setup.permissions {
         runner = runner.with_permissions(permissions);
     }

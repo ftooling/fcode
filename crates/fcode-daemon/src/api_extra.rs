@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::config_raw::ConfigRoots;
+use crate::remote_api::AuthenticatedDevice;
 use crate::schedule;
 use crate::state::DaemonState;
 use crate::swarm_runtime;
@@ -60,6 +61,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/files/content", get(workspace_file_content))
         .route("/api/v1/skills", get(skills_list).post(skills_add))
         .route("/api/v1/skills/{name}/toggle", post(skills_toggle))
+        .route(
+            "/api/v1/sessions/{id}/instructions",
+            get(session_instructions).post(set_session_instructions),
+        )
         .route("/api/v1/connectors", post(connector_add))
         .merge(crate::config_raw::router())
         .merge(crate::providers_api::router())
@@ -245,6 +250,11 @@ async fn extensions_list(
         }
         _ => Vec::new(),
     };
+    let workspace_instructions_enabled =
+        crate::extensions::workspace_instructions_enabled(&roots_for_paths.plugins_file);
+    let remote = env_id != crate::environments::DEFAULT_ENVIRONMENT_ID;
+    let instructions =
+        instructions_payload(&cwd_text, None, workspace_instructions_enabled, remote);
     let connectors = crate::extensions::CONNECTORS
         .iter()
         .map(|connector| {
@@ -270,6 +280,158 @@ async fn extensions_list(
         "connectors": connectors,
         "workspaces": workspaces,
         "files": files,
+        "workspace_instructions": instructions,
+    })))
+}
+
+/// Serialize the repository instruction files in use for one workspace.
+///
+/// Remote sessions and non-local environments never read daemon-host
+/// instruction files, so their payload is empty even if the same absolute
+/// path exists on the host. `working_dir` is the selected child repository for
+/// local multi-repo sessions; discovery then walks from `cwd` (the session
+/// workspace root) down to that directory.
+pub(crate) fn instructions_payload(
+    cwd: &str,
+    working_dir: Option<&str>,
+    enabled: bool,
+    remote: bool,
+) -> Value {
+    let limits = json!({
+        "per_file_bytes": fcode_core::MAX_INSTRUCTION_FILE_BYTES,
+        "total_bytes": fcode_core::MAX_INSTRUCTION_TOTAL_BYTES,
+    });
+    if remote {
+        return json!({
+            "enabled": enabled,
+            "root": "",
+            "files": [],
+            "in_use": false,
+            "warnings": [],
+            "notices": [],
+            "truncated": false,
+            "skipped": false,
+            "total_bytes": 0,
+            "limits": limits,
+        });
+    }
+    let root = std::path::Path::new(cwd);
+    let discovered = match working_dir {
+        Some(selected) if std::path::Path::new(selected) != root => {
+            fcode_core::discover_workspace_instructions_from_root(
+                root,
+                std::path::Path::new(selected),
+            )
+        }
+        _ => fcode_core::discover_workspace_instructions(root),
+    };
+    let in_use = enabled && discovered.files.iter().any(|file| !file.skipped);
+    let files = discovered
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "in_use": enabled && !file.skipped,
+                "original_bytes": file.original_bytes,
+                "included_bytes": file.included_bytes,
+                "truncated": file.truncated,
+                "skipped": file.skipped,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "enabled": enabled,
+        "root": discovered.root,
+        "files": files,
+        "in_use": in_use,
+        "warnings": discovered.warnings,
+        "notices": discovered.user_notices(),
+        "truncated": discovered.truncated,
+        "skipped": discovered.skipped,
+        "total_bytes": discovered.total_bytes,
+        "limits": limits,
+    })
+}
+
+fn parse_session_id_for_instructions(
+    id: &str,
+) -> Result<fcode_protocol::SessionId, (StatusCode, Json<Value>)> {
+    fcode_protocol::SessionId::from_str(id).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_id",
+            error.to_string(),
+        )
+    })
+}
+
+async fn session_instructions(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = parse_session_id_for_instructions(&id)?;
+    let snapshot = state.engine.snapshot(session_id).map_err(|error| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            error.to_string(),
+        )
+    })?;
+    let enabled = state
+        .engine
+        .session_options(session_id)
+        .workspace_instructions
+        != Some(false);
+    let remote = state.session_uses_remote_workspace(session_id);
+    let working_dir = state.session_instruction_working_dir(session_id);
+    Ok(Json(json!({
+        "session_id": session_id.to_string(),
+        "workspace_instructions": instructions_payload(
+            &snapshot.summary.cwd,
+            working_dir.as_deref(),
+            enabled,
+            remote,
+        ),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionInstructionsBody {
+    #[serde(alias = "workspace_instructions")]
+    enabled: bool,
+}
+
+async fn set_session_instructions(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SessionInstructionsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = parse_session_id_for_instructions(&id)?;
+    let snapshot = state.engine.snapshot(session_id).map_err(|error| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            error.to_string(),
+        )
+    })?;
+    state
+        .engine
+        .update_session_options(session_id, |options| {
+            options.workspace_instructions = Some(body.enabled);
+        })
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "session", error.to_string()))?;
+    let remote = state.session_uses_remote_workspace(session_id);
+    let working_dir = state.session_instruction_working_dir(session_id);
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": session_id.to_string(),
+        "workspace_instructions": instructions_payload(
+            &snapshot.summary.cwd,
+            working_dir.as_deref(),
+            body.enabled,
+            remote,
+        ),
     })))
 }
 
@@ -1215,23 +1377,87 @@ struct SearchQuery {
     q: String,
     #[serde(default)]
     limit: Option<u32>,
+    /// `exact` (default) or `hybrid`. Hybrid uses deterministic local reranking
+    /// over FTS5 candidates and makes no remote network calls.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Optional source: `journal` (default) or `memory`.
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn parse_search_mode(
+    value: Option<&str>,
+) -> Result<fcode_memory::SearchMode, (StatusCode, Json<Value>)> {
+    match value
+        .unwrap_or("exact")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "exact" => Ok(fcode_memory::SearchMode::Exact),
+        "hybrid" | "local" => Ok(fcode_memory::SearchMode::Hybrid),
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_mode",
+            format!("unknown search mode `{other}` (expected exact or hybrid)"),
+        )),
+    }
 }
 
 async fn memory_search(
     State(state): State<Arc<DaemonState>>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let hits = state
-        .engine
-        .search_journal(&query.q, query.limit.unwrap_or(50).min(200))
-        .map_err(|error| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "search",
-                error.to_string(),
-            )
-        })?;
-    Ok(Json(json!({"hits": hits})))
+    let mode = parse_search_mode(query.mode.as_deref())?;
+    let limit = query.limit.unwrap_or(50).min(200);
+    let source = query
+        .source
+        .as_deref()
+        .unwrap_or("journal")
+        .trim()
+        .to_ascii_lowercase();
+    match source.as_str() {
+        "" | "journal" | "journals" => {
+            let hits = state
+                .engine
+                .search_journal_with_mode(&query.q, limit, mode)
+                .map_err(|error| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "search",
+                        error.to_string(),
+                    )
+                })?;
+            Ok(Json(json!({
+                "hits": hits,
+                "mode": mode,
+                "source": "journal",
+            })))
+        }
+        "memory" | "memories" | "items" => {
+            let hits = state
+                .engine
+                .search_memory_items(&query.q, limit, mode)
+                .map_err(|error| {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "search",
+                        error.to_string(),
+                    )
+                })?;
+            Ok(Json(json!({
+                "hits": hits,
+                "mode": mode,
+                "source": "memory",
+            })))
+        }
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search_source",
+            format!("unknown search source `{other}` (expected journal or memory)"),
+        )),
+    }
 }
 
 async fn memory_oplog(
@@ -1581,10 +1807,28 @@ impl SettledTurns {
     }
 }
 
+fn revalidate_remote_stream_device(state: &DaemonState, device_id: Option<&str>) -> bool {
+    let Some(device_id) = device_id else {
+        return true;
+    };
+    match crate::remote_api::recheck_active_device(state, device_id) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                device_id,
+                "terminating paired-device stream after registry revalidation failed"
+            );
+            false
+        }
+    }
+}
+
 async fn session_stream(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
     Query(query): Query<SwarmEventsQuery>,
+    device: Option<Extension<AuthenticatedDevice>>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
     let session_id = fcode_protocol::SessionId::from_str(&id).map_err(|error| {
         api_error(
@@ -1607,19 +1851,53 @@ async fn session_stream(
     // drop every durable event and make lag recovery re-read the same page
     // forever, because no sequence can exceed it.
     let after = requested_after.min(summary.last_seq);
+    let remote_device_id = device
+        .as_ref()
+        .map(|Extension(device)| device.device_id.clone());
+    let remote_stream = if let Some(Extension(device)) = device {
+        let guard = state.register_remote_device_stream(&device.device_id);
+        // Re-check the latest on-disk registry after subscribing so a revoke
+        // racing with stream setup terminates immediately instead of serving
+        // the revoked device.
+        if let Err(error) = crate::remote_api::recheck_active_device(&state, &device.device_id) {
+            drop(guard);
+            return Err((
+                error.status(),
+                Json(json!({"code": error.code(), "message": error.message()})),
+            ));
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    let stream_state = Arc::clone(&state);
     let stream = async_stream::stream! {
         // Lazy, page-by-page replay through the captured watermark. No fixed
         // event cap and no gap between replay and the live subscription.
         let mut last = after;
         let mut cursor = after;
+        // Check on-disk revocation periodically so a CLI revoke closes an idle
+        // device stream even when the daemon is not notified directly.
+        let mut revocation_check = tokio::time::interval(Duration::from_millis(500));
+        revocation_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        revocation_check.tick().await;
         // Turns whose durable terminal event already reached this client. A live
         // delta for such a turn is stale: its text is already on the wire inside
         // the authoritative message, and forwarding it would duplicate text.
         let mut settled_turns = SettledTurns::default();
         while cursor < summary.last_seq {
+            if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                return;
+            }
+            if !revalidate_remote_stream_device(&stream_state, remote_device_id.as_deref()) {
+                return;
+            }
             let page = match engine.events(session_id, cursor, 500) {
                 Ok(page) => page,
                 Err(error) => {
+                    if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                        return;
+                    }
                     yield Ok(Event::default()
                         .event("error")
                         .data(json!({"code": "replay_failed", "message": error.to_string()}).to_string()));
@@ -1627,27 +1905,59 @@ async fn session_stream(
                 }
             };
             if page.is_empty() {
+                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                    return;
+                }
                 yield Ok(Event::default()
                     .event("error")
                     .data(json!({"code": "replay_gap", "message": "journal page is empty before the watermark"}).to_string()));
                 return;
             }
             for event in page {
+                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                    return;
+                }
                 cursor = event.seq;
                 if event.seq > last {
                     last = event.seq;
                     settled_turns.note(&event);
+                    if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                        return;
+                    }
                     yield Ok(session_sse(&event));
                 }
             }
         }
         let mut receiver = receiver;
         loop {
-            match receiver.recv().await {
+            if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                return;
+            }
+            let received = match remote_stream.as_ref() {
+                Some(guard) => loop {
+                    tokio::select! {
+                        () = guard.cancelled() => return,
+                        _ = revocation_check.tick() => {
+                            if !revalidate_remote_stream_device(
+                                &stream_state,
+                                remote_device_id.as_deref(),
+                            ) {
+                                return;
+                            }
+                        }
+                        received = receiver.recv() => break received,
+                    }
+                },
+                None => receiver.recv().await,
+            };
+            match received {
                 Ok(EngineNotification::Event(update)) => {
                     if update.event.session_id == session_id && update.event.seq > last {
                         last = update.event.seq;
                         settled_turns.note(&update.event);
+                        if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
                         yield Ok(session_sse(&update.event));
                     }
                 }
@@ -1656,6 +1966,9 @@ async fn session_stream(
                         if event.session_id == session_id && event.seq > last {
                             last = event.seq;
                             settled_turns.note(&event);
+                            if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                                return;
+                            }
                             yield Ok(session_sse(&event));
                         }
                     }
@@ -1670,6 +1983,9 @@ async fn session_stream(
                     // reached this stream as a durable message is stale, and
                     // forwarding it would append text the client already has.
                     if delta_session == session_id && !settled_turns.contains(turn_id) {
+                        if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
                         yield Ok(Event::default().event("delta").data(
                             json!({
                                 "session_id": delta_session,
@@ -1683,14 +1999,27 @@ async fn session_stream(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                        return;
+                    }
                     yield Ok(Event::default()
                         .event("lag")
                         .data(json!({"skipped": skipped}).to_string()));
                     // Catch up to the actual journal tail, not one page.
                     loop {
+                        if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                            return;
+                        }
+                        if !revalidate_remote_stream_device(&stream_state, remote_device_id.as_deref())
+                        {
+                            return;
+                        }
                         let page = match engine.events(session_id, last, 500) {
                             Ok(page) => page,
                             Err(error) => {
+                                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                                    return;
+                                }
                                 yield Ok(Event::default()
                                     .event("error")
                                     .data(json!({"code": "lag_replay_failed", "message": error.to_string()}).to_string()));
@@ -1706,6 +2035,9 @@ async fn session_stream(
                                 last = event.seq;
                                 advanced = true;
                                 settled_turns.note(&event);
+                                if remote_stream.as_ref().is_some_and(|guard| guard.is_cancelled()) {
+                                    return;
+                                }
                                 yield Ok(session_sse(&event));
                             }
                         }
@@ -1801,5 +2133,151 @@ mod settled_turns_tests {
             ),
         }));
         assert!(settled.ids.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod memory_search_api_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct DummyBackend;
+
+    #[async_trait::async_trait]
+    impl fcode_core::ModelBackend for DummyBackend {
+        async fn complete(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelReply, fcode_core::CoreError> {
+            Ok(fcode_core::ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                attempts: 1,
+            })
+        }
+
+        async fn step(
+            &self,
+            _request: fcode_core::ModelRequest,
+        ) -> Result<fcode_core::ModelStep, fcode_core::CoreError> {
+            Ok(fcode_core::ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+                attempts: 1,
+            })
+        }
+    }
+
+    fn test_state() -> (tempfile::TempDir, Arc<DaemonState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = fcode_core::SessionEngine::open(
+            dir.path().join("memory-search-api.sqlite3"),
+            Arc::new(DummyBackend),
+        )
+        .expect("engine");
+        (dir, Arc::new(DaemonState::new(engine)))
+    }
+
+    async fn json_response(response: axum::response::Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn put_memory_item(state: &Arc<DaemonState>, content: &str) {
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/memory")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"layer":"semantic","content":content}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, _body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn memory_search_mode_and_source_validation() {
+        let (_dir, state) = test_state();
+        put_memory_item(&state, "allocator leak note").await;
+
+        // journal source (default) accepts hybrid mode
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=hybrid&source=journal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "hybrid");
+        assert_eq!(body["source"], "journal");
+
+        // memory/items source accepts local alias
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=local&source=memory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "hybrid");
+        assert_eq!(body["source"], "memory");
+        assert!(body["hits"].as_array().is_some_and(|hits| !hits.is_empty()));
+
+        // invalid mode
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=bogus&source=memory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_search_mode");
+
+        // invalid source
+        let app = router().with_state(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/search?q=allocator&mode=hybrid&source=nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_search_source");
     }
 }

@@ -130,7 +130,11 @@ export async function syncSettingsFromDaemon(): Promise<void> {
     if (typeof res.update_check_enabled === "boolean") {
       state.updateCheckEnabled = res.update_check_enabled;
     }
-    if (res.update_channel === "rc" || res.update_channel === "stable") {
+    if (
+      res.update_channel === "preview" ||
+      res.update_channel === "rc" ||
+      res.update_channel === "stable"
+    ) {
       state.updateChannel = res.update_channel;
     }
     if (typeof res.update_auto_download_enabled === "boolean") {
@@ -172,7 +176,11 @@ export async function patchSettings(patch: Json): Promise<boolean> {
   if (typeof patch.update_check_enabled === "boolean") {
     state.updateCheckEnabled = patch.update_check_enabled;
   }
-  if (patch.update_channel === "rc" || patch.update_channel === "stable") {
+  if (
+    patch.update_channel === "preview" ||
+    patch.update_channel === "rc" ||
+    patch.update_channel === "stable"
+  ) {
     state.updateChannel = patch.update_channel;
   }
   if (typeof patch.update_auto_download_enabled === "boolean") {

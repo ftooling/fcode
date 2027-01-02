@@ -110,6 +110,26 @@ impl DaemonClient {
         self.post("/api/v1/providers/connect", body).await
     }
 
+    /// Start provider sign-in flow (api_key/device_code/browser).
+    pub async fn connect_start(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/start", body).await
+    }
+
+    /// Poll a pending device-code sign-in flow.
+    pub async fn connect_poll(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/poll", body).await
+    }
+
+    /// Complete a browser/code-paste sign-in flow.
+    pub async fn connect_complete(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/complete", body).await
+    }
+
+    /// Verify a stored provider connection with one test call.
+    pub async fn connect_verify(&self, body: Value) -> Result<Value, String> {
+        self.post("/api/v1/providers/connect/verify", body).await
+    }
+
     /// Discover active vertical workbench packs, modes, and panels.
     pub async fn verticals(&self) -> Result<Value, String> {
         self.get("/api/v1/verticals").await
@@ -151,6 +171,47 @@ impl DaemonClient {
             path.push_str(&format!("&session_id={}", urlencode(session)));
         }
         self.get(&path).await
+    }
+
+    /// Fetch evaluated status pills for one vertical pack.
+    pub async fn pack_status_pills(&self, vertical_id: &str, cwd: &str) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/verticals/{}/status-pills?cwd={}",
+            path_segment(vertical_id)?,
+            urlencode(cwd)
+        ))
+        .await
+    }
+
+    /// Fetch typed settings for one vertical pack.
+    pub async fn pack_settings(&self, vertical_id: &str) -> Result<Value, String> {
+        self.get(&format!(
+            "/api/v1/verticals/{}/settings",
+            path_segment(vertical_id)?
+        ))
+        .await
+    }
+
+    /// Save pack-scoped settings for one vertical pack.
+    pub async fn patch_pack_settings(
+        &self,
+        vertical_id: &str,
+        values: Value,
+    ) -> Result<Value, String> {
+        self.patch(
+            &format!("/api/v1/verticals/{}/settings", path_segment(vertical_id)?),
+            json!({ "values": values }),
+        )
+        .await
+    }
+
+    /// Execute one guided action through its owning plugin.
+    pub async fn execute_guided_action(&self, plugin: &str, body: Value) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/plugins/{}/execute", path_segment(plugin)?),
+            body,
+        )
+        .await
     }
 
     /// List notes for one session.
@@ -742,6 +803,34 @@ pub struct PollSnapshot {
     pub permission: Option<String>,
     /// Live connected MCP servers and tools for the selected session.
     pub session_mcp: Option<Value>,
+    /// Active vertical ownership and mode for the selected session.
+    pub session_vertical: Option<Value>,
+}
+
+/// Selection context captured when an async vertical request starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionScope {
+    /// Session id selected when the request started.
+    pub session: Option<String>,
+    /// Selection generation when the request started.
+    pub generation: u64,
+}
+
+impl SelectionScope {
+    /// Build a scope for the selected session and generation.
+    #[must_use]
+    pub fn new(session: Option<String>, generation: u64) -> Self {
+        Self {
+            session,
+            generation,
+        }
+    }
+
+    /// Whether the current selection still matches this scope.
+    #[must_use]
+    pub fn matches(&self, session: Option<&str>, generation: u64) -> bool {
+        self.generation == generation && self.session.as_deref() == session
+    }
 }
 
 /// Messages from background tasks to the UI.
@@ -792,14 +881,46 @@ pub enum UiEvent {
     ProvidersManage(Vec<String>),
     /// Cordis plugins overlay rows.
     Plugins(Vec<String>),
-    /// Declarative vertical panel rows.
-    Panels(Vec<String>),
+    /// Declarative vertical panel rows bound to their originating selection.
+    Panels {
+        /// Rows to display.
+        rows: Vec<String>,
+        /// Selection that requested this display.
+        scope: SelectionScope,
+        /// Active vertical id captured when the display was requested.
+        vertical: Option<String>,
+    },
     /// Per-session notes object.
     Notes(Value),
-    /// Session vertical activation object.
-    SessionVertical(Value),
+    /// Session vertical activation object bound to its originating selection.
+    SessionVertical {
+        /// Selection that requested this response.
+        scope: SelectionScope,
+        /// Session vertical payload.
+        value: Value,
+    },
     /// Discovered vertical packs object.
     Verticals(Value),
+    /// Evaluated status pills payload bound to its originating vertical.
+    StatusPills {
+        /// Selection that requested this response.
+        scope: SelectionScope,
+        /// Vertical id whose pills were evaluated.
+        vertical: String,
+        /// Monotonic refresh sequence captured before the request started.
+        status_pills_seq: u64,
+        /// Status pill payload.
+        value: Value,
+    },
+    /// Pack-scoped settings payload bound to its originating vertical.
+    PackSettings {
+        /// Selection that requested this response.
+        scope: SelectionScope,
+        /// Vertical id whose settings were loaded.
+        vertical: String,
+        /// Pack settings payload.
+        value: Value,
+    },
     /// Skills overlay rows.
     Skills(Vec<String>),
     /// Telemetry usage overlay rows.
@@ -972,6 +1093,9 @@ pub async fn poll_loop(
             }
             if let Ok(view) = client.session_mcp(&session).await {
                 snapshot.session_mcp = Some(view);
+            }
+            if let Ok(view) = client.session_vertical(&session).await {
+                snapshot.session_vertical = Some(view);
             }
             while let Ok(page) = client.events(&session, last_seq, 200).await {
                 let events = page["events"].as_array().cloned().unwrap_or_default();
@@ -1792,6 +1916,9 @@ mod v105_tests {
         let stream_queries: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let queries = std::sync::Arc::clone(&stream_queries);
+        let vertical_queries: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let vertical_requests = std::sync::Arc::clone(&vertical_queries);
         let _server = std::thread::spawn(move || {
             use std::io::{Read, Write};
             for connection in listener.incoming().take(200) {
@@ -1825,6 +1952,13 @@ mod v105_tests {
                     } else {
                         r#"{"events":[]}"#.to_string()
                     }
+                } else if path.ends_with("/vertical") {
+                    vertical_requests
+                        .lock()
+                        .expect("vertical queries")
+                        .push(path.clone());
+                    r#"{"vertical":{"id":"pack-a","display_name":"Pack A"},"mode":null}"#
+                        .to_string()
                 } else {
                     "{}".to_string()
                 };
@@ -1862,5 +1996,12 @@ mod v105_tests {
                 "the stream must start at the durable journal tail, never a sentinel"
             );
         }
+        let verticals = vertical_queries.lock().expect("vertical queries").clone();
+        assert!(
+            verticals
+                .iter()
+                .any(|path| path == "/api/v1/sessions/s1/vertical"),
+            "the poller must load the selected session's vertical: {verticals:?}"
+        );
     }
 }

@@ -36,6 +36,7 @@ pub struct EngineAcpExecutor {
     model: String,
     mcp: Option<Arc<McpSessionRegistry>>,
     mcp_config_file: PathBuf,
+    plugins_json: PathBuf,
     permissions: Option<Arc<PermissionRegistry>>,
     prompt_admission: Option<PromptAdmissionCheck>,
 }
@@ -70,6 +71,7 @@ impl EngineAcpExecutor {
             model: model.into(),
             mcp: None,
             mcp_config_file: crate::schedule::data_dir().join("mcp.json"),
+            plugins_json: crate::extensions::plugins_json_path(),
             permissions: None,
             prompt_admission: None,
         }
@@ -85,6 +87,9 @@ impl EngineAcpExecutor {
     /// Attach the shared external MCP session registry.
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpSessionRegistry>) -> Self {
+        mcp.set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(
+            &self.mcp_config_file,
+        ));
         self.mcp = Some(mcp);
         self
     }
@@ -99,7 +104,17 @@ impl EngineAcpExecutor {
     /// Override the static `mcp.json` path loaded for new ACP sessions.
     #[must_use]
     pub fn with_mcp_config_file(mut self, path: PathBuf) -> Self {
+        if let Some(mcp) = &self.mcp {
+            mcp.set_manifest_cache_path(crate::mcp_session::manifest_cache_path_for(&path));
+        }
         self.mcp_config_file = path;
+        self
+    }
+
+    /// Override the `plugins.json` path used for the global instruction toggle.
+    #[must_use]
+    pub fn with_plugins_json(mut self, path: impl Into<PathBuf>) -> Self {
+        self.plugins_json = path.into();
         self
     }
 }
@@ -203,6 +218,8 @@ impl PromptExecutor for EngineAcpExecutor {
         let events = context.events.clone();
         let mcp = self.mcp.clone();
         let mcp_config_file = self.mcp_config_file.clone();
+        let workspace_instructions =
+            crate::extensions::default_workspace_instructions(&self.plugins_json);
         let permissions = self.permissions.clone();
         let sessions = &self.sessions;
         let known_state = {
@@ -250,6 +267,7 @@ impl PromptExecutor for EngineAcpExecutor {
                                         .map(|value| value as usize),
                                     max_tokens: options.session.max_tokens,
                                     system_prompt_append: merged_system_prompt(&options),
+                                    workspace_instructions,
                                     ..SessionOptions::default()
                                 },
                             })
@@ -414,18 +432,19 @@ impl PromptExecutor for EngineAcpExecutor {
             if let Some(registry) = &mcp {
                 registry.set_session_trust(state.engine_session, state.policy.trust_mcp);
             }
-            let session_options = SessionOptions {
-                max_steps: options
-                    .prompt
-                    .max_steps
-                    .or(options.session.max_steps)
-                    .map(|value| value as usize),
-                max_tokens: options.prompt.max_tokens.or(options.session.max_tokens),
-                system_prompt_append: merged_system_prompt(&options),
-                ..SessionOptions::default()
-            };
+            let max_steps = options
+                .prompt
+                .max_steps
+                .or(options.session.max_steps)
+                .map(|value| value as usize);
+            let max_tokens = options.prompt.max_tokens.or(options.session.max_tokens);
+            let system_prompt_append = merged_system_prompt(&options);
             engine
-                .configure_session(state.engine_session, session_options)
+                .update_session_options(state.engine_session, |current| {
+                    current.max_steps = max_steps;
+                    current.max_tokens = max_tokens;
+                    current.system_prompt_append = system_prompt_append;
+                })
                 .map_err(|error| ExecutorError::Failed(error.to_string()))?;
 
             let start_seq = engine
@@ -778,6 +797,7 @@ fn map_engine_event(
             usage,
             tool_calls,
             duration_ms,
+            ..
         } if *event_turn == turn_id => Some(ExecutorEvent::StepCompleted {
             turn_id: turn_id.to_string(),
             step: *step,

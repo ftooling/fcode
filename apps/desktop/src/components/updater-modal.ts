@@ -138,7 +138,7 @@ function updaterCardMarkup(status: UpdateStatus): string {
   const notes = markdown(notesText);
   const hasNotes = Boolean(String(status.notes ?? status.notes_summary ?? "").trim());
   const releaseUrl = status.release_url ? String(status.release_url) : "";
-  const channel = state.updateChannel === "rc" ? "rc" : "stable";
+  const channel = state.updateChannel === "preview" || state.updateChannel === "rc" ? "rc" : "stable";
   const percent = Math.max(0, Math.min(100, Math.round(Number(progress?.percent ?? 0))));
   const applyLabel = downloading
     ? t("updater.pillDownloading", { percent })
@@ -204,7 +204,8 @@ function bindCard(card: HTMLElement, onCheck: UpdateCallback, onApply: UpdateCal
   }
   const channel = card.querySelector<HTMLSelectElement>("[data-update-channel]");
   channel?.addEventListener("change", () => {
-    const value = channel.value === "rc" ? "rc" : "stable";
+    const raw = channel.value;
+    const value = raw === "preview" || raw === "rc" ? raw : "stable";
     state.updateChannel = value;
     void patchSettings({ update_channel: value }).then(() => onCheck());
   });
@@ -271,7 +272,8 @@ export function openUpdaterModal(onCheck: UpdateCallback, onApply: UpdateCallbac
     });
     const channel = target.querySelector<HTMLSelectElement>("[data-update-channel]");
     channel?.addEventListener("change", () => {
-      const value = channel.value === "rc" ? "rc" : "stable";
+      const raw = channel.value;
+      const value = raw === "preview" || raw === "rc" ? raw : "stable";
       state.updateChannel = value;
       void patchSettings({ update_channel: value }).then(async () => {
         await fetchUpdateStatus(true);
