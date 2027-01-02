@@ -42,6 +42,11 @@ pub struct Strings {
     pub status_swarm: &'static str,
     pub status_awaiting_approval: &'static str,
     pub status_verified: &'static str,
+    pub status_not_checked: &'static str,
+    pub status_verification_failed: &'static str,
+    pub verification_not_checked: &'static str,
+    pub verification_passed: &'static str,
+    pub verification_failed: &'static str,
     pub status_error: &'static str,
     pub draft_note: &'static str,
     pub approve_once: &'static str,
@@ -130,7 +135,7 @@ pub fn localize_spend_cap(locale: Locale, message: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn fields(s: &Strings) -> [&'static str; 50] {
+    fn fields(s: &Strings) -> [&'static str; 55] {
         [
             s.tagline,
             s.welcome_hint_1,
@@ -142,6 +147,11 @@ mod tests {
             s.status_swarm,
             s.status_awaiting_approval,
             s.status_verified,
+            s.status_not_checked,
+            s.status_verification_failed,
+            s.verification_not_checked,
+            s.verification_passed,
+            s.verification_failed,
             s.status_error,
             s.draft_note,
             s.approve_once,

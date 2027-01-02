@@ -138,6 +138,7 @@ fn is_read_only_tool(tool: &str) -> bool {
     matches!(
         tool,
         "read_file"
+            | "skill"
             | "search"
             | "web_fetch"
             | "docs_lookup"
@@ -587,6 +588,7 @@ impl PromptExecutor for EngineAcpExecutor {
                         TurnStop::Completed => "completed",
                         TurnStop::Paused => "max_steps_reached",
                         TurnStop::Cancelled => "cancelled",
+                        TurnStop::Failed => "failed",
                     };
                     crate::posthog::capture_turn_summary(
                         &state.policy,
