@@ -3092,6 +3092,26 @@ mod tests {
     }
 
     fn install_session_start_hook(state: &DaemonState, stdout_prefix: &str) {
+        // Windows has no stock `sh`, and a first launch of the AppContainer
+        // sandbox helper for a fresh temp workspace can spend longer granting
+        // read-only toolchain roots than the 5s hook budget allows. Exercise
+        // the same HTTP report wiring there with a declarative hook; Unix
+        // keeps the executable-hook path that captures stdout.
+        #[cfg(windows)]
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+message = "{stdout_prefix} session_start"
+"#
+        );
+        #[cfg(not(windows))]
         let manifest_text = format!(
             r#"name = "hooks-demo"
 version = "1.0.0"
