@@ -383,8 +383,25 @@ struct PartialToolCall {
     arguments: String,
 }
 
+/// Normalize provider quirks in accumulated tool call arguments.
+///
+/// OpenAI-compatible gateways (for example `vultr/qwen3.8-flash-next:free`)
+/// emit `""` or whitespace-only `arguments` for tool calls that take no
+/// parameters. That is not valid JSON, so it is normalized to an empty JSON
+/// object both when validating and when emitting the merged tool call.
+/// Genuinely truncated JSON such as `{"path":` is left untouched so it still
+/// fails closed.
+fn normalize_arguments(arguments: &str) -> &str {
+    if arguments.trim().is_empty() {
+        "{}"
+    } else {
+        arguments
+    }
+}
+
 impl PartialToolCall {
     fn finish(self) -> ToolCall {
+        let arguments = normalize_arguments(&self.arguments).to_string();
         ToolCall {
             id: self.id,
             kind: if self.kind.is_empty() {
@@ -394,7 +411,7 @@ impl PartialToolCall {
             },
             function: crate::wire::FunctionCall {
                 name: self.name,
-                arguments: self.arguments,
+                arguments,
             },
             thought_signature: None,
         }
@@ -508,7 +525,11 @@ impl ChunkMerger {
                             "SSE stream left a tool call without an id or name".to_string(),
                         ));
                     }
-                    if serde_json::from_str::<serde_json::Value>(&partial_call.arguments).is_err() {
+                    if serde_json::from_str::<serde_json::Value>(normalize_arguments(
+                        &partial_call.arguments,
+                    ))
+                    .is_err()
+                    {
                         return Err(ProviderError::InvalidResponse(
                             "SSE tool call arguments are incomplete or invalid JSON".to_string(),
                         ));
@@ -834,6 +855,41 @@ mod tests {
             merge_sse_chat(incomplete_tool),
             Err(ProviderError::InvalidResponse(_))
         ));
+    }
+
+    #[test]
+    fn empty_and_whitespace_tool_call_arguments_normalize_to_empty_json_object() {
+        // OpenAI-compatible providers such as vultr/qwen3.8-flash-next:free
+        // emit "" or whitespace for zero-argument tool calls; both must merge
+        // into a usable "{}" argument payload instead of failing the stream.
+        for arguments in ["", "  "] {
+            let body = format!(
+                "data: {{\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"current_time\",\"arguments\":\"{arguments}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let response = merge_sse_chat(&body).expect("zero-argument tool call merges cleanly");
+            let message = response.assistant_message().expect("assistant");
+            assert_eq!(message.tool_calls.len(), 1);
+            assert_eq!(message.tool_calls[0].id, "call_1");
+            assert_eq!(message.tool_calls[0].function.name, "current_time");
+            assert_eq!(message.tool_calls[0].function.arguments, "{}");
+            assert_eq!(
+                message.tool_calls[0].arguments_json().expect("args"),
+                serde_json::json!({})
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_tool_call_arguments_still_fail_closed() {
+        // Normalizing empty arguments must not weaken validation: genuinely
+        // truncated JSON still returns ProviderError::InvalidResponse.
+        let body = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let error = merge_sse_chat(body).expect_err("truncated arguments");
+        assert!(matches!(error, ProviderError::InvalidResponse(_)));
+        assert!(format!("{error}").contains("incomplete or invalid JSON"));
     }
 
     #[test]
