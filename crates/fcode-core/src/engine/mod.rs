@@ -387,6 +387,11 @@ impl PromptTicket {
     pub fn set_max_session_cost_usd(&mut self, value: f64) {
         self.max_session_cost_usd = Some(value);
     }
+    /// Whether cancellation was requested before this ticket started running.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.gate.is_cancelled()
+    }
     /// Override the working directory used to discover repository instructions
     /// for this turn. The session workspace remains the discovery root, so
     /// instructions are loaded from the workspace root down to this directory.

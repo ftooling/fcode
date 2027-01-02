@@ -176,6 +176,23 @@ pub struct PromptBody {
     pub enqueue: Option<bool>,
 }
 
+/// Compaction lifecycle request body.
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct CompactBody {
+    /// Number of local transcript messages the client will drop.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub dropped_messages: Option<u32>,
+    /// Number of local transcript messages the client will keep.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub retained_messages: Option<u32>,
+    /// Human-readable trigger reason, usually `manual` or `auto`.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub reason: Option<String>,
+}
+
 /// Cancel request body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CancelBody {
@@ -359,6 +376,7 @@ fn api_router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/sessions/{id}/events", get(session_events))
         .route("/api/v1/sessions/{id}/spend", get(session_spend))
         .route("/api/v1/sessions/{id}/prompt", post(submit_prompt))
+        .route("/api/v1/sessions/{id}/compact", post(compact_session))
         .route("/api/v1/sessions/{id}/turn", get(session_turn_status))
         .route("/api/v1/sessions/{id}/cancel", post(cancel_turn))
         .route("/api/v1/sessions/{id}/approvals", post(resolve_approval))
@@ -737,6 +755,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         session_events,
         session_spend,
         submit_prompt,
+        compact_session,
         session_turn_status,
         cancel_turn,
         resolve_approval,
@@ -758,6 +777,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         CreateSessionBody,
         PromptBody,
         PromptImageBody,
+        CompactBody,
         CancelBody,
         ApprovalBody,
         EndBody,
@@ -1196,6 +1216,14 @@ async fn create_session(
             }
         }
     }
+    let session_start_report = crate::hooks::dispatch_session_start_for_session(
+        &state,
+        session_id,
+        surface,
+        vertical_activation.clone(),
+    )
+    .await;
+    let mut prompt_hooks: Option<Value> = None;
     let turn_id = if let Some(prompt) = body.prompt {
         let result = match crate::turns::run_or_accept(
             &state,
@@ -1242,6 +1270,7 @@ async fn create_session(
                 return Err((status, Json(body)));
             }
         };
+        prompt_hooks = result.get("hooks").cloned();
         result["turnId"]
             .as_str()
             .and_then(|value| TurnId::from_str(value).ok())
@@ -1262,6 +1291,16 @@ async fn create_session(
             json!({ "app_mode": "daemon", "surface": surface }),
         ));
     }
+    let mut hooks = serde_json::Map::new();
+    hooks.insert(
+        "session_start".to_string(),
+        serde_json::to_value(&session_start_report).unwrap_or(Value::Null),
+    );
+    if let Some(Value::Object(prompt_map)) = prompt_hooks
+        && let Some(report) = prompt_map.get("prompt_sent")
+    {
+        hooks.insert("prompt_sent".to_string(), report.clone());
+    }
     Ok(Json(json!({
         "session": summary,
         "turnId": turn_id,
@@ -1270,6 +1309,7 @@ async fn create_session(
         "worktree": created_worktree
             .as_ref()
             .map(crate::worktree_api::worktree_json),
+        "hooks": Value::Object(hooks),
     })))
 }
 
@@ -1401,6 +1441,86 @@ async fn submit_prompt(
     .await
     .map_err(|error| api_error(&error))?;
     Ok(Json(value))
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/compact", request_body = CompactBody, responses((status = 200, description = "Compaction lifecycle hooks dispatched")))]
+async fn compact_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<CompactBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let snapshot = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?;
+    let summary = &snapshot.summary;
+    let dropped = body.dropped_messages.unwrap_or(0);
+    let retained = body.retained_messages.unwrap_or(0);
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("manual");
+    let workspace = crate::hooks::hook_workspace(&summary.cwd);
+    let base_fields = |phase: &str| {
+        json!({
+            "session_id": id.to_string(),
+            "cwd": summary.cwd,
+            "model": summary.model,
+            "title": summary.title,
+            "event_count": snapshot.events.len(),
+            "last_seq": snapshot.events.last().map(|event| event.seq),
+            "dropped_messages": dropped,
+            "retained_messages": retained,
+            "reason": reason,
+            "phase": phase,
+        })
+    };
+    let before = crate::hooks::dispatch_state_hooks(
+        &state,
+        "before_compaction",
+        crate::hooks::event_payload("before_compaction", base_fields("before")),
+        &workspace,
+    )
+    .await;
+    if before.blocked {
+        let message = before
+            .block_message()
+            .unwrap_or_else(|| format!("compaction blocked by plugin hook: {}", before.event));
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                code: "hook_blocked".into(),
+                message,
+                retryable: false,
+                details: Some(Box::new(json!({
+                    "hooks": { "before_compaction": before },
+                }))),
+            }),
+        ));
+    }
+    let after = crate::hooks::dispatch_state_hooks(
+        &state,
+        "after_compaction",
+        crate::hooks::event_payload("after_compaction", base_fields("after")),
+        &workspace,
+    )
+    .await;
+    let visible_messages: Vec<String> = before
+        .visible_messages()
+        .into_iter()
+        .chain(after.visible_messages())
+        .collect();
+    Ok(Json(json!({
+        "compacted": true,
+        "hooks": {
+            "before_compaction": before,
+            "after_compaction": after,
+        },
+        "visible_messages": visible_messages,
+    })))
 }
 
 #[utoipa::path(get, path = "/api/v1/sessions/{id}/turn", responses((status = 200, description = "Turn status")))]
@@ -1874,11 +1994,17 @@ async fn handoff_session(
     }
     let effective_env = state.environments.for_session(child_id);
     let remote_workspace = effective_env != crate::environments::DEFAULT_ENVIRONMENT_ID;
+    let session_start =
+        crate::hooks::dispatch_session_start_for_session(&state, child_id, "tui_handoff", None)
+            .await;
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
         "handoff_summary": summary,
         "remote_workspace": remote_workspace,
+        "hooks": {
+            "session_start": session_start,
+        },
     })))
 }
 
@@ -3077,6 +3203,131 @@ mod tests {
         std::fs::write(root.join("README.md"), "seed\n").expect("seed");
         git_in(root, &["add", "README.md"]);
         git_in(root, &["commit", "-q", "-m", "initial"]);
+    }
+
+    fn install_session_start_hook(state: &DaemonState, stdout_prefix: &str) {
+        // Windows has no stock `sh`, and a first launch of the AppContainer
+        // sandbox helper for a fresh temp workspace can spend longer granting
+        // read-only toolchain roots than the 5s hook budget allows. Exercise
+        // the same HTTP report wiring there with a declarative hook; Unix
+        // keeps the executable-hook path that captures stdout.
+        #[cfg(windows)]
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+message = "{stdout_prefix} session_start"
+"#
+        );
+        #[cfg(not(windows))]
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "session-start"
+event = "session_start"
+action = "warn"
+executable = "sh"
+args = ["-c", "printf \"{stdout_prefix} %s\" \"$FCODE_HOOK_EVENT\""]
+timeout_ms = 5000
+"#
+        );
+        let manifest = fcode_plugin::parse_manifest(&manifest_text).expect("hook manifest");
+        let mut runtime = state.plugins.write().expect("plugins lock");
+        runtime.register(
+            manifest,
+            std::path::PathBuf::from("/plugins/hooks-demo"),
+            "test",
+            true,
+        );
+        runtime.start_all().expect("start hook plugin");
+    }
+
+    #[tokio::test]
+    async fn create_session_returns_session_start_hook_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        install_session_start_hook(&state, "session");
+
+        let app = router(state);
+        let response = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "hooked",
+            })),
+        )
+        .await;
+
+        let session_start = &response["hooks"]["session_start"];
+        assert_eq!(session_start["event"], "session_start");
+        assert_eq!(session_start["blocked"], false);
+        assert_eq!(session_start["results"][0]["ok"], true);
+        assert_eq!(session_start["results"][0]["plugin"], "hooks-demo");
+        assert!(
+            session_start["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("session session_start")),
+            "unexpected hook report: {session_start}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_dispatches_session_start_hook_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        install_session_start_hook(&state, "handoff");
+
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "parent",
+            })),
+        )
+        .await;
+        let parent = created["session"]["id"].as_str().expect("parent id");
+
+        let handoff = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{parent}/handoff"),
+            Some(json!({ "title": "child-handoff" })),
+        )
+        .await;
+
+        let session_start = &handoff["hooks"]["session_start"];
+        assert_eq!(session_start["event"], "session_start");
+        assert_eq!(session_start["blocked"], false);
+        assert_eq!(session_start["results"][0]["plugin"], "hooks-demo");
+        assert!(
+            session_start["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("handoff session_start")),
+            "unexpected hook report: {session_start}"
+        );
     }
 
     #[tokio::test]

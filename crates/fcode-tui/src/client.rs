@@ -387,11 +387,15 @@ impl DaemonClient {
         permission: &str,
         current: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.ensure_session_with_environment(cwd, model, title, permission, current, None)
-            .await
+        let (session, _notices) = self
+            .ensure_session_with_environment(cwd, model, title, permission, current, None)
+            .await?;
+        Ok(session)
     }
 
     /// Resolve a live session lazily and bind a new session to `environment`.
+    ///
+    /// Returns the session ID and any visible `session_start` hook notices.
     pub async fn ensure_session_with_environment(
         &self,
         cwd: &str,
@@ -400,9 +404,9 @@ impl DaemonClient {
         permission: &str,
         current: Option<&str>,
         environment: Option<&str>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, Vec<String>), String> {
         if let Some(session) = current {
-            return Ok(Some(session.to_string()));
+            return Ok((Some(session.to_string()), Vec::new()));
         }
         let created = self
             .create_session_with_environment(cwd, model, title, permission, environment)
@@ -411,7 +415,21 @@ impl DaemonClient {
             .as_str()
             .ok_or("daemon did not return a session id")?
             .to_string();
-        Ok(Some(session))
+        let notices = hook_notices(
+            created
+                .get("hooks")
+                .and_then(|hooks| hooks.get("session_start")),
+        );
+        Ok((Some(session), notices))
+    }
+
+    /// Dispatch compaction lifecycle hooks for a session.
+    pub async fn compact_session(&self, session: &str, body: Value) -> Result<Value, String> {
+        self.post(
+            &format!("/api/v1/sessions/{}/compact", path_segment(session)?),
+            body,
+        )
+        .await
     }
 
     /// Submit a prompt and wait for the turn outcome.
@@ -924,8 +942,64 @@ pub enum UiEvent {
         /// Final prompt text including attached file context.
         text: String,
     },
+    /// Manual compaction hook request finished.
+    CompactDone {
+        /// Session the request belonged to.
+        session: String,
+        /// Selection generation when the request started.
+        generation: u64,
+        /// Local messages dropped on success.
+        dropped: usize,
+        /// Local messages retained on success.
+        retained: usize,
+        /// Visible hook notices on success, or the daemon error.
+        result: Result<Vec<String>, String>,
+    },
+    /// Visible lifecycle hook notices for the active session.
+    HookNotices {
+        /// Session the notices belong to.
+        session: String,
+        /// Visible hook messages.
+        notices: Vec<String>,
+    },
     /// Fatal poller error.
     Error(String),
+}
+
+/// Visible hook messages extracted from a hook report JSON object.
+///
+/// Supports both the compact response shape (`visible_messages: [...]`) and the
+/// real `HookDispatchReport` wire shape (`results[].{plugin,hook,message}`).
+#[must_use]
+pub fn hook_notices(report: Option<&Value>) -> Vec<String> {
+    let Some(report) = report else {
+        return Vec::new();
+    };
+    if let Some(messages) = report.get("visible_messages").and_then(Value::as_array) {
+        return messages
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    report
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|result| {
+            let message = result.get("message")?.as_str()?;
+            let plugin = result
+                .get("plugin")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let hook = result
+                .get("hook")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            Some(format!("[hook:{plugin}/{hook}] {message}"))
+        })
+        .collect()
 }
 
 /// Outcome of delivering one UI event.
@@ -1226,6 +1300,21 @@ pub async fn submit_prompt(
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| stop.to_string());
+            let notices = hook_notices(
+                outcome
+                    .get("hooks")
+                    .and_then(|hooks| hooks.get("prompt_sent")),
+            );
+            if !notices.is_empty() {
+                let _ = push_event(
+                    &tx,
+                    UiEvent::HookNotices {
+                        session: session.clone(),
+                        notices,
+                    },
+                )
+                .await;
+            }
             push_event(
                 &tx,
                 UiEvent::PromptDone {
@@ -1582,6 +1671,84 @@ mod v105_tests {
             "daemon HTTP 502: model backend failed: provider returned HTTP 404"
         );
         assert_eq!(message.matches("model backend failed:").count(), 1);
+    }
+
+    #[test]
+    fn hook_notices_extract_visible_messages() {
+        // Compact endpoint returns top-level visible_messages.
+        let compact_report = json!({
+            "visible_messages": [
+                "[hook:demo/a] warning on prompt_sent: watch out",
+                "[hook:demo/b] failed on prompt_sent (timed_out): boom"
+            ]
+        });
+        assert_eq!(
+            hook_notices(Some(&compact_report)),
+            vec![
+                "[hook:demo/a] warning on prompt_sent: watch out".to_string(),
+                "[hook:demo/b] failed on prompt_sent (timed_out): boom".to_string(),
+            ]
+        );
+
+        // Session/prompt hook responses embed the real HookDispatchReport shape.
+        let real_report = fcode_plugin::HookDispatchReport {
+            event: "prompt_sent".to_string(),
+            blocked: false,
+            results: vec![
+                fcode_plugin::HookResult {
+                    plugin: "demo".to_string(),
+                    hook: "a".to_string(),
+                    event: "prompt_sent".to_string(),
+                    action: "warn".to_string(),
+                    status: fcode_plugin::HookOutcomeKind::Failed,
+                    ok: false,
+                    blocked: false,
+                    exit_code: Some(2),
+                    message: Some("warning on prompt_sent: watch out".to_string()),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+                fcode_plugin::HookResult {
+                    plugin: "demo".to_string(),
+                    hook: "b".to_string(),
+                    event: "prompt_sent".to_string(),
+                    action: "observe".to_string(),
+                    status: fcode_plugin::HookOutcomeKind::TimedOut,
+                    ok: false,
+                    blocked: false,
+                    exit_code: None,
+                    message: Some("failed on prompt_sent (timed_out): boom".to_string()),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 5,
+                },
+                fcode_plugin::HookResult {
+                    plugin: "demo".to_string(),
+                    hook: "silent".to_string(),
+                    event: "prompt_sent".to_string(),
+                    action: "observe".to_string(),
+                    status: fcode_plugin::HookOutcomeKind::Ok,
+                    ok: true,
+                    blocked: false,
+                    exit_code: Some(0),
+                    message: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+            ],
+        };
+        let serialized = serde_json::to_value(&real_report).expect("serialize hook report");
+        assert!(serialized.get("visible_messages").is_none());
+        assert_eq!(
+            hook_notices(Some(&serialized)),
+            vec![
+                "[hook:demo/a] warning on prompt_sent: watch out".to_string(),
+                "[hook:demo/b] failed on prompt_sent (timed_out): boom".to_string(),
+            ]
+        );
+        assert!(hook_notices(None).is_empty());
     }
 
     #[test]

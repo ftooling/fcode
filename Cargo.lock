@@ -1089,6 +1089,7 @@ dependencies = [
  "dunce",
  "fcode-brand",
  "fcode-mcp",
+ "fcode-plugin",
  "fcode-protocol",
  "fcode-provider",
  "jiff 1.1.1",

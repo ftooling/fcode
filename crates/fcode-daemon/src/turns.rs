@@ -12,10 +12,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fcode_core::{CoreError, PromptImage, PromptOptions, PromptTicket, TurnOutcome, TurnStop};
+use fcode_core::{
+    CoreError, PromptImage, PromptOptions, PromptTicket, SessionEngine, TurnOutcome, TurnStop,
+};
 use fcode_protocol::{SessionId, TurnId};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 
 use crate::permission::PermissionMode;
@@ -52,8 +54,8 @@ const QUEUE_DEVICE_RECHECK_RETRY_MAX_MS: u64 = 2_000;
 
 #[derive(Clone)]
 struct QueuedPrompt {
-    text: String,
-    images: Vec<PromptImage>,
+    pub(crate) text: String,
+    pub(crate) images: Vec<PromptImage>,
     options: PromptOptions,
     policy: SessionPolicy,
     permission: PermissionMode,
@@ -84,6 +86,23 @@ pub struct TurnRuntime {
     queue_retries: Mutex<HashMap<SessionId, QueueRetryState>>,
 }
 
+pub struct ReservedPromptRequest {
+    text: String,
+    images: Vec<PromptImage>,
+    policy: SessionPolicy,
+    permission: PermissionMode,
+    provider: Option<String>,
+}
+
+struct ReservedTurnParts {
+    session_id: SessionId,
+    turn_id: TurnId,
+    generation: u64,
+    ticket: fcode_core::PromptTicket,
+    tx: watch::Sender<Option<Arc<TurnCompletion>>>,
+    rx: watch::Receiver<Option<Arc<TurnCompletion>>>,
+}
+
 impl std::fmt::Debug for TurnRuntime {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let active = self.active.lock().map(|guard| guard.len()).unwrap_or(0);
@@ -91,6 +110,100 @@ impl std::fmt::Debug for TurnRuntime {
             .debug_struct("TurnRuntime")
             .field("active", &active)
             .finish()
+    }
+}
+
+/// Reserved turn admission state held while prompt hooks run.
+pub struct ReservedTurn {
+    turns: Arc<TurnRuntime>,
+    session_id: SessionId,
+    turn_id: TurnId,
+    generation: u64,
+    ticket: Option<fcode_core::PromptTicket>,
+    tx: Option<watch::Sender<Option<Arc<TurnCompletion>>>>,
+    rx: watch::Receiver<Option<Arc<TurnCompletion>>>,
+    finished: bool,
+}
+
+impl ReservedTurn {
+    #[must_use]
+    pub fn turn_id(&self) -> TurnId {
+        self.turn_id
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.ticket.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    /// Record a final completion, publish it to waiters, and release the
+    /// queue gate for this reservation.
+    fn complete(mut self, completion: TurnCompletion) {
+        let completion = Arc::new(completion);
+        self.turns
+            .record_completion(self.session_id, self.turn_id, Arc::clone(&completion));
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(completion));
+        }
+        self.turns
+            .finish_turn_gate(self.session_id, self.turn_id, self.generation, false, None);
+        self.finished = true;
+    }
+
+    fn finish_cancelled(self, engine: &SessionEngine) -> TurnId {
+        let turn_id = self.turn_id;
+        let session_id = self.session_id;
+        // Journal and publish the cancellation through the engine before
+        // completing the reservation, so the transcript note and other live
+        // clients see it the same way as an engine-owned cancellation.
+        let completion = match engine.finalize_cancelled_reservation(session_id, turn_id) {
+            Ok(()) => Ok(TurnOutcome {
+                turn_id,
+                stop: TurnStop::Cancelled,
+                assistant_text: None,
+                pause_reason: None,
+                step_limit: None,
+                step_count: 0,
+                attempts: 0,
+                usage: None,
+                verification_status: fcode_protocol::VerificationStatus::NotChecked,
+                verification_checks: Vec::new(),
+            }),
+            Err(error) => Err(Arc::new(error)),
+        };
+        self.complete(completion);
+        turn_id
+    }
+
+    fn into_parts(mut self) -> ReservedTurnParts {
+        self.finished = true;
+        let tx = self.tx.take().expect("reserved turn sender");
+        ReservedTurnParts {
+            session_id: self.session_id,
+            turn_id: self.turn_id,
+            generation: self.generation,
+            ticket: self.ticket.take().expect("reserved turn ticket"),
+            tx,
+            rx: self.rx.clone(),
+        }
+    }
+}
+
+impl Drop for ReservedTurn {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let completion: TurnCompletion = Err(Arc::new(CoreError::SessionBusy(self.session_id)));
+        let completion = Arc::new(completion);
+        self.turns
+            .record_completion(self.session_id, self.turn_id, Arc::clone(&completion));
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(completion));
+        }
+        self.turns
+            .finish_turn_gate(self.session_id, self.turn_id, self.generation, false, None);
+        self.finished = true;
     }
 }
 
@@ -558,12 +671,44 @@ impl TurnRuntime {
         provider: Option<String>,
         initiator: Option<String>,
     ) -> Result<TurnWaiter, CoreError> {
+        let reserved = self.reserve_turn(
+            state, session_id, turn_id, &text, &images, &options, initiator,
+        )?;
+        Ok(self.spawn_reserved_turn(
+            state,
+            reserved,
+            ReservedPromptRequest {
+                text,
+                images,
+                policy,
+                permission,
+                provider,
+            },
+        ))
+    }
+
+    /// Reserve a turn slot and engine admission before any prompt hooks run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] from prompt validation/reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_turn(
+        self: &Arc<Self>,
+        state: &Arc<DaemonState>,
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: &str,
+        images: &[PromptImage],
+        options: &PromptOptions,
+        initiator: Option<String>,
+    ) -> Result<ReservedTurn, CoreError> {
         state.ensure_prompt_environment_ready(session_id)?;
-        fcode_core::validate_images(&images)?;
+        fcode_core::validate_images(images)?;
         let mut ticket = state
             .engine
-            .begin_prompt_with_images(session_id, turn_id, &text, &images)?;
-        apply_prompt_options(&mut ticket, &options)?;
+            .begin_prompt_with_images(session_id, turn_id, text, images)?;
+        apply_prompt_options(&mut ticket, options)?;
         if let Some(working_dir) = state.session_instruction_working_dir(session_id) {
             ticket.set_instruction_working_dir(working_dir);
         }
@@ -586,6 +731,37 @@ impl TurnRuntime {
                 },
             );
         }
+        Ok(ReservedTurn {
+            turns: Arc::clone(self),
+            session_id,
+            turn_id,
+            generation,
+            ticket: Some(ticket),
+            tx: Some(tx),
+            rx,
+            finished: false,
+        })
+    }
+
+    /// Spawn a previously reserved turn.
+    pub fn spawn_reserved_turn(
+        self: &Arc<Self>,
+        state: &Arc<DaemonState>,
+        reserved: ReservedTurn,
+        request: ReservedPromptRequest,
+    ) -> TurnWaiter {
+        let parts = reserved.into_parts();
+        let session_id = parts.session_id;
+        let turn_id = parts.turn_id;
+        let generation = parts.generation;
+        let ticket = parts.ticket;
+        let tx = parts.tx;
+        let rx = parts.rx;
+        let text = request.text;
+        let images = request.images;
+        let policy = request.policy;
+        let permission = request.permission;
+        let provider = request.provider;
         let engine = state.engine.clone();
         let turns = Arc::clone(self);
         let drain_state = Arc::clone(state);
@@ -649,7 +825,7 @@ impl TurnRuntime {
                 handle.abort = Some(abort);
             }
         }
-        Ok(TurnWaiter { turn_id, rx })
+        TurnWaiter { turn_id, rx }
     }
 }
 
@@ -815,24 +991,21 @@ pub async fn run_or_accept(
     let turn_id = TurnId::new();
     let policy = state.policies.get(session_id);
     let permission = state.permissions.mode(session_id);
-    let provider = state
-        .engine
-        .snapshot(session_id)
-        .ok()
+    let snapshot = state.engine.snapshot(session_id).ok();
+    let provider = snapshot
+        .as_ref()
         .and_then(|snapshot| snapshot.summary.model.split('/').next().map(str::to_string));
-    let waiter = match state.turns.spawn_turn(
+
+    let reserved = match state.turns.reserve_turn(
         state,
         session_id,
         turn_id,
-        text.clone(),
-        images.clone(),
-        options.clone(),
-        policy.clone(),
-        permission,
-        provider.clone(),
+        &text,
+        &images,
+        &options,
         initiator.clone(),
     ) {
-        Ok(waiter) => waiter,
+        Ok(reserved) => reserved,
         Err(CoreError::SessionBusy(session)) if enqueue => {
             let position = state.turns.queue_prompt(
                 session, text, images, options, policy, permission, provider, initiator,
@@ -847,18 +1020,122 @@ pub async fn run_or_accept(
         }
         Err(error) => return Err(Arc::new(error)),
     };
+
+    // Ownership of the reservation moves into a daemon-owned task before the
+    // first `prompt_sent` hook await. A disconnecting HTTP client drops only
+    // this handler future and its oneshot receiver, so an admitted prompt is
+    // never silently discarded and the session queue gate is never left
+    // paused as `SessionBusy`.
+    let (tx, rx) = oneshot::channel();
+    let task_state = Arc::clone(state);
+    tokio::spawn(async move {
+        let outcome = complete_reserved_prompt(
+            &task_state,
+            reserved,
+            session_id,
+            text,
+            images,
+            policy,
+            permission,
+            provider,
+            async_requested,
+        )
+        .await;
+        let _ = tx.send(outcome);
+    });
+    rx.await
+        .map_err(|_| Arc::new(CoreError::backend("prompt task ended without an outcome")))
+        .and_then(|outcome| outcome)
+}
+
+/// Dispatch the `prompt_sent` hooks for a reserved turn and run (or finish)
+/// the turn. This runs inside a daemon-owned task, so the reservation and the
+/// admitted prompt survive the caller being cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn complete_reserved_prompt(
+    state: &Arc<DaemonState>,
+    reserved: ReservedTurn,
+    session_id: SessionId,
+    text: String,
+    images: Vec<PromptImage>,
+    policy: SessionPolicy,
+    permission: PermissionMode,
+    provider: Option<String>,
+    async_requested: bool,
+) -> Result<Value, Arc<CoreError>> {
+    let mut prompt_hook_report = None;
+    if let Ok(snapshot) = state.engine.snapshot(session_id) {
+        let summary = &snapshot.summary;
+        let text_chars = text.chars().count();
+        let payload = crate::hooks::event_payload(
+            "prompt_sent",
+            json!({
+                "session_id": session_id.to_string(),
+                "cwd": summary.cwd,
+                "model": summary.model,
+                "title": summary.title,
+                "turn_id": reserved.turn_id().to_string(),
+                "text": crate::hooks::bound_hook_text(
+                    &text,
+                    crate::hooks::MAX_HOOK_PROMPT_TEXT_CHARS,
+                ),
+                "text_truncated": text_chars > crate::hooks::MAX_HOOK_PROMPT_TEXT_CHARS,
+                "image_count": images.len(),
+            }),
+        );
+        prompt_hook_report = Some(
+            crate::hooks::dispatch_state_hooks(
+                state,
+                "prompt_sent",
+                payload,
+                &crate::hooks::hook_workspace(&summary.cwd),
+            )
+            .await,
+        );
+    }
+    let attach_hooks = |mut value: Value| -> Value {
+        if let Some(report) = &prompt_hook_report {
+            value["hooks"] = json!({ "prompt_sent": report });
+        }
+        value
+    };
+
+    if reserved.is_cancelled() {
+        let turn_id = reserved.finish_cancelled(&state.engine);
+        return Ok(attach_hooks(json!({
+            "turnId": turn_id,
+            "stop": "cancelled",
+            "pauseReason": Value::Null,
+            "stepLimit": Value::Null,
+            "assistantText": Value::Null,
+            "stepCount": 0,
+            "usage": Value::Null,
+        })));
+    }
+
+    let waiter = state.turns.spawn_reserved_turn(
+        state,
+        reserved,
+        ReservedPromptRequest {
+            text,
+            images,
+            policy,
+            permission,
+            provider,
+        },
+    );
     if async_requested {
-        return Ok(json!({
+        return Ok(attach_hooks(json!({
             "accepted": true,
             "async": true,
             "turnId": waiter.turn_id(),
             "status": "running",
-        }));
+        })));
     }
-    match waiter.wait().await {
-        Ok(outcome) => Ok(outcome_json(&outcome)),
-        Err(error) => Err(error),
-    }
+    waiter
+        .wait()
+        .await
+        .map(|outcome| attach_hooks(outcome_json(&outcome)))
 }
 
 #[cfg(test)]

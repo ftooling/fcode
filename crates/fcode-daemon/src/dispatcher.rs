@@ -1954,6 +1954,49 @@ impl ToolDispatcher for WorkspaceDispatcher {
         // undo or concurrent session cannot rewrite the file while diagnostics
         // are collected.
         drop(mutation_guard);
+        if result.is_ok()
+            && matches!(
+                invocation.tool.as_str(),
+                "edit_file" | "write_file" | "delete_file"
+            )
+            && let Some(plugins) = &self.plugins
+        {
+            let operation = match invocation.tool.as_str() {
+                "edit_file" => "edited",
+                "write_file" => "written",
+                _ => "deleted",
+            };
+            let path = invocation
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let payload = crate::hooks::event_payload(
+                "file_changed",
+                serde_json::json!({
+                    "session_id": invocation.session_id.to_string(),
+                    "cwd": policy.root().display().to_string(),
+                    "tool": invocation.tool,
+                    "operation": operation,
+                    "path": path,
+                    "turn_id": invocation.turn_id.to_string(),
+                    "call_id": invocation.call_id.to_string(),
+                }),
+            );
+            let report = crate::hooks::dispatch_plugin_hooks(
+                plugins,
+                "file_changed",
+                payload,
+                policy.root(),
+            )
+            .await;
+            let messages = report.visible_messages();
+            if !messages.is_empty()
+                && let Ok(output) = &mut result
+            {
+                append_bounded(output, &format!("\n{}", messages.join("\n")));
+            }
+        }
         let mut post_note: Option<String> = None;
         if let Some(plugins) = &self.plugins {
             let output_for_middleware = match &result {

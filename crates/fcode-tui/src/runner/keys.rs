@@ -866,6 +866,11 @@ pub(super) fn enter_workspace(
         .as_str()
         .ok_or("daemon did not return a session id")?
         .to_string();
+    let notices = client::hook_notices(
+        created
+            .get("hooks")
+            .and_then(|hooks| hooks.get("session_start")),
+    );
     state.workspace = cwd.display().to_string();
     state.branch = detect_branch(&cwd);
     state.title = "new session".to_string();
@@ -875,11 +880,23 @@ pub(super) fn enter_workspace(
     if let Ok(mut active) = active_session.lock() {
         *active = Some(session);
     }
+    for notice in &notices {
+        state.push_system(notice.clone());
+    }
     state.close_mode();
-    state.set_status(format!(
-        "workspace opened · {}",
-        fcode_protocol::normalize_display_path(&cwd.display().to_string())
-    ));
+    let status = if notices.is_empty() {
+        format!(
+            "workspace opened · {}",
+            fcode_protocol::normalize_display_path(&cwd.display().to_string())
+        )
+    } else {
+        format!(
+            "workspace opened · {} · {} hook notice(s)",
+            fcode_protocol::normalize_display_path(&cwd.display().to_string()),
+            notices.len()
+        )
+    };
+    state.set_status(status);
     let _ = tx;
     Ok(())
 }
