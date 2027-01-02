@@ -7364,7 +7364,7 @@ message = "blocked by policy"
             let link = cargo_home.join(relative);
             let target = real_cargo.join(relative);
             let meta = std::fs::symlink_metadata(&link).expect("junction metadata");
-            assert!(meta.is_dir(), "{relative} must be a directory");
+            assert!(link.is_dir(), "{relative} must resolve to a directory");
             assert!(
                 meta.file_type().is_symlink(),
                 "{relative} must be a reparse point junction"
