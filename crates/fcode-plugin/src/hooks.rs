@@ -750,6 +750,10 @@ fn sandboxed_hook_command(
     command
         .arg("sandbox-exec")
         .arg("--no-network")
+        // `--quiet` keeps the helper's startup diagnostic out of the hook's
+        // captured stderr, so a silent failing hook reports its own exit
+        // reason instead of `fcode sandbox: <kind>`.
+        .arg("--quiet")
         .arg(workspace)
         .arg("--")
         .arg(executable)
@@ -1166,6 +1170,43 @@ mod tests {
         }
     }
 
+    /// Install a stand-in helper that reproduces the real helper's startup
+    /// diagnostic (`fcode sandbox: <kind>` on stderr) whenever `--quiet` is
+    /// missing, so tests can prove lifecycle hooks keep a clean stderr.
+    #[cfg(unix)]
+    fn install_bannering_sandbox_helper_script() -> SandboxHelperGuard {
+        let guard = install_sandbox_helper_script();
+        let helper = guard._dir.path().join("fcode-sandbox-helper.sh");
+        std::fs::write(
+            &helper,
+            concat!(
+                "#!/bin/sh\n",
+                "quiet=0\n",
+                "for arg in \"$@\"; do\n",
+                "  if [ \"$arg\" = \"--quiet\" ]; then quiet=1; fi\n",
+                "done\n",
+                "while [ \"$#\" -gt 0 ]; do\n",
+                "  if [ \"$1\" = \"--\" ]; then\n",
+                "    shift\n",
+                "    if [ \"$quiet\" -eq 0 ]; then\n",
+                "      echo \"fcode sandbox: Landlock\" >&2\n",
+                "    fi\n",
+                "    exec /usr/bin/env -i ",
+                "PATH=\"$PATH\" HOME=\"$HOME\" ",
+                "FCODE_HOOK_EVENT=\"$FCODE_HOOK_EVENT\" ",
+                "FCODE_HOOK_PLUGIN=\"$FCODE_HOOK_PLUGIN\" ",
+                "FCODE_HOOK_NAME=\"$FCODE_HOOK_NAME\" \"$@\"\n",
+                "  fi\n",
+                "  shift\n",
+                "done\n",
+                "echo missing -- >&2\n",
+                "exit 127\n",
+            ),
+        )
+        .expect("rewrite helper with banner");
+        guard
+    }
+
     fn target(
         name: &str,
         event: &str,
@@ -1459,6 +1500,49 @@ mod tests {
             report.visible_messages()[0].contains("boom"),
             "{:?}",
             report.visible_messages()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_failing_hook_reports_its_own_reason_not_the_sandbox_banner() {
+        let _helper = install_bannering_sandbox_helper_script();
+        // The command built for a lifecycle hook must silence the helper.
+        let command =
+            sandboxed_hook_command("sh", &[], Path::new(".")).expect("sandboxed hook command");
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--quiet"), "{args:?}");
+
+        // A hook that exits non-zero without any output must report its own
+        // exit reason, not a `fcode sandbox: <kind>` diagnostic.
+        let report = run_lifecycle_hooks(
+            &[target(
+                "silent-fail",
+                "prompt_sent",
+                "observe",
+                Some("sh"),
+                &["-c", "exit 7"],
+                None,
+                &["hooks.lifecycle", "process"],
+            )],
+            "prompt_sent",
+            &json!({}),
+            Path::new("."),
+        );
+        assert_eq!(report.results[0].status, HookOutcomeKind::Failed);
+        assert_eq!(report.results[0].exit_code, Some(7));
+        assert_eq!(
+            report.results[0].message.as_deref(),
+            Some("hook exited with code 7"),
+            "the helper banner must not replace the hook's own failure reason"
+        );
+        assert!(
+            report.results[0].stderr.is_empty(),
+            "captured stderr stays clean: {:?}",
+            report.results[0].stderr
         );
     }
 
@@ -1809,11 +1893,50 @@ mod tests {
         );
     }
 
+    /// Resolve an installed `setsid(1)` for the escaped-descendant fixture.
+    ///
+    /// Stock macOS ships no `setsid`, so the fixture skips explicitly there
+    /// instead of failing on a command the host does not provide.
+    #[cfg(unix)]
+    fn installed_setsid() -> Option<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).find_map(|dir| {
+            let candidate = dir.join("setsid");
+            let metadata = candidate.metadata().ok()?;
+            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+        })
+    }
+
     #[cfg(unix)]
     #[test]
     fn escaped_descendant_holding_stdout_open_is_not_reported_as_ok() {
+        let Some(setsid) = installed_setsid() else {
+            eprintln!(
+                "skipping: no `setsid` on PATH; the escaped-descendant fixture \
+                 needs setsid(2) to detach a descendant from the hook group"
+            );
+            return;
+        };
         let _helper = install_sandbox_helper_script();
         let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("descendant.started");
+        // The detached descendant inherits stdout and writes the marker; the
+        // leader exits successfully only after the marker proves the
+        // descendant runs, so a broken fixture fails instead of passing on
+        // timing alone.
+        let script = format!(
+            "{setsid} sh -c 'printf started > \"$1\"; sleep 5' fixture \"{marker}\" \
+             </dev/null 2>/dev/null & \
+             attempt=0; \
+             while [ \"$attempt\" -lt 40 ]; do \
+               if [ -e \"{marker}\" ]; then exit 0; fi; \
+               sleep 0.05; attempt=$((attempt + 1)); \
+             done; \
+             exit 9",
+            setsid = setsid.display(),
+            marker = marker.display(),
+        );
         let report = run_lifecycle_hooks(
             &[LifecycleHookTarget {
                 plugin: "demo".to_string(),
@@ -1825,13 +1948,14 @@ mod tests {
                     executable: Some("sh".to_string()),
                     args: vec![
                         "-c".to_string(),
-                        // Leader exits immediately but an escaped descendant keeps
-                        // stdout pipe open, so output collection cannot complete.
-                        // Keep stdout inherited; detach into a new session so the
-                        // process-group kill cannot reap it.
-                        "setsid sh -c 'sleep 1' </dev/null 2>/dev/null & exit 0".to_string(),
+                        // Leader exits normally while an escaped descendant
+                        // keeps the stdout pipe open, so output collection
+                        // cannot complete. Keep stdout inherited; detach into
+                        // a new session so the process-group kill cannot reap
+                        // it.
+                        script,
                     ],
-                    timeout_ms: Some(2_000),
+                    timeout_ms: Some(5_000),
                 },
                 capabilities: vec!["hooks.lifecycle".to_string(), "process".to_string()],
             }],
@@ -1846,12 +1970,16 @@ mod tests {
             !result.ok,
             "incomplete stdout must not be reported as ok: {result:?}"
         );
-        assert_ne!(result.status, HookOutcomeKind::Ok, "{result:?}");
-        assert!(
-            matches!(
-                result.status,
-                HookOutcomeKind::TimedOut | HookOutcomeKind::Failed
-            ),
+        // The leader must have exited cleanly: only the descendant holding
+        // the pipe may turn that into a timeout, never a fixture failure.
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "the leader must exit 0 while the descendant holds stdout: {result:?}"
+        );
+        assert_eq!(
+            result.status,
+            HookOutcomeKind::TimedOut,
             "unexpected status: {:?}",
             result.status
         );

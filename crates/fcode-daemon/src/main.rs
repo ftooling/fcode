@@ -359,6 +359,7 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     let mut workspace = None;
     let mut extra_writable = Vec::new();
     let mut allow_network = true;
+    let mut quiet = false;
     let mut program = None;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
@@ -367,6 +368,10 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             break;
         } else if arg == "--no-network" {
             allow_network = false;
+        } else if arg == "--quiet" {
+            // Lifecycle hooks capture stderr for their own error reporting,
+            // so the startup diagnostic must not pollute it.
+            quiet = true;
         } else if arg == "--rw" {
             let Some(path) = args.next() else {
                 eprintln!("fcode-daemon sandbox-exec: --rw requires a path");
@@ -403,7 +408,11 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     {
         use std::os::unix::process::CommandExt;
         match fcode_tools::sandbox::apply(&policy) {
-            Ok(kind) => eprintln!("fcode sandbox: {kind:?}"),
+            Ok(kind) => {
+                if !quiet {
+                    eprintln!("fcode sandbox: {kind:?}");
+                }
+            }
             Err(error) => {
                 eprintln!("fcode-daemon sandbox-exec: {error}");
                 return std::process::ExitCode::from(126);
@@ -435,7 +444,9 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
                     return std::process::ExitCode::from(126);
                 }
             };
-        eprintln!("fcode sandbox: Seatbelt");
+        if !quiet {
+            eprintln!("fcode sandbox: Seatbelt");
+        }
         let error = command
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -467,7 +478,9 @@ fn sandbox_exec(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
             &[],
         ) {
             Ok(code) => {
-                eprintln!("fcode sandbox: AppContainer");
+                if !quiet {
+                    eprintln!("fcode sandbox: AppContainer");
+                }
                 std::process::exit(code);
             }
             Err(error) => {

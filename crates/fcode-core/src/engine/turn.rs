@@ -894,6 +894,23 @@ impl SessionEngine {
         }
     }
 
+    /// Finalize a turn that [`Self::begin_prompt`] reserved and that the
+    /// caller cancelled before its engine task started (for example while a
+    /// daemon `prompt_sent` hook ran). This appends and publishes the durable
+    /// `TurnCancelled` event like the in-run cancellation path, and infers no
+    /// partial output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal error; a terminal session finalizes as a no-op.
+    pub fn finalize_cancelled_reservation(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+    ) -> Result<(), CoreError> {
+        self.finalize_cancelled(session_id, turn_id, &TurnState::new())
+    }
+
     fn finalize_cancelled(
         &self,
         session_id: SessionId,

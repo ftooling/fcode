@@ -233,7 +233,8 @@ dispatches `prompt_sent`. Successful `edit_file`, `write_file`, and
 (used by TUI `/compact`) dispatches compaction hooks. Swarm sub-agent completion
 dispatches `subagent_end`. Background scheduler jobs, ACP sessions, and
 automation planner sessions do not dispatch lifecycle hooks. Matching events
-return or emit visible messages.
+return or emit visible messages; the IPC protocol has no hook report field, so
+an IPC dispatch records the report in the daemon log.
 
 ## Connectors
 

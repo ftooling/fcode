@@ -95,16 +95,21 @@ async fn handle_request(
                 match state.engine.begin_prompt(session_id, turn_id, &text) {
                     Ok(ticket) => {
                         let prompt_turn_id = ticket.turn_id();
-                        let _ = crate::hooks::dispatch_prompt_sent_for_session(
-                            state,
-                            session_id,
-                            prompt_turn_id,
-                            &text,
-                            0,
-                        )
-                        .await;
+                        // Hook dispatch and turn execution run in the daemon
+                        // task, in order, so the connection loop keeps
+                        // answering `CancelTurn`, `Ping`, and shutdown while a
+                        // slow `prompt_sent` hook executes.
+                        let hook_state = state.clone();
                         let engine = Arc::clone(&state.engine);
                         tokio::spawn(async move {
+                            let _ = crate::hooks::dispatch_prompt_sent_for_session(
+                                &hook_state,
+                                session_id,
+                                prompt_turn_id,
+                                &text,
+                                0,
+                            )
+                            .await;
                             if let Err(error) = engine.run_ticket(ticket, text).await {
                                 tracing::debug!(%error, "prompt turn failed");
                             }
@@ -513,6 +518,32 @@ mod tests {
         }
     }
 
+    struct CountingBackend {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelBackend for CountingBackend {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelReply, CoreError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ModelReply {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+            })
+        }
+
+        async fn step(&self, _request: ModelRequest) -> Result<ModelStep, CoreError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ModelStep {
+                text: "ok".to_string(),
+                reasoning: None,
+                usage: None,
+                calls: Vec::new(),
+            })
+        }
+    }
+
     /// Register a `hooks-demo` plugin whose `session_start` and `prompt_sent`
     /// hooks persist marker files inside the session workspace (the only
     /// directory the OS sandbox lets a hook write to).
@@ -724,12 +755,10 @@ timeout_ms = 5000
             },
         )
         .await;
-        let ack = read_frame(&mut reader).await;
-        match ack {
-            IpcFrame::Response {
-                response: ServerResponse::Ack { .. },
-                ..
-            } => {}
+        // The daemon interleaves journal event frames with responses, so the
+        // next frames may carry session traffic before the Ack arrives.
+        match read_response(&mut reader, std::time::Duration::from_secs(5)).await {
+            ServerResponse::Ack { .. } => {}
             other => panic!("expected Ack, got {other:?}"),
         }
 
@@ -739,6 +768,204 @@ timeout_ms = 5000
             Some("prompt_sent"),
             "expected prompt_sent hook marker to be written"
         );
+
+        shutdown.cancel();
+        drop(write_half);
+        let _ = handle.await;
+    }
+
+    /// Register a `hooks-demo` plugin whose `prompt_sent` hook announces it
+    /// started and then blocks until a release file appears.
+    fn install_slow_prompt_plugin(state: &DaemonState, workspace: &std::path::Path) {
+        let script = format!(
+            "printf %s started > {started}; while [ ! -e {release} ]; do sleep 0.05; done",
+            started = workspace.join("hook_started").display(),
+            release = workspace.join("release").display(),
+        );
+        let manifest_text = format!(
+            r#"name = "hooks-demo"
+version = "1.0.0"
+description = "slow lifecycle hook demo"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "prompt-sent"
+event = "prompt_sent"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+timeout_ms = 15000
+"#
+        );
+        let manifest = fcode_plugin::parse_manifest(&manifest_text).expect("slow hook manifest");
+        let mut runtime = state.plugins.write().expect("plugins lock");
+        runtime.register(manifest, PathBuf::from("/plugins/hooks-demo"), "test", true);
+        runtime.start_all().expect("start hook plugin");
+    }
+
+    /// Read frames until a response arrives, skipping event traffic, and fail
+    /// the test when the connection stays silent for too long.
+    async fn read_response(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        within: std::time::Duration,
+    ) -> ServerResponse {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no response frame within {within:?} of the request"
+            );
+            let frame = tokio::time::timeout(remaining, read_frame(reader))
+                .await
+                .unwrap_or_else(|_| panic!("no response frame within {within:?}"));
+            if let IpcFrame::Response { response, .. } = frame {
+                return response;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_prompt_hooks_do_not_stall_ipc_cancellation_and_ping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(CountingBackend {
+                calls: Arc::clone(&calls),
+            }),
+        )
+        .expect("open engine");
+        let state = DaemonState::new(engine);
+        install_slow_prompt_plugin(&state, workspace.path());
+
+        let (client, server) = UnixStream::pair().expect("pair");
+        let shutdown = CancellationToken::new();
+        let forced = CancellationToken::new();
+        let server_state = state.clone();
+        let handle = spawn_server(server, server_state, &shutdown, &forced);
+
+        let (read_half, mut write_half) = client.into_split();
+        let mut reader = BufReader::new(read_half);
+        hello(&mut reader, &mut write_half).await;
+
+        write_frame(
+            &mut write_half,
+            &IpcFrame::Request {
+                request_id: 2,
+                request: ClientRequest::StartSession {
+                    cwd: workspace.path().to_string_lossy().to_string(),
+                    model: "mock-provider/model".to_string(),
+                    title: Some("ipc-slow-hook".to_string()),
+                    prompt: None,
+                },
+            },
+        )
+        .await;
+        match read_response(&mut reader, std::time::Duration::from_secs(2)).await {
+            ServerResponse::SessionStarted { session_id, .. } => {
+                let turn_id = fcode_protocol::TurnId::new();
+                write_frame(
+                    &mut write_half,
+                    &IpcFrame::Request {
+                        request_id: 3,
+                        request: ClientRequest::SubmitPrompt {
+                            session_id,
+                            turn_id,
+                            text: "hello slow hook".to_string(),
+                        },
+                    },
+                )
+                .await;
+
+                // The acknowledgement must not wait for the hook: dispatch and
+                // the turn run in the daemon task.
+                match read_response(&mut reader, std::time::Duration::from_secs(2)).await {
+                    ServerResponse::Ack { .. } => {}
+                    other => panic!("expected Ack, got {other:?}"),
+                }
+
+                // Wait until the hook process is actually running.
+                let started = workspace.path().join("hook_started");
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !started.exists() {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "slow prompt hook did not start"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+
+                // While the hook is still running, the connection must answer
+                // control frames. Before the fix the read loop was parked in
+                // `handle_request` until the hook finished.
+                write_frame(
+                    &mut write_half,
+                    &IpcFrame::Request {
+                        request_id: 4,
+                        request: ClientRequest::Ping {
+                            nonce: Some("42".to_string()),
+                        },
+                    },
+                )
+                .await;
+                match read_response(&mut reader, std::time::Duration::from_secs(2)).await {
+                    ServerResponse::Pong { nonce } => {
+                        assert_eq!(nonce.as_deref(), Some("42"));
+                    }
+                    other => panic!("expected Pong, got {other:?}"),
+                }
+                write_frame(
+                    &mut write_half,
+                    &IpcFrame::Request {
+                        request_id: 5,
+                        request: ClientRequest::CancelTurn {
+                            session_id,
+                            turn_id,
+                        },
+                    },
+                )
+                .await;
+                match read_response(&mut reader, std::time::Duration::from_secs(2)).await {
+                    ServerResponse::Ack { seq, .. } => {
+                        assert!(seq.is_some(), "cancellation must reach the turn")
+                    }
+                    other => panic!("expected cancel Ack, got {other:?}"),
+                }
+
+                // Release the hook; the already-cancelled turn must finish
+                // without ever reaching the model backend.
+                std::fs::write(workspace.path().join("release"), b"go").expect("release hook");
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let events = state
+                        .engine
+                        .events(session_id, 0, 1024)
+                        .expect("journal events");
+                    if events.iter().any(|event| {
+                        matches!(
+                            &event.kind,
+                            fcode_protocol::SessionEventKind::TurnCancelled { turn_id: cancelled, .. }
+                                if *cancelled == turn_id
+                        )
+                    }) {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "turn never completed after the hook released"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "a cancelled turn must not reach the model backend"
+                );
+            }
+            other => panic!("expected SessionStarted, got {other:?}"),
+        }
 
         shutdown.cancel();
         drop(write_half);

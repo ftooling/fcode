@@ -378,6 +378,158 @@ args = ["-c", {script:?}]
             .expect("prompt result");
         assert_eq!(result["stop"], json!("cancelled"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // The cancelled reservation must persist a durable `turn_cancelled`
+        // event, so the TUI transcript note and other live clients behave the
+        // same as an engine-owned cancellation.
+        let turn_id = result["turnId"]
+            .as_str()
+            .expect("turn id")
+            .parse::<fcode_protocol::TurnId>()
+            .expect("uuid");
+        let events = state
+            .engine
+            .events(session.summary.id, 0, 512)
+            .expect("journal events");
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    fcode_protocol::SessionEventKind::TurnCancelled { turn_id: cancelled, .. }
+                        if *cancelled == turn_id
+                )
+            }),
+            "cancellation during prompt_sent must journal a TurnCancelled event"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_during_prompt_sent_hook_still_runs_the_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let started = workspace.join("started");
+        let release = workspace.join("release");
+        let script = format!(
+            "echo started > {started}; while [ ! -e {release} ]; do sleep 0.05; done",
+            started = started.display(),
+            release = release.display(),
+        );
+        let manifest = format!(
+            r#"
+name = "slow-prompt-hook"
+version = "0.1.0"
+description = "Slow prompt hook"
+capabilities = ["hooks.lifecycle", "process"]
+
+[[hooks]]
+name = "on-prompt-sent"
+event = "prompt_sent"
+action = "observe"
+executable = "sh"
+args = ["-c", {script:?}]
+"#
+        );
+        let runtime = runtime_from_manifest(&manifest, dir.path());
+        let plugins = Arc::new(std::sync::RwLock::new(runtime));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = SessionEngine::open(
+            dir.path().join("engine.sqlite3"),
+            Arc::new(CountingBackend {
+                calls: Arc::clone(&calls),
+            }),
+        )
+        .expect("engine");
+        let state =
+            Arc::new(crate::state::DaemonState::new(engine).with_plugins(Arc::clone(&plugins)));
+        let session = state
+            .engine
+            .start_session(fcode_core::StartSessionRequest {
+                cwd: workspace.display().to_string(),
+                model: "mock/model-x".to_string(),
+                title: Some("hook disconnect".to_string()),
+                prompt: None,
+                options: fcode_core::SessionOptions::default(),
+            })
+            .await
+            .expect("session");
+        let session_id = session.summary.id;
+
+        // Drive `run_or_accept` the way an HTTP handler does and drop its
+        // future while the hook is still running, exactly like Axum dropping
+        // a handler after a client disconnect.
+        let state_for_prompt = Arc::clone(&state);
+        let prompt = async move {
+            crate::turns::run_or_accept(
+                &state_for_prompt,
+                session_id,
+                "hello".to_string(),
+                Vec::new(),
+                PromptOptions::default(),
+                false,
+                false,
+            )
+            .await
+        };
+        tokio::pin!(prompt);
+        let watch_hook_start = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !started.exists() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "prompt hook did not start"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::pin!(watch_hook_start);
+        tokio::select! {
+            result = prompt.as_mut() => panic!("prompt completed before the disconnect: {result:?}"),
+            () = watch_hook_start.as_mut() => {}
+        }
+        // The daemon-owned task still owns the reservation, so the session
+        // keeps its active turn instead of completing as `SessionBusy`.
+        assert!(
+            state.turns.is_running(session_id),
+            "the reservation must survive the client disconnect"
+        );
+
+        // Release the hook: the admitted prompt must still run and finish.
+        std::fs::write(&release, b"go").expect("release hook");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while state.turns.is_running(session_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the accepted turn never completed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the admitted prompt must reach the model after the client left"
+        );
+
+        // The queue gate must not be left paused: a queued prompt drains.
+        let position = state.turns.queue_prompt(
+            session_id,
+            "queued".to_string(),
+            Vec::new(),
+            PromptOptions::default(),
+            state.policies.get(session_id),
+            state.permissions.mode(session_id),
+            None,
+        );
+        assert_eq!(position, 1);
+        state.turns.drain_queue(&state, session_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while calls.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the queue gate stayed wedged after the disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -855,5 +1007,49 @@ args = ["-c", "exit 0"]
         assert_eq!(before["results"][0]["status"], json!("ok"));
         assert_eq!(before["results"][0]["blocked"], json!(false));
         assert_eq!(before["results"][0]["exit_code"], json!(0));
+    }
+
+    #[test]
+    fn sandbox_exec_quiet_flag_keeps_startup_diagnostic_out_of_stderr() {
+        ensure_sandbox_helper();
+        let helper = fcode_winjob::sandbox_spec::resolve_sandbox_helper().expect("helper");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |quiet: bool| {
+            let mut command = std::process::Command::new(&helper);
+            command
+                .arg("sandbox-exec")
+                .arg("--no-network")
+                .args(if quiet {
+                    ["--quiet"].as_slice()
+                } else {
+                    [].as_slice()
+                })
+                .arg(dir.path())
+                .arg("--")
+                .arg("sh")
+                .arg("-c")
+                .arg("exit 7");
+            command.output().expect("run sandbox helper")
+        };
+
+        let loud = run(false);
+        assert_eq!(
+            loud.status.code(),
+            Some(7),
+            "the helper passes the exit code"
+        );
+        let loud_stderr = String::from_utf8_lossy(&loud.stderr);
+        assert!(
+            loud_stderr.contains("fcode sandbox:"),
+            "without --quiet the startup diagnostic stays: {loud_stderr}"
+        );
+
+        let quiet = run(true);
+        assert_eq!(quiet.status.code(), Some(7));
+        let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
+        assert!(
+            !quiet_stderr.contains("fcode sandbox:"),
+            "--quiet must keep the diagnostic out of the captured stderr: {quiet_stderr}"
+        );
     }
 }

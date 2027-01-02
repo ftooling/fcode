@@ -23,6 +23,7 @@ struct Invocation {
     workspace: PathBuf,
     extra_writable: Vec<PathBuf>,
     allow_network: bool,
+    quiet: bool,
     program: OsString,
     program_args: Vec<OsString>,
 }
@@ -34,8 +35,8 @@ fn usage_error(message: &str) -> ExitCode {
 
 /// Parse the `sandbox-exec` grammar: an optional leading `sandbox-exec`
 /// token (callers built for `fcode-daemon sandbox-exec` pass it), then
-/// `--no-network`, `--rw <path>` / `--rw=<path>` options, one workspace
-/// path, `--`, the program, and its arguments. Mirrors the daemon
+/// `--no-network`, `--quiet`, `--rw <path>` / `--rw=<path>` options, one
+/// workspace path, `--`, the program, and its arguments. Mirrors the daemon
 /// subcommand so both entry points accept the same argv. Operands stay in
 /// `OsString`: managed calls pass repository paths byte-for-byte, and those
 /// bytes are guaranteed valid only on the host filesystem, not as UTF-8.
@@ -47,6 +48,7 @@ fn parse(argv: Vec<OsString>) -> Result<Invocation, String> {
     let mut workspace: Option<OsString> = None;
     let mut extra_writable = Vec::new();
     let mut allow_network = true;
+    let mut quiet = false;
     let mut index = 0;
     while index < argv.len() {
         // Option tokens are ASCII, so matching lossy text against them
@@ -57,6 +59,10 @@ fn parse(argv: Vec<OsString>) -> Result<Invocation, String> {
             break;
         } else if text == "--no-network" {
             allow_network = false;
+        } else if text == "--quiet" {
+            // Lifecycle hooks capture stderr for their own error reporting,
+            // so the startup diagnostic must not pollute it.
+            quiet = true;
         } else if text == "--rw" {
             index += 1;
             let Some(path) = argv.get(index) else {
@@ -85,6 +91,7 @@ fn parse(argv: Vec<OsString>) -> Result<Invocation, String> {
         workspace: PathBuf::from(workspace),
         extra_writable,
         allow_network,
+        quiet,
         program: program.clone(),
         program_args: argv[index + 1..].to_vec(),
     })
@@ -121,7 +128,9 @@ fn run(invocation: Invocation) -> ExitCode {
         extra_env: no_env,
     }) {
         Ok(code) => {
-            eprintln!("fcode sandbox: AppContainer");
+            if !invocation.quiet {
+                eprintln!("fcode sandbox: AppContainer");
+            }
             std::process::exit(code);
         }
         Err(error) => usage_error(&error.to_string()),
@@ -193,6 +202,21 @@ mod tests {
         let invocation = parse(words(&["/workspace", "--", "git", "status"])).expect("parses");
         assert!(invocation.allow_network);
         assert!(invocation.extra_writable.is_empty());
+        assert!(!invocation.quiet);
+    }
+
+    #[test]
+    fn accepts_the_quiet_option() {
+        let invocation = parse(words(&[
+            "sandbox-exec",
+            "--quiet",
+            "/workspace",
+            "--",
+            "git",
+            "status",
+        ]))
+        .expect("parses");
+        assert!(invocation.quiet);
     }
 
     #[test]

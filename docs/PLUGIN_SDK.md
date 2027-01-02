@@ -498,11 +498,16 @@ and ordered `results`.
 
 Daemon integration:
 
-- Interactive session creation (HTTP API, TUI handoff, IPC `StartSession`)
+- Interactive session creation through the HTTP API and the TUI handoff
   returns `hooks.session_start` (and `hooks.prompt_sent` when an inline prompt
   ran through the HTTP/TUI prompt path).
-- Interactive prompt submission (HTTP/TUI prompt path and IPC `SubmitPrompt`)
-  returns or records `hooks.prompt_sent`.
+- Interactive prompt submission through the HTTP/TUI prompt path returns
+  `hooks.prompt_sent`.
+- IPC `StartSession` dispatches the same `session_start` hooks, and IPC
+  `SubmitPrompt` dispatches `prompt_sent` before the turn starts, but the IPC
+  protocol carries no hook report: `StartSession` answers with `session_id`,
+  `turn_id`, and `seq`, and `SubmitPrompt` answers with an immediate `Ack`.
+  Both records are written to the daemon log instead.
 - Successful `edit_file`, `write_file`, and `delete_file` calls dispatch
   `file_changed` and append visible hook notes to the tool output.
 - `POST /api/v1/sessions/{id}/compact` accepts optional `dropped_messages`,

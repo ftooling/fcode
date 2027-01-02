@@ -21,7 +21,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use fcode_tui::client;
-use fcode_tui::{AppState, DaemonClient, Mode, Role, UiEvent};
+use fcode_tui::{AppState, DaemonClient, Message, Mode, Role, UiEvent};
 use ratatui::Terminal;
 use ratatui::TerminalOptions;
 use ratatui::Viewport;
@@ -529,24 +529,47 @@ pub(super) fn apply_ui_event(
             }
             match result {
                 Ok(notices) => {
-                    if state.messages.len() > retained {
-                        let tail = state.messages.split_off(state.messages.len() - retained);
-                        state.messages.clear();
-                        state.push_system(format!(
-                            "compacted {dropped} local message(s); journal retained"
-                        ));
-                        state.messages.extend(tail);
-                    }
-                    for notice in &notices {
-                        state.push_system(notice.clone());
-                    }
-                    if notices.is_empty() {
-                        state.set_status("local transcript compacted");
+                    // Anchor the removal to the transcript the request saw:
+                    // `dropped + retained` was its message count when the
+                    // request started, and appends only ever extend the tail.
+                    // A shorter live transcript means `/clear` or a newer
+                    // compaction already replaced it, so this result is stale
+                    // and the live transcript is kept. Otherwise remove only
+                    // the captured eligible prefix and keep every message
+                    // that arrived while the request was in flight.
+                    let captured = dropped + retained;
+                    if state.messages.len() < captured {
+                        state.set_status("transcript changed during compaction; result ignored");
                     } else {
-                        state.set_status(format!(
-                            "local transcript compacted · {} hook notice(s)",
-                            notices.len()
-                        ));
+                        if dropped > 0 {
+                            state.messages.drain(..dropped);
+                            state.messages.insert(
+                                0,
+                                Message {
+                                    role: Role::System,
+                                    text: format!(
+                                        "compacted {dropped} local message(s); journal retained"
+                                    ),
+                                    reasoning: None,
+                                    reasoning_open: false,
+                                    tools: Vec::new(),
+                                    model: None,
+                                    usage: None,
+                                },
+                            );
+                            state.follow = true;
+                        }
+                        for notice in &notices {
+                            state.push_system(notice.clone());
+                        }
+                        if notices.is_empty() {
+                            state.set_status("local transcript compacted");
+                        } else {
+                            state.set_status(format!(
+                                "local transcript compacted · {} hook notice(s)",
+                                notices.len()
+                            ));
+                        }
                     }
                 }
                 Err(error) => {
@@ -705,10 +728,14 @@ pub(super) fn ensure_live_session(
         Some(environment),
     ))?;
     let session = created.ok_or("daemon did not return a session id")?;
+    // Append the notices after `switch_session`: switching from no session
+    // clears the transcript (see `AppState::switch_session`), so notices
+    // pushed before it would be discarded. This mirrors the workspace-open
+    // path in `keys.rs`.
+    state.switch_session(session.clone());
     for notice in &notices {
         state.push_system(notice.clone());
     }
-    state.switch_session(session.clone());
     if let Ok(mut active) = active_session.lock() {
         *active = Some(session.clone());
     }
@@ -1386,6 +1413,175 @@ mod tests {
         );
         assert!(state.messages.iter().any(|m| m.text == "hook note"));
         assert!(state.status.contains("hook notice"));
+    }
+
+    #[test]
+    fn compact_done_preserves_messages_that_arrived_during_compaction() {
+        let mut state = AppState {
+            session: Some("s1".to_string()),
+            selection_generation: 1,
+            ..Default::default()
+        };
+        let active = Arc::new(Mutex::new(Some("s1".to_string())));
+        // The request saw 20 messages and dropped the first 8.
+        for index in 0..20 {
+            state.push_system(format!("m{index}"));
+        }
+        let captured = state.messages.len();
+        let dropped = captured - 12;
+        let retained = 12;
+        // Five poller updates arrived while the request was in flight; appends
+        // only extend the tail and never bump the selection generation.
+        for index in 20..25 {
+            state.push_system(format!("m{index}"));
+        }
+
+        apply_ui_event(
+            &mut state,
+            UiEvent::CompactDone {
+                session: "s1".to_string(),
+                generation: 1,
+                dropped,
+                retained,
+                result: Ok(Vec::new()),
+            },
+            &active,
+        );
+
+        assert_eq!(
+            state.messages.len(),
+            25 - dropped + 1,
+            "only the captured prefix is removed, plus the compaction note"
+        );
+        assert_eq!(
+            state.messages[0].text,
+            "compacted 8 local message(s); journal retained"
+        );
+        assert_eq!(state.messages[1].text, "m8", "the retained tail stays");
+        assert_eq!(
+            state.messages[17].text, "m24",
+            "messages that arrived mid-flight are preserved"
+        );
+        assert!(state.status.contains("local transcript compacted"));
+
+        // A cleared transcript invalidates the captured boundary, so the
+        // stale result must be ignored instead of fabricating a note.
+        state.messages.clear();
+        apply_ui_event(
+            &mut state,
+            UiEvent::CompactDone {
+                session: "s1".to_string(),
+                generation: 1,
+                dropped,
+                retained,
+                result: Ok(Vec::new()),
+            },
+            &active,
+        );
+        assert!(
+            state.messages.is_empty(),
+            "a stale result on a cleared transcript is ignored"
+        );
+        assert!(state.status.contains("transcript changed"));
+    }
+
+    #[test]
+    fn ensure_live_session_appends_session_start_notices_after_switch() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        const NEW_SESSION: &str = "019b0000-0000-7000-8000-0000000000d4";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+        let address = listener.local_addr().expect("mock address");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or_default() == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    head.push(trimmed.to_string());
+                }
+                let length = head
+                    .iter()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if length > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let payload = serde_json::json!({
+                    "session": {"id": NEW_SESSION, "title": "lazy", "status": "active"},
+                    "hooks": {"session_start": {
+                        "event": "session_start",
+                        "blocked": false,
+                        "results": [{
+                            "plugin": "demo",
+                            "hook": "start",
+                            "event": "session_start",
+                            "action": "warn",
+                            "status": "failed",
+                            "ok": false,
+                            "blocked": false,
+                            "exit_code": 3,
+                            "message": "session_start warning",
+                            "stdout": "",
+                            "stderr": "boom",
+                            "duration_ms": 5
+                        }]
+                    }}
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+        });
+        let client = DaemonClient::new(format!("http://{address}")).expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let active = Arc::new(Mutex::new(None));
+        let mut state = AppState {
+            model: "mock/model-x".to_string(),
+            ..Default::default()
+        };
+
+        let session = ensure_live_session(&mut state, &runtime, &client, &active)
+            .expect("lazy session creation")
+            .expect("session id");
+
+        assert_eq!(session, NEW_SESSION);
+        assert_eq!(state.session.as_deref(), Some(NEW_SESSION));
+        assert_eq!(
+            active.lock().expect("active session").as_deref(),
+            Some(NEW_SESSION)
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.text == "[hook:demo/start] session_start warning"),
+            "switch_session must not discard fresh session_start notices: {:?}",
+            state
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
