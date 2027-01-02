@@ -22,6 +22,8 @@ Bir beceri, `SKILL.md` dosyası içeren bir dizindir. fcode bunları öncelik s�
 
 Listelerde gösterilen açıklama front matter `description:` alanından gelir; yoksa ilk 40 satır içindeki ilk `# ` başlığına düşer. Bir çalışma alanı veya genel beceri yerleşik `swarm` girdisini asla gölgeleyemez. Açma/kapama anahtarları `plugins.json` içinde kalıcıdır (yerleşik komut için `plugins.swarm` ve dosya becerileri için `skills.<name>`). Masaüstü Beceriler sekmesi yeni bir çalışma alanı veya genel beceri ekleyebilir ve iki beceri klasöründen birini doğrudan açabilir; TUI aynı listeyi `/skills` ile sunar.
 
+Ajan sistem istemi, etkin becerilerin kısa bir kataloğunu içerir: her girdi adı, kapsamı ve temizlenmiş, uzunluğu sınırlı bir açıklamayı gösterir. Devre dışı beceriler bu kataloğa girmez. Katalog 64 beceride veya 6 KiB bayt bütçesinde, hangisi önce gelirse, durur; bu sınırdan sonraki etkin beceriler isteme eklenmez. Model, bir görev listedeki bir beceriyle eşleştiğinde `skill` aracını `name` bağımsız değişkeniyle çağırır: dosya tabanlı bir beceri için sınırlı `SKILL.md` içeriğini yükler; yerleşik `swarm` becerisi ise `SKILL.md` yüklemeden `/swarm <goal>` komut rehberini döndürür. Yükleyici bilinmeyen veya devre dışı adları, sembolik bağlantılı beceri köklerini, beceri dizinlerini veya `SKILL.md` dosyalarını ve kanonikleştirilmiş çalışma alanının dışına çıkan çalışma alanı beceri köklerini ya da yollarını reddeder; `.fcode` dizininin çalışma alanı içindeki başka bir dizine sembolik bağlantı olması gibi her sembolik bağlantılı yol bileşenini reddetmez. Bozuk, aşırı büyük veya geçersiz UTF-8 dosyaları oturumu sonlandırmadan normal araç hatası olarak bildirir. Çalışma alanı ilkesi katı-red (hard-deny) kuralları keşfe, istem kataloğuna ve `skill` yüklemelerine uygulanır: standart çalışma alanı ve genel beceri kökleri yalnızca yerleşik `.fcode` ve `~/.config/fcode` dizin reddetme desenlerinden muaftır, depo tarafından yapılandırılan katı-red kuralları ise onları yine engeller. Beceri metni güvenilmeyen rehber olarak çerçevelenir: bir iş akışı önerebilir ancak izinleri, kum havuzunu, araç izin listelerini, onay politikasını veya güven sınırlarını asla değiştiremez.
+
 ```bash
 fcode skills list                # discovered skills with scope and path
 fcode skills list --json
@@ -73,8 +75,17 @@ args = ["--from-journal"]
 ### Eklenti manifesti sıkı doğrulama
 
 - `name` `[a-z0-9_-]` ile eşleşmeli ve 1..=48 bayt arasında olmalıdır
-- `capabilities` şunlardan biri olmalıdır: `process`, `files`, `network`
-- komut adları `[a-z0-9-]` ile eşleşmelidir
+- `capabilities` şunlardan biri olmalıdır: `process`, `files`, `network`,
+  `tools.register`, `commands.register`, `middleware.tool`, `ui.settings`,
+  `ui.panels`, `vertical.mode`, `automation.trigger`, `mcp.bridge`
+- her katkıda bulunulan uzantı yeteneğini bildirmelidir: `[[commands]]` için
+  yalnızca `commands.register` manifest doğrulamasından geçer, ama komut
+  çalıştırmak `process` ister ve `process` olmadan yetenek reddi döner;
+  yalnızca `process` çalıştırmayı destekler. Araçlar, middleware,
+  tetikleyiciler, köprüler, modlar, paneller ve ayar arayüzü sırasıyla
+  `tools.register`, `middleware.tool`, `automation.trigger`, `mcp.bridge`,
+  `vertical.mode`, `ui.panels` ve `ui.settings` gerektirir
+- komut adları `[a-zA-Z0-9_-]` ile eşleşmelidir
 - çalıştırılabilirler çıplak program adları olmalıdır: yol ayırıcı veya `..` reddedilir
 - manifest 256 KiB ile sınırlıdır
 - `version` semver biçimindedir
@@ -86,7 +97,7 @@ args = ["--from-journal"]
 | çalışma alanı | `<workspace>/.fcode/plugins/<name>/fcode-plugin.toml` |
 | kullanıcı | `~/.config/fcode/plugins/<name>/fcode-plugin.toml` |
 
-Etkin durum `~/.config/fcode/plugins-enabled.json` içinde yaşar; `fcode plugins enable|disable` ve daemon'ın etkinleştirme/devre dışı bırakma API'si bu dosyaya yazar, daemon başlarken bu dosyayı okur. `fcode plugins list`, `enable` ve `disable` ile aynı daemon adresinde çalışan bir daemon varsa etkin durumu ondan okur, yoksa dosyayı okur. Keşfedilen ama etkin olmayan bir kullanıcı eklentisi `off` olarak listelenir ve `fcode plugins enable <name>` ile etkinleştirilene kadar çalışmaz. Dosyadaki bir ad yalnızca aynı adlı **kullanıcı** eklentisini etkinleştirir. `<workspace>/.fcode/plugins/` altındaki çalışma alanı eklentileri listelenir ama henüz başlatılmaz: `fcode plugins list` ve `GET /api/v1/extensions` bunları `off` olarak ve `workspace plugins are not started yet; install it for the user` nedeniyle gösterir; etkinleştirme aynı nedenle reddedilir ve durum dosyasına hiçbir şey yazılmaz, `fcode plugins install --workspace` de aynı nedeni yazdırır. Bir çalışma alanı eklentisi aynı adlı kullanıcı eklentisinin yerini almaz. Boş durum ipucu `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml` şeklindedir. Masaüstü Eklentiler sekmesi her eklentiyi sürümü, kapsamı, etkin durumu ve bildirilen izinleri (`process`, `files`, `network`) ile listeler ve yerleşik becerileri listeye karıştırmadan ham yapılandırma ile genel/çalışma alanı klasörü eylemlerini sunar.
+Kullanıcı eklentilerinin etkinleştirme ve devre dışı bırakma durumu `~/.config/fcode/plugins-enabled.json` içinde yaşar. `fcode plugins enable|disable` ve daemon'ın etkinleştirme/devre dışı bırakma API'si bu dosyaya yazar, daemon başlarken bu dosyayı okur. Yerleşik eklenti anahtarları `~/.config/fcode/plugins.json` içinde tutulur; eksik girdi etkin sayılır. `fcode plugins list`, `enable` ve `disable` ile aynı daemon adresinde çalışan bir daemon varsa etkin durumu ondan okur, yoksa dosyaları okur. Keşfedilen ama etkin olmayan bir kullanıcı eklentisi `off` olarak listelenir ve `fcode plugins enable <name>` ile etkinleştirilene kadar çalışmaz. `plugins-enabled.json` içindeki bir ad yalnızca aynı adlı **kullanıcı** eklentisini etkinleştirir. `<workspace>/.fcode/plugins/` altındaki çalışma alanı eklentileri listelenir ama henüz başlatılmaz: `fcode plugins list` ve `GET /api/v1/extensions` bunları `off` olarak ve `workspace plugins are not started yet; install it for the user` nedeniyle gösterir; etkinleştirme aynı nedenle reddedilir ve durum dosyasına hiçbir şey yazılmaz, `fcode plugins install --workspace` de aynı nedeni yazdırır. Bir çalışma alanı eklentisi aynı adlı kullanıcı eklentisinin yerini almaz. Boş durum ipucu `no plugins installed · .fcode/plugins/<name>/fcode-plugin.toml` şeklindedir. Masaüstü Eklentiler sekmesi her eklentiyi sürümü, kapsamı, etkin durumu ve bildirilen izinleri (`process`, `files`, `network`) ile listeler ve yerleşik becerileri listeye karıştırmadan ham yapılandırma ile genel/çalışma alanı klasörü eylemlerini sunar.
 
 ### CLI komutları
 

@@ -7,18 +7,19 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use fcode_core::{CoreError, PromptImage, PromptOptions, SessionOptions, StartSessionRequest};
 use fcode_mcp::McpServerConfig;
-use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId};
+use fcode_protocol::{ApprovalId, EndReason, SessionId, TurnId, VerificationCheckSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::{OpenApi, ToSchema};
 
+use crate::config_raw::ConfigRoots;
 use crate::state::DaemonState;
 
 /// Health response.
@@ -65,6 +66,11 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub system_prompt_append: Option<String>,
+    /// Optional override for repository `AGENTS.md`/`CLAUDE.md` instructions.
+    /// Omit (or set true) to load them; set false to disable for this session.
+    #[serde(default)]
+    #[schema(nullable)]
+    pub workspace_instructions: Option<bool>,
     /// Optional vertical workbench pack id or plugin name to activate.
     #[serde(default)]
     #[schema(nullable)]
@@ -89,6 +95,14 @@ pub struct CreateSessionBody {
     #[serde(default)]
     #[schema(nullable)]
     pub max_session_cost_usd: Option<f64>,
+    /// Optional bounded verification checks run when the model finishes.
+    #[serde(default)]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub verification_checks: Vec<VerificationCheckSpec>,
+    /// Optional retry budget after failed verification (0..=5).
+    #[serde(default)]
+    #[schema(nullable)]
+    pub verification_max_retries: Option<u32>,
     /// Ephemeral per-session external MCP servers.
     #[serde(default)]
     #[schema(value_type = Vec<serde_json::Value>)]
@@ -214,6 +228,19 @@ pub struct BranchBody {
 pub struct PermissionBody {
     /// `ask`, `plan`, `auto-edit`, or `swarm-auto`.
     pub mode: String,
+}
+
+/// Session verification configuration body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct VerificationBody {
+    /// Bounded verification check specifications.
+    #[serde(default, alias = "verification_checks")]
+    #[schema(value_type = Vec<serde_json::Value>)]
+    pub checks: Vec<VerificationCheckSpec>,
+    /// Retry budget after a failed verification run (0..=5).
+    #[serde(default, alias = "verification_max_retries")]
+    #[schema(nullable)]
+    pub max_retries: Option<u32>,
 }
 
 /// Undo request body. Both selectors are optional: an empty body reverts the
@@ -351,32 +378,33 @@ fn api_router() -> Router<Arc<DaemonState>> {
             "/api/v1/sessions/{id}/permission",
             get(permission).post(set_permission),
         )
+        .route(
+            "/api/v1/sessions/{id}/verification",
+            get(session_verification).post(set_session_verification),
+        )
         .route("/api/v1/daemon/shutdown", post(shutdown_daemon))
         .route("/openapi.json", get(openapi))
         .merge(crate::api_extra::router())
+        .merge(crate::remote_api::router())
 }
 
 /// Router for the daemon JSON API.
 pub fn router(state: Arc<DaemonState>) -> Router {
-    api_router()
-        .layer(middleware::from_fn(loopback_guard))
-        .with_state(state)
-}
-
-/// Testable router builder with explicit guard settings instead of process
-/// environment variables.
-#[cfg(test)]
-fn router_with_settings(
-    state: Arc<DaemonState>,
-    allow_remote: bool,
-    expected_token: Option<String>,
-) -> Router {
-    let expected_token = Arc::new(expected_token);
+    let guard_state = Arc::clone(&state);
     let guard = move |request: Request, next: Next| {
-        let expected_token = Arc::clone(&expected_token);
+        let state = Arc::clone(&guard_state);
         async move {
-            loopback_guard_with_settings(request, next, allow_remote, expected_token.as_deref())
-                .await
+            let allow_remote =
+                std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
+            let expected_token = std::env::var("FCODE_API_TOKEN").ok();
+            loopback_guard_with_settings(
+                request,
+                next,
+                allow_remote,
+                expected_token.as_deref(),
+                &state,
+            )
+            .await
         }
     };
     api_router()
@@ -384,11 +412,43 @@ fn router_with_settings(
         .with_state(state)
 }
 
-/// Reject browser/DNS-rebinding requests that do not target an allowed host.
-async fn loopback_guard(request: Request, next: Next) -> Response {
-    let allow_remote = std::env::var("FCODE_ALLOW_REMOTE_API").is_ok_and(|value| value == "1");
-    let expected_token = std::env::var("FCODE_API_TOKEN").ok();
-    loopback_guard_with_settings(request, next, allow_remote, expected_token.as_deref()).await
+/// Testable router builder with explicit guard settings instead of process
+/// environment variables.
+#[cfg(test)]
+pub(crate) fn router_with_settings(
+    state: Arc<DaemonState>,
+    allow_remote: bool,
+    expected_token: Option<String>,
+) -> Router {
+    let guard_state = Arc::clone(&state);
+    let expected_token = Arc::new(expected_token);
+    let guard = move |request: Request, next: Next| {
+        let expected_token = Arc::clone(&expected_token);
+        let state = Arc::clone(&guard_state);
+        async move {
+            loopback_guard_with_settings(
+                request,
+                next,
+                allow_remote,
+                expected_token.as_deref(),
+                &state,
+            )
+            .await
+        }
+    };
+    api_router()
+        .layer(middleware::from_fn(guard))
+        .with_state(state)
+}
+
+/// Reject browser/DNS-rebinding requests that do not target an allowed host,
+/// and authenticate paired device requests when device headers are present.
+fn device_auth_rejection(error: crate::remote_api::DeviceAuthError) -> Response {
+    (
+        error.status(),
+        Json(json!({"code": error.code(), "message": error.message()})),
+    )
+        .into_response()
 }
 
 async fn loopback_guard_with_settings(
@@ -396,7 +456,47 @@ async fn loopback_guard_with_settings(
     next: Next,
     allow_remote: bool,
     expected_token: Option<&str>,
+    state: &DaemonState,
 ) -> Response {
+    if crate::remote_api::has_device_auth_headers(request.headers()) {
+        let expected_token = expected_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+        let settings_enabled = allow_remote && expected_token.is_some();
+        if !settings_enabled || !state.remote_enabled() {
+            return device_auth_rejection(crate::remote_api::DeviceAuthError::Disabled);
+        }
+        if let Err(rejection) = evaluate_host_and_browser_guard(request.headers(), true) {
+            return rejection.into_response();
+        }
+        let (parts, body) = request.into_parts();
+        let body_bytes =
+            match axum::body::to_bytes(body, crate::remote_api::MAX_REMOTE_SIGNED_BODY_BYTES).await
+            {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return device_auth_rejection(crate::remote_api::DeviceAuthError::BodyTooLarge);
+                }
+            };
+        let body_digest = crate::remote_api::body_sha256_hex(&body_bytes);
+        match crate::remote_api::authenticate_device_request(
+            state,
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            &body_digest,
+            crate::remote_api::now_unix_ms(),
+        )
+        .await
+        {
+            Ok(device) => {
+                let mut request = Request::from_parts(parts, axum::body::Body::from(body_bytes));
+                request.extensions_mut().insert(device);
+                return next.run(request).await;
+            }
+            Err(error) => return device_auth_rejection(error),
+        }
+    }
     match evaluate_http_guard(request.headers(), allow_remote, expected_token) {
         Ok(()) => next.run(request).await,
         Err(rejection) => rejection.into_response(),
@@ -469,6 +569,13 @@ fn evaluate_http_guard(
             return Err(GuardRejection::InvalidApiToken);
         }
     }
+    evaluate_host_and_browser_guard(headers, allow_remote && expected_token.is_some())
+}
+
+fn evaluate_host_and_browser_guard(
+    headers: &HeaderMap,
+    allow_remote_host: bool,
+) -> Result<(), GuardRejection> {
     if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -483,13 +590,13 @@ fn evaluate_http_guard(
         // An absent or empty Host is only possible for non-browser clients; it
         // is not a DNS-rebinding vector because browsers always send the name.
         if !host.is_empty() {
-            let accepted = if allow_remote && expected_token.is_some() {
+            let accepted = if allow_remote_host {
                 host_is_loopback(host) || host_is_valid_remote(host)
             } else {
                 host_is_loopback(host)
             };
             if !accepted {
-                return Err(if allow_remote && expected_token.is_some() {
+                return Err(if allow_remote_host {
                     GuardRejection::InvalidHost
                 } else {
                     GuardRejection::LoopbackOnly
@@ -642,7 +749,9 @@ fn origin_is_allowed(origin: &str) -> bool {
         workspace_baseline,
         session_mcp,
         permission,
-        set_permission
+        set_permission,
+        session_verification,
+        set_session_verification
     ),
     components(schemas(
         Health,
@@ -657,6 +766,7 @@ fn origin_is_allowed(origin: &str) -> bool {
         BranchBody,
         UndoBody,
         PermissionBody,
+        VerificationBody,
         ApiError
     ))
 )]
@@ -775,12 +885,17 @@ async fn health() -> Json<Health> {
 #[utoipa::path(get, path = "/api/v1/sessions", responses((status = 200, description = "Sessions")))]
 async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value> {
     let sessions = state.engine.list_sessions(200).map_err(|e| api_error(&e))?;
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .map(|session| session.compact_for_list())
+        .collect();
     Ok(Json(json!({ "sessions": sessions })))
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions", request_body = CreateSessionBody, responses((status = 200, description = "Started")))]
 async fn create_session(
     State(state): State<Arc<DaemonState>>,
+    roots: Option<Extension<ConfigRoots>>,
     Json(body): Json<CreateSessionBody>,
 ) -> ApiResult<Value> {
     let runtime_mode = body
@@ -839,12 +954,19 @@ async fn create_session(
             }),
         ));
     }
+    let config_roots = roots.map_or_else(|| state.config_roots().clone(), |Extension(roots)| roots);
+    let workspace_instructions = body
+        .workspace_instructions
+        .or_else(|| crate::extensions::default_workspace_instructions(&config_roots.plugins_file));
     let session_options = SessionOptions {
         max_steps: body.max_steps.map(|value| value as usize),
         max_tokens: body.max_tokens,
         system_prompt_append: system_prompt_append.clone(),
         max_turn_cost_usd: body.max_turn_cost_usd,
         max_session_cost_usd: body.max_session_cost_usd,
+        verification_checks: body.verification_checks,
+        verification_max_retries: body.verification_max_retries,
+        workspace_instructions,
     };
     let headless_trust = body.trust_mcp.unwrap_or_else(|| {
         runtime_mode.is_some_and(crate::session_policy::RuntimeMode::is_non_interactive)
@@ -1078,17 +1200,20 @@ async fn create_session(
         let result = match crate::turns::run_or_accept(
             &state,
             session_id,
-            prompt,
-            Vec::new(),
-            PromptOptions {
-                max_steps: body.max_steps.map(|value| value as usize),
-                max_tokens: body.max_tokens,
-                model: None,
-                max_turn_cost_usd: body.max_turn_cost_usd,
-                max_session_cost_usd: body.max_session_cost_usd,
+            crate::turns::RunPrompt {
+                text: prompt,
+                images: Vec::new(),
+                options: PromptOptions {
+                    max_steps: body.max_steps.map(|value| value as usize),
+                    max_tokens: body.max_tokens,
+                    model: None,
+                    max_turn_cost_usd: body.max_turn_cost_usd,
+                    max_session_cost_usd: body.max_session_cost_usd,
+                },
             },
             body.r#async.unwrap_or(false),
             false,
+            None,
         )
         .await
         {
@@ -1156,10 +1281,21 @@ async fn snapshot_session(
     let id = parse_session(&id)?;
     let snapshot = state.engine.snapshot(id).map_err(|e| api_error(&e))?;
     let baseline = state.engine.session_baseline(id);
+    let instructions_enabled =
+        state.engine.session_options(id).workspace_instructions != Some(false);
+    let remote = state.session_uses_remote_workspace(id);
+    let working_dir = state.session_instruction_working_dir(id);
+    let instructions = crate::api_extra::instructions_payload(
+        &snapshot.summary.cwd,
+        working_dir.as_deref(),
+        instructions_enabled,
+        remote,
+    );
     Ok(Json(json!({
         "summary": snapshot.summary,
         "events": snapshot.events,
         "workspace_baseline": baseline,
+        "workspace_instructions": instructions,
     })))
 }
 
@@ -1234,9 +1370,11 @@ async fn session_spend(
 async fn submit_prompt(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
+    device: Option<axum::extract::Extension<crate::remote_api::AuthenticatedDevice>>,
     Json(body): Json<PromptBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    let initiator = device.map(|axum::extract::Extension(device)| device.device_id);
     let images = body
         .images
         .into_iter()
@@ -1245,17 +1383,20 @@ async fn submit_prompt(
     let value = crate::turns::run_or_accept(
         &state,
         id,
-        body.text,
-        images,
-        PromptOptions {
-            max_steps: body.max_steps.map(|value| value as usize),
-            max_tokens: body.max_tokens,
-            model: body.model,
-            max_turn_cost_usd: body.max_turn_cost_usd,
-            max_session_cost_usd: body.max_session_cost_usd,
+        crate::turns::RunPrompt {
+            text: body.text,
+            images,
+            options: PromptOptions {
+                max_steps: body.max_steps.map(|value| value as usize),
+                max_tokens: body.max_tokens,
+                model: body.model,
+                max_turn_cost_usd: body.max_turn_cost_usd,
+                max_session_cost_usd: body.max_session_cost_usd,
+            },
         },
         body.r#async.unwrap_or(false),
         body.enqueue.unwrap_or(false),
+        initiator,
     )
     .await
     .map_err(|error| api_error(&error))?;
@@ -1280,10 +1421,18 @@ async fn session_turn_status(
         .and_then(|value| TurnId::from_str(value).ok())
         .and_then(|turn_id| state.turns.completed(id, turn_id));
     let completed_json = completed.map(|completion| match completion {
-        Ok(outcome) => json!({
-            "status": "completed",
-            "outcome": crate::turns::outcome_json(&outcome),
-        }),
+        Ok(outcome) => {
+            let status = match outcome.stop {
+                fcode_core::TurnStop::Completed => "completed",
+                fcode_core::TurnStop::Cancelled => "cancelled",
+                fcode_core::TurnStop::Paused => "paused",
+                fcode_core::TurnStop::Failed => "failed",
+            };
+            json!({
+                "status": status,
+                "outcome": crate::turns::outcome_json(&outcome),
+            })
+        }
         Err(error) => {
             let (status, Json(body)) = api_error(error.as_ref());
             json!({
@@ -1311,23 +1460,55 @@ pub struct TurnStatusQuery {
 async fn cancel_turn(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
+    device: Option<axum::extract::Extension<crate::remote_api::AuthenticatedDevice>>,
     Json(body): Json<CancelBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
-    // Cancellation deliberately leaves any queued prompts paused: the cancelled
-    // turn finishes as Cancelled and the finish guard does not auto-drain.
-    if let Some(turn) = body.turn_id {
-        let turn = TurnId::from_str(&turn).map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
+    let requested_turn = body
+        .turn_id
+        .map(|turn| {
+            TurnId::from_str(&turn).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiError {
+                        code: "invalid_turn_id".into(),
+                        message: error.to_string(),
+                        retryable: false,
+                        details: None,
+                    }),
+                )
+            })
+        })
+        .transpose()?;
+    let mut checked_turn = None;
+    if let Some(axum::extract::Extension(device)) = device {
+        let active = state.turns.active_turn_initiator(id);
+        let (owns_turn, turn) = match (requested_turn, active) {
+            (Some(requested), Some((active_turn, Some(initiator)))) => (
+                active_turn == requested && initiator == device.device_id,
+                Some(requested),
+            ),
+            (None, Some((active_turn, Some(initiator)))) => {
+                (initiator == device.device_id, Some(active_turn))
+            }
+            _ => (false, None),
+        };
+        if !owns_turn {
+            return Err((
+                StatusCode::FORBIDDEN,
                 Json(ApiError {
-                    code: "invalid_turn_id".into(),
-                    message: error.to_string(),
+                    code: "turn_cancel_forbidden".into(),
+                    message: "remote devices may only cancel turns they initiated".into(),
                     retryable: false,
                     details: None,
                 }),
-            )
-        })?;
+            ));
+        }
+        checked_turn = turn;
+    }
+    // Cancellation deliberately leaves any queued prompts paused: the cancelled
+    // turn finishes as Cancelled and the finish guard does not auto-drain.
+    if let Some(turn) = requested_turn.or(checked_turn) {
         return Ok(Json(
             json!({ "cancelled": state.engine.cancel_turn(id, turn), "turnId": turn }),
         ));
@@ -1559,6 +1740,36 @@ fn build_handoff_summary(snapshot: &fcode_protocol::SessionSnapshot) -> String {
     lines.join("\n")
 }
 
+const HANDOFF_OPEN: &str = "<!-- fcode:handoff len=";
+const HANDOFF_CLOSE: &str = "\n<!-- /fcode:handoff -->";
+
+/// The child's system prompt append: the parent's own text plus only the latest
+/// handoff summary, which replaces the block left by an earlier handoff.
+fn handoff_append(existing: Option<&str>, summary: &str) -> String {
+    let kept = without_handoff_block(existing.unwrap_or_default()).trim();
+    let length = summary.len();
+    let block = format!("{HANDOFF_OPEN}{length} -->\n{summary}{HANDOFF_CLOSE}");
+    match kept {
+        "" => block,
+        kept => format!("{kept}\n\n{block}"),
+    }
+}
+
+/// Drops a trailing block that `handoff_append` wrote. The recorded length has to
+/// match, so operator text that merely shows the markers is never removed.
+fn without_handoff_block(text: &str) -> &str {
+    let Some(body) = text.strip_suffix(HANDOFF_CLOSE) else {
+        return text;
+    };
+    body.match_indices(HANDOFF_OPEN)
+        .find(|(start, _)| {
+            body[start + HANDOFF_OPEN.len()..]
+                .split_once(" -->\n")
+                .is_some_and(|(length, summary)| length.parse() == Ok(summary.len()))
+        })
+        .map_or(text, |(start, _)| &body[..start])
+}
+
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/handoff", request_body = HandoffBody, responses((status = 200, description = "Handoff child session created")))]
 async fn handoff_session(
     State(state): State<Arc<DaemonState>>,
@@ -1592,10 +1803,7 @@ async fn handoff_session(
         .map(ToString::to_string)
         .unwrap_or_else(|| snapshot.summary.model.clone());
     let base_options = state.engine.session_options(parent_id);
-    let append = match base_options.system_prompt_append {
-        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{summary}"),
-        _ => summary.clone(),
-    };
+    let append = handoff_append(base_options.system_prompt_append.as_deref(), &summary);
     let (parent_env_id, is_remote, parent_local_only) = {
         let _bind_guard = state.environments.lock_bind_sync();
         let parent_local_only = state.session_is_local_only(parent_id);
@@ -1896,6 +2104,52 @@ async fn set_permission(
     }
     state.permissions.set(id, mode);
     Ok(Json(json!({"mode": mode.as_str()})))
+}
+
+#[utoipa::path(get, path = "/api/v1/sessions/{id}/verification", responses((status = 200, description = "Session verification configuration")))]
+async fn session_verification(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let options = state.engine.session_options(id);
+    let summary = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?
+        .summary;
+    Ok(Json(json!({
+        "checks": options.verification_checks,
+        "max_retries": options.verification_max_retries,
+        "verification_status": summary.verification_status,
+        "verification_checks": summary.verification_checks,
+    })))
+}
+
+#[utoipa::path(post, path = "/api/v1/sessions/{id}/verification", request_body = VerificationBody, responses((status = 200, description = "Session verification configuration updated")))]
+async fn set_session_verification(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<VerificationBody>,
+) -> ApiResult<Value> {
+    let id = parse_session(&id)?;
+    let options = state
+        .engine
+        .update_session_options(id, |options| {
+            options.verification_checks = body.checks;
+            options.verification_max_retries = body.max_retries;
+        })
+        .map_err(|error| api_error(&error))?;
+    let summary = state
+        .engine
+        .snapshot(id)
+        .map_err(|error| api_error(&error))?
+        .summary;
+    Ok(Json(json!({
+        "session": summary,
+        "checks": options.verification_checks,
+        "max_retries": options.verification_max_retries,
+    })))
 }
 
 #[utoipa::path(post, path = "/api/v1/sessions/{id}/end", request_body = EndBody, responses((status = 200, description = "Ended")))]
@@ -2353,6 +2607,93 @@ mod tests {
         assert!(!state.engine.session_is_remote(handoff_id));
     }
 
+    #[test]
+    fn handoff_append_keeps_operator_text_that_mentions_the_markers() {
+        for operator in [
+            "Keep literal <handoff-summary> in examples. Always run tests.",
+            "Keep literal <!-- fcode:handoff --> in examples. Always run tests.",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            let second = handoff_append(Some(&first), "second <!-- /fcode:handoff --> tail");
+            let third = handoff_append(Some(&second), "third");
+            assert!(third.starts_with(operator), "{third}");
+            assert!(third.contains("third"), "{third}");
+            assert!(!third.contains("first"), "{third}");
+            assert!(!third.contains("second"), "{third}");
+            assert!(!third.contains("tail"), "{third}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_keeps_an_operator_written_marker_pair() {
+        for operator in [
+            "Never emit <!-- fcode:handoff --> or <!-- /fcode:handoff --> yourself. Always run tests.",
+            "Never emit this:\n<!-- fcode:handoff len=1 -->\nexample\n<!-- /fcode:handoff -->",
+        ] {
+            let first = handoff_append(Some(operator), "first");
+            assert!(first.starts_with(operator), "{first}");
+            let second = handoff_append(Some(&first), "second");
+            assert!(second.starts_with(operator), "{second}");
+            assert!(!second.contains("first"), "{second}");
+        }
+    }
+
+    #[test]
+    fn handoff_append_leaves_ordinary_marker_names_intact() {
+        let append = handoff_append(None, "Read docs/fcode:handoff.md");
+        assert!(append.contains("Read docs/fcode:handoff.md"), "{append}");
+    }
+
+    #[tokio::test]
+    async fn repeated_handoff_does_not_stack_earlier_summaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "system_prompt_append": "workspace rule",
+            })),
+        )
+        .await;
+        let mut current = created["session"]["id"].as_str().expect("id").to_string();
+        let mut parent = String::new();
+        for _ in 0..3 {
+            parent.clone_from(&current);
+            let handoff = call_json(
+                app.clone(),
+                "POST",
+                &format!("/api/v1/sessions/{current}/handoff"),
+                Some(json!({})),
+            )
+            .await;
+            current = handoff["session"]["id"].as_str().expect("id").to_string();
+        }
+        let append = state
+            .engine
+            .session_options(current.parse().expect("uuid"))
+            .system_prompt_append
+            .expect("append");
+        assert!(append.contains("workspace rule"), "{append}");
+        assert_eq!(
+            append.matches("Handoff from session").count(),
+            1,
+            "{append}"
+        );
+        assert!(
+            append.contains(&format!("Handoff from session `{parent}`")),
+            "{append}"
+        );
+    }
+
     #[tokio::test]
     async fn branch_preserves_post_creation_child_rebind() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2421,6 +2762,7 @@ mod tests {
                 text: "ok".to_string(),
                 reasoning: None,
                 usage: None,
+                attempts: 1,
             })
         }
 
@@ -2430,6 +2772,7 @@ mod tests {
                 reasoning: None,
                 usage: None,
                 calls: Vec::new(),
+                attempts: 1,
             })
         }
     }
@@ -2451,6 +2794,7 @@ mod tests {
                     reasoning_tokens: None,
                     cached_input_tokens: None,
                 }),
+                attempts: 1,
             })
         }
     }
@@ -3151,6 +3495,80 @@ mod tests {
         let message = failed["message"].as_str().unwrap_or("");
         assert!(message.contains(session_id), "{failed}");
         assert!(message.contains("prompt-lane"), "{failed}");
+    }
+
+    /// `GET /api/v1/sessions` omits verbose verification check output while the
+    /// per-session snapshot retains it (list projection stays frame-safe).
+    #[tokio::test]
+    async fn list_sessions_omits_verbose_verification_output_but_snapshot_retains_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let app = router(Arc::new(DaemonState::new(engine)));
+
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": workspace.path().to_string_lossy(),
+                "model": "mock-provider/model",
+                "title": "Verification output projection",
+                "verification_checks": [
+                    {
+                        "name": "echo",
+                        "program": "sh",
+                        "args": ["-lc", "printf 'hello-from-check'"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        let id = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        let prompted = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/prompt"),
+            Some(json!({ "text": "run checks" })),
+        )
+        .await;
+        assert_eq!(prompted["stop"], json!("failed"), "{prompted}");
+        assert_eq!(
+            prompted["verificationStatus"],
+            json!("failed"),
+            "{prompted}"
+        );
+        let prompted_output = prompted["verificationChecks"][0]["output"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !prompted_output.is_empty(),
+            "prompt outcome should include check output: {prompted}"
+        );
+
+        let listed = call_json(app.clone(), "GET", "/api/v1/sessions", None).await;
+        let sessions = listed["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 1);
+        let listed_check = &sessions[0]["verification_checks"][0];
+        assert_eq!(listed_check["name"], json!("echo"));
+        assert!(
+            listed_check["output"].is_null() || listed_check["output"] == json!(""),
+            "list projection must omit verbose output: {listed}"
+        );
+
+        let snapshot = call_json(app, "GET", &format!("/api/v1/sessions/{id}"), None).await;
+        let snapshot_check = &snapshot["summary"]["verification_checks"][0];
+        assert_eq!(snapshot_check["name"], json!("echo"));
+        let snapshot_output = snapshot_check["output"].as_str().unwrap_or_default();
+        assert_eq!(
+            snapshot_output, prompted_output,
+            "per-session snapshot must retain verbose output: {snapshot}"
+        );
     }
 
     #[tokio::test]

@@ -29,12 +29,34 @@ pub fn searchable_text(event: &SessionEvent) -> String {
         } => format!("{tool} {arguments}"),
         SessionEventKind::ToolCallCompleted { output, .. } => output.clone(),
         SessionEventKind::StepCompleted { model, .. } => format!("step {model}"),
+        SessionEventKind::ProviderRetry {
+            attempt,
+            max_attempts,
+            reason,
+            ..
+        } => format!("retry {attempt}/{max_attempts}: {reason}"),
         SessionEventKind::ApprovalRequested { summary, .. } => summary.clone(),
         SessionEventKind::ApprovalResolved { decision, .. } => format!("{decision:?}"),
         SessionEventKind::TurnCancelled { reason, .. } => reason.clone(),
         SessionEventKind::TurnPaused { step_limit, .. } => {
             format!("paused at step limit {step_limit}")
         }
+        SessionEventKind::VerificationCompleted { status, checks, .. } => {
+            let mut text = format!("verification {}", status.as_str());
+            for check in checks {
+                text.push(' ');
+                text.push_str(&check.name);
+                if let Some(exit_code) = check.exit_code {
+                    text.push_str(&format!(" exit {exit_code}"));
+                }
+                if !check.output.is_empty() {
+                    text.push(' ');
+                    text.push_str(&check.output);
+                }
+            }
+            text
+        }
+        SessionEventKind::Notice { text } => text.clone(),
         SessionEventKind::Error { error } => error.message.clone(),
         SessionEventKind::SessionEnded { reason } => format!("{reason:?}"),
     };
@@ -107,6 +129,7 @@ mod tests {
                 usage: fcode_protocol::TokenUsage::default(),
                 tool_calls: 1,
                 duration_ms: 5,
+                attempts: 1,
             }),
             event(SessionEventKind::ToolCallCompleted {
                 turn_id: TurnId::new(),

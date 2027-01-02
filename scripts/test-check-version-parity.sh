@@ -78,7 +78,8 @@ append_readme() {
 
 run_gate() {
   local dir="$1"
-  if bash "$dir/scripts/check-version-parity.sh" >"$dir/gate.out" 2>"$dir/gate.err"; then
+  shift
+  if bash "$dir/scripts/check-version-parity.sh" "$@" >"$dir/gate.out" 2>"$dir/gate.err"; then
     return 0
   fi
   return 1
@@ -87,7 +88,8 @@ run_gate() {
 expect_pass() {
   local label="$1"
   local dir="$2"
-  if run_gate "$dir"; then
+  shift 2
+  if run_gate "$dir" "$@"; then
     echo "ok: $label"
     return 0
   fi
@@ -163,5 +165,113 @@ dir="$tmp/fcode-requirement-stale"
 write_fixture "$dir" "1.2.0"
 append_readme "$dir" "Requires fcode v1.0.6."
 expect_fail "stale fcode requirement claim is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# Pinned third-party competitor versions are not fcode version claims.
+dir="$tmp/third-party-competitors"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "Pinned: \`jcode\` v1.12.0, DeepSeek Harness (\`dsh\`) v0.4.0-rc.1, Goose v1.64.0, Crush v1.2.1, and \`pi\` v1.12.0."
+append_readme "$dir" "DeepSeek Harness v0.4.0-rc.1 and \`t3\` v0.1.18 are separate references."
+append_readme "$dir" "Control plane: \`pingdotgg/t3code\` v0.1.18 is recorded separately."
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+`crush`
+v1.2.1 is pinned for the control plane.
+EOF
+expect_pass "pinned third-party competitor versions are ignored" "$dir"
+
+# A stale fcode claim next to a pinned third-party competitor still fails.
+dir="$tmp/third-party-plus-fcode-stale"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "Pinned \`jcode\` v1.12.0; fcode v1.0.6 is stale."
+expect_fail "stale fcode claim next to third-party competitor is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A wrapped fcode version after a line that only mentions a competitor must
+# still be rejected (the version belongs to fcode, not the competitor).
+dir="$tmp/third-party-wrap-fcode-stale"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+Compared with Goose, fcode
+v1.0.6 is the current release.
+EOF
+expect_fail "wrapped fcode version after competitor mention is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A version after a parenthesized comparison belongs to fcode, not the
+# competitor mentioned in the comparison.
+dir="$tmp/third-party-parenthesized-comparison"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+fcode (unlike Goose) v1.0.6 is the current release.
+EOF
+expect_fail "wrapped version after parenthesized comparison is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A namespaced competitor reference on the previous line owns the version.
+dir="$tmp/third-party-namespaced-previous-line"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# Benchmarks
+
+`vendor/opencode`
+v2.6.4 is pinned.
+EOF
+expect_pass "namespaced competitor previous line is ignored" "$dir"
+
+# A product token ending with a competitor name is not a third-party reference.
+dir="$tmp/third-party-api-suffix"
+write_fixture "$dir" "1.2.0"
+append_readme "$dir" "fcode API v1.0.6 is the current release."
+expect_fail "competitor suffix inside product token is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A wrapped version after a product token ending with a competitor name is rejected.
+dir="$tmp/third-party-api-suffix-wrapped"
+write_fixture "$dir" "1.2.0"
+cat >"$dir/website/benchmarks.md" <<'EOF'
+# fcode
+
+Current release: fcode v1.2.0.
+
+fcode API
+v1.0.6 is the current release.
+EOF
+expect_fail "competitor suffix inside wrapped product token is rejected" "$dir" "'v1.0.6' does not match v1.2.0"
+
+# A prerelease workspace keeps public current-release references and generated
+# llms output on the latest stable release while website/package.json follows
+# the workspace version.
+dir="$tmp/prerelease-public-stable"
+write_fixture "$dir" "1.1.0"
+sed -i.bak 's/^version = "1\.1\.0"$/version = "1.2.0-rc.1"/' "$dir/Cargo.toml" && rm -f "$dir/Cargo.toml.bak"
+sed -i.bak 's/"version": "1\.1\.0"/"version": "1.2.0-rc.1"/' "$dir/website/package.json" && rm -f "$dir/website/package.json.bak"
+mkdir -p "$dir/website/.vitepress/dist"
+cat >"$dir/website/.vitepress/dist/llms.txt" <<'EOF'
+# fcode
+
+- [Changelog](https://ftooling.dev/fcode/changelog): Release notes for fcode v1.1.0.
+EOF
+cat >"$dir/website/.vitepress/dist/llms-full.txt" <<'EOF'
+# fcode full documentation
+
+> Summary
+
+> Release v1.1.0. License: AGPL-3.0-or-later. Publisher: ftooling.
+> Source: https://github.com/ftooling/fcode
+EOF
+expect_pass "prerelease workspace accepts stable public release references" "$dir" --dist
+
+dir="$tmp/prerelease-package-mismatch"
+cp -R "$tmp/prerelease-public-stable" "$dir"
+sed -i.bak 's/"version": "1\.2\.0-rc\.1"/"version": "1.1.0"/' "$dir/website/package.json" && rm -f "$dir/website/package.json.bak"
+expect_fail "prerelease workspace requires website/package.json to match workspace" "$dir" \
+  "website/package.json .version is '1.1.0', expected '1.2.0-rc.1'"
+
+dir="$tmp/prerelease-public-mismatch"
+write_fixture "$dir" "1.2.0-rc.1"
+sed -i.bak 's/1\.2\.0-rc\.1/1.1.0-rc.1/g' "$dir/website/public/releases.json" && rm -f "$dir/website/public/releases.json.bak"
+expect_fail "prerelease workspace rejects mismatched prerelease public release" "$dir" \
+  "prerelease workspace must keep website/public/releases.json on a stable release or the workspace version (found '1.1.0-rc.1')"
 
 echo "VERSION_PARITY_TESTS_OK"

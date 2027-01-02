@@ -12,7 +12,10 @@ const results = JSON.parse(readFileSync(resultsPath, "utf8").replace(/^\uFEFF/, 
 const harness = JSON.parse(readFileSync(harnessPath, "utf8").replace(/^\uFEFF/, ""));
 const harnessName = harnessPath.split(/[\\/]/).pop() ?? "harness-bench.json";
 const windows = results.windows ?? {};
-const TOOLS = ["fcode", "opencode", "claude", "codex", "gemini", "aider"];
+const LEGACY_TOOLS = ["fcode", "opencode", "claude", "codex", "gemini", "aider"];
+const ALL_TOOLS = ["fcode", "opencode", "claude", "codex", "gemini", "aider", "jcode", "dsh", "goose", "crush", "pi"];
+const hasFairness = Number(results.schema_version ?? 1) >= 2 || results.interactive !== undefined || results.memory_per_session !== undefined;
+const TOOLS = hasFairness ? ALL_TOOLS : LEGACY_TOOLS;
 
 const fmtMs = (value) => (value === null || value === undefined ? "N/A" : `${Number(value).toFixed(2)} ms`);
 const fmtMb = (bytes) => {
@@ -71,6 +74,56 @@ const versionCell = (tool, os) => {
   return info.version ?? "unknown";
 };
 
+const interactiveData = results.interactive ?? {};
+const memoryData = results.memory_per_session ?? {};
+const interactiveEntry = (tool, os) => {
+  const data = os === "windows" ? windows.interactive : interactiveData;
+  return data?.tools?.[tool] ?? { status: "not_measured", reason: "not recorded" };
+};
+const memoryEntry = (tool, os) => {
+  const data = os === "windows" ? windows.memory_per_session : memoryData;
+  return data?.tools?.[tool] ?? { status: "not_measured", reason: "not recorded" };
+};
+const fmtInteractiveMs = (entry) => (entry.status === "measured" ? fmtMs(entry.time_to_first_input_ms) : "N/A (not measured)");
+const fmtInteractivePss = (entry) => (entry.status === "measured" ? fmtRss(entry.idle_pss_bytes) : "N/A (not measured)");
+const fmtExtraPss = (entry) => (entry.status === "measured" && entry.additional_per_session_kib !== undefined ? fmtRss(Number(entry.additional_per_session_kib) * 1024) : "N/A (not measured)");
+
+const CONTROL_PLANE_TOOLS = ["t3code"];
+const controlPlane = results.control_plane ?? {};
+const controlPlaneWindows = windows.control_plane ?? {};
+const cpEntry = (tool, os) => {
+  const data = os === "windows" ? controlPlaneWindows : controlPlane;
+  return data?.tools?.[tool] ?? { category: "control_plane", installed: false, status: "not_measured", reason: "not recorded in this evidence file" };
+};
+const cpAbsentLabel = (info) => `N/A (${String(info.status ?? "not_measured").replace(/_/g, " ")})`;
+const cpVersionCell = (tool, os) => {
+  const info = cpEntry(tool, os);
+  if (!info.installed) return cpAbsentLabel(info);
+  return info.version ?? "unknown";
+};
+const cpSizeCell = (tool, os) => {
+  const info = cpEntry(tool, os);
+  if (!info.installed) return cpAbsentLabel(info);
+  return fmtMb(info.binary_bytes);
+};
+const cpTreeCell = (tool, os) => {
+  const info = cpEntry(tool, os);
+  if (!info.installed) return cpAbsentLabel(info);
+  return fmtMb(info.installed_tree_bytes);
+};
+const cpRows = (os, kind) => {
+  const data = os === "windows" ? controlPlaneWindows : controlPlane;
+  return data?.[kind] ?? [];
+};
+const cpHasStartup = ["ubuntu", "windows"].some((os) => ["warm_startup", "cold_startup"].some((kind) => cpRows(os, kind).length > 0));
+const cpStartupCell = (tool, os, kind, command, field = "median_ms") => {
+  const info = cpEntry(tool, os);
+  if (!info.installed) return cpAbsentLabel(info);
+  const row = startupRow(cpRows(os, kind), command);
+  if (row?.exit_ok === false) return "N/A (command failed)";
+  return row ? fmtMs(row[field]) : "N/A (not measured)";
+};
+
 const internal = results.internal ?? {};
 const micro = internal.micro?.results ?? [];
 const microValue = (name) => micro.find((row) => row.name === name)?.value;
@@ -119,6 +172,57 @@ const lines = [
   "|---|---|---:|---:|---|---:|---:|",
   ...TOOLS.map((tool) => `| \`${tool}\` | ${versionCell(tool, "ubuntu")} | ${sizeCell(tool, "ubuntu", "binary_bytes")} | ${sizeCell(tool, "ubuntu", "installed_tree_bytes")} | ${versionCell(tool, "windows")} | ${sizeCell(tool, "windows", "binary_bytes")} | ${sizeCell(tool, "windows", "installed_tree_bytes")} |`),
   "",
+  "## Separate control-plane reference (excluded from the single-binary CLI composite)",
+  "",
+  `- Category: \`${controlPlane.category ?? "control_plane"}\``,
+  `- License: ${controlPlane.license ?? "MIT"}`,
+  `- Trademark notice: ${controlPlane.trademark_notice ?? "Not affiliated with T3 Tools, Inc."}`,
+  `- Note: ${controlPlane.note ?? "pingdotgg/t3code is an Electron and Node.js/TypeScript orchestration UI over external agent CLIs and ACP providers, not a standalone native agent loop."}`,
+  "",
+  "| Tool | Category | Ubuntu version | Ubuntu binary | Ubuntu package | Windows version | Windows binary | Windows package |",
+  "|---|---|---|---:|---:|---|---:|---:|",
+  ...CONTROL_PLANE_TOOLS.map((tool) => {
+    const category = cpEntry(tool, "ubuntu").category ?? cpEntry(tool, "windows").category ?? "control_plane";
+    return `| \`${tool}\` | ${category} | ${cpVersionCell(tool, "ubuntu")} | ${cpSizeCell(tool, "ubuntu")} | ${cpTreeCell(tool, "ubuntu")} | ${cpVersionCell(tool, "windows")} | ${cpSizeCell(tool, "windows")} | ${cpTreeCell(tool, "windows")} |`;
+  }),
+  "",
+  ...(cpHasStartup
+    ? [
+        "### Control-plane startup (separate; not part of the agent CLI composite)",
+        "",
+        "| Tool | Ubuntu warm `--version` | Ubuntu warm `--help` | Windows warm `--version` | Windows warm `--help` | Ubuntu cold `--version` | Windows cold `--version` |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+        ...CONTROL_PLANE_TOOLS.map((tool) => `| \`${tool}\` | ${cpStartupCell(tool, "ubuntu", "warm_startup", `${tool} --version`)} | ${cpStartupCell(tool, "ubuntu", "warm_startup", `${tool} --help`)} | ${cpStartupCell(tool, "windows", "warm_startup", `${tool} --version`)} | ${cpStartupCell(tool, "windows", "warm_startup", `${tool} --help`)} | ${cpStartupCell(tool, "ubuntu", "cold_startup", `${tool} --version`)} | ${cpStartupCell(tool, "windows", "cold_startup", `${tool} --version`)} |`),
+        "",
+      ]
+    : []),
+  ...(hasFairness
+    ? [
+        "## Time to first input and idle memory (Ubuntu)",
+        "",
+        "| Tool | Time to first input | Idle process-tree PSS |",
+        "|---|---:|---:|",
+        ...TOOLS.map((tool) => {
+          const entry = interactiveEntry(tool, "ubuntu");
+          return `| \`${tool}\` | ${fmtInteractiveMs(entry)} | ${fmtInteractivePss(entry)} |`;
+        }),
+        "",
+        "## Memory per additional session (Ubuntu)",
+        "",
+        "| Tool | Additional PSS per session | Scope |",
+        "|---|---:|---|",
+        ...TOOLS.map((tool) => {
+          const entry = memoryEntry(tool, "ubuntu");
+          const scope = entry.status === "measured" ? (entry.scope ?? "") : (entry.reason ?? "");
+          return `| \`${tool}\` | ${fmtExtraPss(entry)} | ${scope} |`;
+        }),
+        "",
+        `Interactive method: ${interactiveData.method ?? "not recorded."}`,
+        "",
+        `Session memory method: ${memoryData.method ?? "not recorded."}`,
+        "",
+      ]
+    : []),
   "## Internal engine metrics (Ubuntu runner)",
   "",
   "| Metric | Value |",

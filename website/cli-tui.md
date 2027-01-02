@@ -44,14 +44,16 @@ USAGE:
                                  Start the ACP server or provider setup
     fcode mcp <COMMAND>          Manage MCP servers, native presets and bridges
     fcode models                 Show the strict model allowlist
-    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload
+    fcode providers [COMMAND]    list, search, connect, local, keys, test, add, delete, reload, sync
     fcode sessions               List sessions
+    fcode remote <COMMAND>       pair, devices, revoke paired remote devices
     fcode notes <COMMAND>        list, add, delete, export per-session notes
     fcode memory <COMMAND>       remember, search, list, inspect, prune
     fcode automations <COMMAND>  list, plan, add, run, toggle, enable, disable, remove
     fcode schedule <COMMAND>     Alias for automations
     fcode skills <COMMAND>       Discover or install pinned skills
     fcode plugins <COMMAND>      list, create, inspect, install, enable, disable, reload, run
+    fcode packs <COMMAND>        Search, inspect, install, update, remove signed vertical packs
     fcode commands <COMMAND>     list and run plugin slash commands
     fcode usage [--json|--otlp]  Show local telemetry & usage summary or export OTLP
     fcode statusline [OPTIONS]   Render compact Clawd-grade companion statusline
@@ -60,7 +62,7 @@ USAGE:
     fcode tree                   List fcode git worktrees
     fcode worktree <COMMAND>     create, list, inspect, diff, patch, apply, remove
     fcode bench [--json]         Run reproducible local micro-benchmarks
-    fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
+    fcode doctor [--redact] [--fix] Diagnose or repair credentials, daemon, data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
     fcode update [--check|--yes] Check and verify GitHub Releases updates
     fcode help [COMMAND]         Print this help, or the help of a command
@@ -160,6 +162,35 @@ fcode upgrade       # version, channel, install locations
 `fcode doctor` prints `doctor: OK` only when the data directory is writable, the
 daemon answers, and at least one credential is present. Missing sibling binaries
 are reported, but do not fail the run.
+
+### Safe local repairs with `--fix`
+
+```bash
+fcode doctor --fix            # show proposed repairs, then ask [y/N]
+fcode doctor --fix --yes      # apply without prompting (scripts)
+fcode doctor --fix --yes --json
+```
+
+`fcode doctor --fix` proposes safe local repairs before writing anything:
+
+- create a missing data or config directory;
+- set the data and config directories to mode `0700` on Unix when their
+  permissions are too broad;
+- remove a stale `daemon.pid` file when its PID is no longer running;
+- remove stale daemon socket files when no daemon is listening and the
+  recorded daemon PID is dead or absent.
+
+Every proposed change is printed before the `[y/N]` prompt. Pass `--yes` to
+skip the prompt in scripts. On a non-interactive stdin without `--yes`, the
+command exits with an error and changes nothing. If nothing needs repair it
+prints `doctor: nothing to fix` and exits 0 without writing anything.
+`--fix --yes --json` prints one machine-readable JSON report.
+
+If `~/.local/bin` is not on `PATH`, `--fix` prints the `export PATH=...` line
+to add to your shell profile instead of editing shell startup files. The
+repairs never touch the journal, provider settings, credentials, or shell rc
+files.
+
 
 ## The TUI
 

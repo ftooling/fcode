@@ -4,7 +4,10 @@
 //! Write-ahead tool claims and orphan reconciliation.
 
 use async_trait::async_trait;
-use fcode_protocol::{ApprovalDecision, ApprovalId, ApprovalKind, SessionId, ToolCallId, TurnId};
+use fcode_protocol::{
+    ApprovalDecision, ApprovalId, ApprovalKind, SessionId, ToolCallId, TurnId,
+    VerificationCheckResult, VerificationCheckSpec,
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -137,4 +140,21 @@ pub trait ToolDispatcher: Send + Sync + 'static {
     /// Returns [`CoreError`] on failure. The engine still journals a failed
     /// `ToolCallCompleted` before surfacing the error.
     async fn dispatch(&self, invocation: ToolInvocation) -> Result<String, CoreError>;
+
+    /// Run one configured verification check inside the workspace sandbox.
+    ///
+    /// The default fails closed so a dispatcher that cannot run workspace
+    /// checks reports a failed check instead of pretending verification passed.
+    async fn verify_check(
+        &self,
+        _session_id: SessionId,
+        _cwd: &std::path::Path,
+        _session_workspace_root: &std::path::Path,
+        spec: &VerificationCheckSpec,
+    ) -> Result<VerificationCheckResult, CoreError> {
+        Err(CoreError::Backend(format!(
+            "verification checks are not supported by this dispatcher: {}",
+            spec.program
+        )))
+    }
 }

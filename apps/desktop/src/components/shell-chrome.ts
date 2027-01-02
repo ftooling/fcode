@@ -20,12 +20,12 @@ import { setMascotExpression } from "./mascot";
 import { projectTreeMarkup } from "./project-tree";
 import { applyTerminalTheme } from "./terminal";
 import { renderWelcomeMarkup } from "./welcome";
-import { renderPanelSlot } from "./vertical-panels";
+import { renderPanelSlot, renderStatusPillsMarkup } from "./vertical-panels";
 import { applyVerticalAccent } from "../state/actions-vertical";
 import { startWorking, stopWorking, updateWorking } from "./working";
 import { bindArtifactsPanelEvents, extractArtifactsFromMarkdown, renderArtifactsPanel } from "./artifacts-panel";
 import { getLocaleDirection, t } from "../i18n";
-import { displayWorkspacePath, escapeHtml, humanStatus, sessionDisplayTitle, statusClass, workspaceName } from "../lib/format";
+import { displayWorkspacePath, escapeHtml, humanStatus, normalizeVerificationStatus, sessionDisplayTitle, statusClass, workspaceName } from "../lib/format";
 import { computeWindowTitle } from "../state/actions-context";
 import { activityForState, collapsedProjects, resolvedTheme, resolvedThemeId, state } from "../state/store";
 import type { PermissionMode, UiState } from "../state/types";
@@ -492,6 +492,14 @@ function renderVerticalChrome(): void {
       delete badge.dataset.verticalMode;
     }
   }
+  const statusPills = q("#vertical-status-pills");
+  if (statusPills) {
+    const html = pack && (pack.id || pack.plugin)
+      ? renderStatusPillsMarkup(state.verticalStatusPills, state.verticalStatusPillsError)
+      : "";
+    statusPills.hidden = !html;
+    setHtmlIfChanged(statusPills, html);
+  }
   const topbarPanels = q("#vertical-topbar-panels");
   if (topbarPanels) {
     const html = renderPanelSlot("topbar_badge");
@@ -614,6 +622,26 @@ export function renderChat(): void {
         : rawStatus;
   statusEl.textContent = statusText;
   statusEl.className = `badge ${statusClass(rawStatus)}`;
+  const verificationEl = q("#verification-status");
+  if (verificationEl) {
+    if (state.session) {
+      const summary = (state.sessionSummary ?? {}) as Record<string, unknown>;
+      const verification = normalizeVerificationStatus(
+        state.verificationStatus ?? summary.verification_status ?? summary.verificationStatus,
+      );
+      const verificationText = verification === "passed"
+        ? t("verification.passed")
+        : verification === "failed"
+          ? t("verification.failed")
+          : t("verification.notChecked");
+      verificationEl.hidden = false;
+      verificationEl.textContent = verificationText;
+      verificationEl.className = `badge ${statusClass(verification === "passed" ? "verified" : verification)}`;
+      verificationEl.title = t("verification.label");
+    } else {
+      verificationEl.hidden = true;
+    }
+  }
   const send = $("#send") as HTMLButtonElement;
   send.disabled = false;
   send.textContent = state.pending ? "⏎" : "↑";

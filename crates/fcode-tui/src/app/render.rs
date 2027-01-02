@@ -207,7 +207,7 @@ impl AppState {
         let working_height = u16::from(show_working);
         let queue_height = u16::from(!self.queue.is_empty());
         let rows = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Min(6),
             Constraint::Length(diff_height),
             Constraint::Length(approval_height),
@@ -385,43 +385,74 @@ impl AppState {
             .repo_badge()
             .unwrap_or_else(|| truncate(&self.branch, 18));
         let environment = self.environment_badge();
+        let verification_badge = self.session.as_ref().map(|_| self.verification_badge());
+        let verification_width = verification_badge
+            .as_ref()
+            .map_or(0, |(label, _)| 4 + label.chars().count());
+        let mut session_line = vec![
+            Span::styled(
+                format!(
+                    "  {}",
+                    truncate(
+                        &display_workspace_path(&self.workspace),
+                        width.saturating_sub(48 + verification_width)
+                    )
+                ),
+                Style::default().fg(TEXT),
+            ),
+            Span::styled(
+                format!("  {}", truncate(&branch_label, 28)),
+                Style::default().fg(PURPLE),
+            ),
+            Span::styled(format!("  {environment}"), Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("  {}", self.session_status.replace('_', " ")),
+                Style::default().fg(if self.pending { WARNING } else { SUCCESS }),
+            ),
+        ];
+        if let Some((label, color)) = verification_badge {
+            session_line.push(Span::styled(
+                format!("  · {label}"),
+                Style::default().fg(color),
+            ));
+        }
+        let mut statusline = vec![
+            Span::styled(
+                format!("  {}", truncate(&model_and_state, width.saturating_sub(24))),
+                Style::default().fg(state_color),
+            ),
+            Span::styled(
+                format!("  {}", truncate(&providers, 20)),
+                Style::default().fg(MUTED),
+            ),
+            Span::styled(
+                format!("  {}", truncate(&swarm, 24)),
+                Style::default().fg(PURPLE),
+            ),
+        ];
+        for pill in &self.status_pills {
+            let color = match pill.tone.as_str() {
+                "accent" => ACCENT,
+                "ok" => SUCCESS,
+                "warn" => WARNING,
+                "danger" => DANGER,
+                _ => MUTED,
+            };
+            let label = truncate(&pill.label, 20);
+            let badge = if pill.ok {
+                format!("{}: {}", label, truncate(&pill.text, 24))
+            } else {
+                format!("{label}: unavailable")
+            };
+            statusline.push(Span::styled(
+                format!("  ● {badge}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
         let lines = vec![
             Line::from(brand),
-            Line::from(vec![
-                Span::styled(
-                    format!(
-                        "  {}",
-                        truncate(
-                            &display_workspace_path(&self.workspace),
-                            width.saturating_sub(48)
-                        )
-                    ),
-                    Style::default().fg(TEXT),
-                ),
-                Span::styled(
-                    format!("  {}", truncate(&branch_label, 28)),
-                    Style::default().fg(PURPLE),
-                ),
-                Span::styled(format!("  {environment}"), Style::default().fg(ACCENT)),
-                Span::styled(
-                    format!("  {}", self.session_status.replace('_', " ")),
-                    Style::default().fg(if self.pending { WARNING } else { SUCCESS }),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("  {}", truncate(&model_and_state, width.saturating_sub(24))),
-                    Style::default().fg(state_color),
-                ),
-                Span::styled(
-                    format!("  {}", truncate(&providers, 20)),
-                    Style::default().fg(MUTED),
-                ),
-                Span::styled(
-                    format!("  {}", truncate(&swarm, 24)),
-                    Style::default().fg(PURPLE),
-                ),
-            ]),
+            Line::from(session_line),
+            Line::from(statusline),
         ];
         Paragraph::new(lines)
             .block(
@@ -1125,6 +1156,7 @@ pub fn display_workspace_path(value: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolCategory {
     Explore,
+    Skill,
     Web,
     Command,
     Edit,
@@ -1135,6 +1167,7 @@ fn tool_category(tool: &str) -> ToolCategory {
     match tool {
         "read_file" | "glob_files" | "search" | "list_dir" | "git_status" | "git_diff"
         | "git_log" => ToolCategory::Explore,
+        "skill" => ToolCategory::Skill,
         "web_fetch" | "docs_lookup" => ToolCategory::Web,
         "run_command" | "project_diagnostics" => ToolCategory::Command,
         "edit_file" | "write_file" | "delete_file" => ToolCategory::Edit,
@@ -1151,6 +1184,10 @@ fn tool_group_summary(tools: &[ToolCard]) -> String {
             let files = tools.len() - searches;
             format!("Explored {files} files, {searches} searches")
         }
+        ToolCategory::Skill => format!(
+            "Loaded {} skills",
+            tools.iter().filter(|card| card.ok == Some(true)).count()
+        ),
         ToolCategory::Web => format!("Fetched {} pages", tools.len()),
         ToolCategory::Command => format!("Ran {} commands", tools.len()),
         ToolCategory::Edit => format!("Edited {} files", tools.len()),
@@ -1817,6 +1854,96 @@ mod tests {
             display_workspace_path("/workspace/acme-api"),
             "/workspace/acme-api"
         );
+    }
+
+    #[test]
+    fn skill_group_summary_counts_only_successful_loads() {
+        let card = |ok: Option<bool>| ToolCard {
+            call_id: "call-skill".to_string(),
+            tool: "skill".to_string(),
+            target: "review".to_string(),
+            ok,
+            output: String::new(),
+        };
+        let tools = [
+            card(Some(true)),
+            card(Some(false)),
+            card(None),
+            card(Some(true)),
+        ];
+        assert_eq!(tool_group_summary(&tools), "Loaded 2 skills");
+        assert_eq!(
+            tool_group_summary(&[card(Some(false)), card(None)]),
+            "Loaded 0 skills"
+        );
+    }
+
+    #[test]
+    fn status_pills_render_in_header_and_bad_payloads_fail_closed() {
+        let mut state = AppState {
+            model: "mock/model".to_string(),
+            status: "ready".to_string(),
+            ..AppState::default()
+        };
+        state.locale = crate::Locale::En;
+        state.apply_status_pills_payload(&serde_json::json!({
+            "status_pills": [
+                {"id": "health", "label": "Health", "tone": "ok", "ok": true, "text": "healthy"},
+                {"id": "broken", "label": "Broken", "tone": "danger", "ok": false, "text": null, "error": "invalid JSON"}
+            ]
+        }));
+        assert_eq!(state.status_pills.len(), 2);
+        assert!(state.status_pills_error.is_none());
+
+        let render = |state: &AppState| {
+            let area = Rect::new(0, 0, 140, 35);
+            let mut buffer = Buffer::empty(area);
+            state.render(area, &mut buffer);
+            let mut text = String::new();
+            for y in area.y..area.y + area.height {
+                for x in area.x..area.x + area.width {
+                    if let Some(cell) = buffer.cell((x, y)) {
+                        text.push_str(cell.symbol());
+                    }
+                }
+                text.push('\n');
+            }
+            text
+        };
+        let healthy = render(&state);
+        assert!(healthy.contains("Health: healthy"), "{healthy}");
+        assert!(healthy.contains("Broken: unavailable"), "{healthy}");
+
+        // A malformed payload clears stale pills and never breaks rendering.
+        state.apply_status_pills_payload(&serde_json::json!({
+            "status_pills": [{"id": "bad", "label": "Bad", "ok": "yes"}]
+        }));
+        assert!(state.status_pills.is_empty());
+        assert!(state.status_pills_error.is_some());
+        let malformed = render(&state);
+        assert!(!malformed.contains("Health: healthy"), "{malformed}");
+
+        // An oversized payload is rejected before parsing individual entries.
+        state.apply_status_pills_payload(&serde_json::json!({
+            "status_pills": [{
+                "id": "huge",
+                "label": "Huge",
+                "tone": "danger",
+                "ok": true,
+                "text": "X".repeat(20_000)
+            }]
+        }));
+        assert!(state.status_pills.is_empty());
+        assert!(
+            state
+                .status_pills_error
+                .as_deref()
+                .is_some_and(|error| error.contains("exceeds")),
+            "{:?}",
+            state.status_pills_error
+        );
+        let oversized = render(&state);
+        assert!(!oversized.contains("XXXX"), "{oversized}");
     }
 
     #[test]
